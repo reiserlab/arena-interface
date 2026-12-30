@@ -192,8 +192,9 @@ dev.patterns.upload("rig.pat", pattern)          # fitted automatically
 fitted = pattern.fit_to(4, 10)                     # or explicitly
 ```
 
-The controller refuses any `.pat` file whose grid differs from its own; the
-library checks this before uploading.
+The controller refuses to play a `.pat` file that does not fit its grid (see
+"The SD-card pattern library" for the one exception, a pattern with more
+rows); the library checks this before uploading.
 
 ## The SD-card pattern library
 
@@ -231,6 +232,12 @@ a long stream. `manifest()` reads the card's manifest files the same way.
 Give the pattern by name: if the card's files change during the read, the
 library looks the name up again and reads again. An id is a position in the
 list of names, so a read by id fails with `ProtocolError` instead.
+
+A pattern must have the controller's columns. Firmware with
+`Feature.LARGER_PATTERN` also plays a pattern with more rows than the
+controller drives (a 4-row pattern on an arena set to 2 rows): it sends the
+first rows. `upload` refuses a file the controller would not play, and it
+stores a taller `Pattern` as it is, without fitting it.
 
 ## Streaming frames from the computer
 

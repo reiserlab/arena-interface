@@ -69,6 +69,7 @@ from .messages import (
 )
 from .pattern import (
     DEFAULT_BRIGHTNESS_RANGE,
+    MAX_PATTERN_PANELS,
     Origin,
     Pattern,
     stored_brightness_bytes,
@@ -1694,6 +1695,9 @@ class PatternLibrary:
                 ``.pat`` file contents. A ``Pattern`` drawn for a rig smaller
                 than the controller's grid is fitted to the grid first (see
                 [`Pattern.fit_to`][arena_interface.pattern.Pattern.fit_to]).
+                Firmware with ``Feature.LARGER_PATTERN`` also takes a
+                pattern with the controller's columns and more rows, as it
+                is: the controller plays the rows it drives.
             overwrite: Replace an existing pattern with the same name.
 
         Returns:
@@ -1704,7 +1708,8 @@ class PatternLibrary:
             ValueError: If the name is invalid, the pattern does not match
                 (or fit) the controller's panel grid, the file is shorter
                 than its header says, or the file stores a duty in place of a
-                brightness range (an old file).
+                brightness range (an old file) in any of its panels, also
+                one of a row the controller does not drive now.
             UnsupportedCommand: If the firmware does not have the brightness
                 range (it would play the stored ranges as duties).
         """
@@ -1715,7 +1720,10 @@ class PatternLibrary:
             # then takes the file, not one a reconnect has since replaced.
             if isinstance(data, Pattern):
                 shape = self._dev.arena_shape
-                data = (data.fit_to(*shape) if shape else data).to_bytes()
+                grid = (data.arena.rows, data.arena.cols)
+                if shape and not self._plays(grid, shape):
+                    data = data.fit_to(*shape)
+                data = data.to_bytes()
             self._dev._gate(m.set_pattern_file(0, data))
             self._check_file(data)
             existing = self.find(name)
@@ -1800,11 +1808,27 @@ class PatternLibrary:
         shape = self._dev.arena_shape
         if shape is None:
             return
-        if (data[8], data[9]) != shape:
+        if not self._plays((data[8], data[9]), shape):
             raise ValueError(
                 f"pattern is {data[8]}x{data[9]} panels but the controller drives "
                 f"{shape[0]}x{shape[1]}; it would be rejected when played"
             )
+
+    def _plays(self, grid: tuple[int, int], shape: tuple[int, int]) -> bool:
+        """Whether the controller plays a pattern of ``grid`` rows and columns.
+
+        Its own grid, or, with ``Feature.LARGER_PATTERN``, its columns and
+        more rows (it sends the rows it drives), up to the 48 panels a
+        pattern file can hold.
+        """
+        if grid == shape:
+            return True
+        return (
+            self._dev.supports(Feature.LARGER_PATTERN)
+            and grid[1] == shape[1]
+            and grid[0] > shape[0]
+            and grid[0] * grid[1] <= MAX_PATTERN_PANELS
+        )
 
 
 def _index_of(wanted: str, names: list[str]) -> int | None:

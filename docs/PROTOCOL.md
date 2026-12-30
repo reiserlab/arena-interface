@@ -320,7 +320,7 @@ it does not name (`Feature` in `protocol.py`).
 | 14 | range | Brightness is a range 0-6 (0 = full, each step half), not a duty: the last byte of each panel block of a stream frame and of 0x3A, the optional byte of 0xFF, and (plus one, 0 = the pattern's stored byte) parameter 11 of 0x08. Also: 0x30 turns the outputs off; 0xDF takes a trigger-edge byte |
 | 15 | modes | 0x1D, 0x1E, 0x94, 0x95, 0x97 (builds with the metronome) |
 | 16 | power_input | 0x9A, 0x9B (arena_10-10 v2) |
-| 17 | larger_pattern | A pattern with the build's columns and more rows than the active rows is played |
+| 17 | larger_pattern | A pattern with the build's columns and more rows than the active rows is played: rows 1 to the active rows are sent, the blocks of the other rows are read (the frame CRC covers them) and not sent. Fewer rows or other columns are refused. 0x88 reports the file's rows |
 | 18 | led_scan | 0xDA, 0xDB (arena_10-10 v2) |
 | 19 | panel_raw | 0xD7 |
 
@@ -362,8 +362,10 @@ display-mode bits and an optional per-trial range.
 | 11–16 | panel mask, 48 bits, bit *i* = panel *i* (byte 11 bit 0 = panel 0) |
 | 17 | CRC-8/AUTOSAR over bytes 0–16 (poly 0x2F, init 0xFF, xorout 0xFF, not reflected; check "123456789" → 0xDF) |
 
-The firmware rejects a file unless rows × cols equals this build's arena
-(`CE_ARENA_MISMATCH`), the mask has at most rows × cols bits set, and the
+The firmware rejects a file unless its rows and columns are those the
+controller drives, or, with feature bit 17, the same columns and more rows
+(`CE_ARENA_MISMATCH` otherwise), the mask has at most rows × cols bits set
+(48 panels at most), and the
 magic, version, CRC-8, frame count and `gs` are valid (`CE_HEADER_CRC`).
 arena_id and observer_id are host metadata only. The JS parser also reads an
 older 17-byte v1 header; the firmware does not accept v1.
@@ -475,7 +477,7 @@ changes) with no gaps.
 | 5 | `CE_SD_FILE_ERROR` | File missing / unreadable / rename or delete failed |
 | 6 | `CE_HEADER_CRC` | Bad pattern header (magic, version, CRC-8) |
 | 7 | `CE_FRAME_CRC` | Bad frame CRC-16 |
-| 8 | `CE_ARENA_MISMATCH` | Pattern geometry ≠ this arena |
+| 8 | `CE_ARENA_MISMATCH` | Pattern geometry does not fit this arena |
 | 9 | `CE_MANIFEST_WRITE_ERROR` | Manifest update failed |
 | 10 | `CE_DISPLAY_ACTIVE` | Command needs ALL_OFF |
 | 11 | `CE_SD_FORMAT_ERROR` | Purge (format) failed |
@@ -620,8 +622,9 @@ raise the refresh rate, and check with `play_frames(..., verify=True)`.
    rate, the per-grayscale defaults are no longer applied.
 5. **Index shifting.** DELETE and RENAME re-sort the 1-based pattern indices;
    cached index → name maps must be refreshed afterwards.
-6. **Patterns must match the arena.** A pattern whose rows × cols differ from
-   the firmware build is rejected (`CE_ARENA_MISMATCH`).
+6. **Patterns must match the arena.** A pattern with other columns or fewer
+   rows than the controller drives is rejected (`CE_ARENA_MISMATCH`); with
+   feature bit 17 a pattern with more rows is played (the first rows).
 7. **Status 1 is overloaded.** It means both "generic error" and
    `CE_UNKNOWN_CMD`; only the ASCII message distinguishes them.
 8. Bulk download failures are silent: the only signal is a short byte count.

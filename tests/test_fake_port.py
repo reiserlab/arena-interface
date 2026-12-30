@@ -14,7 +14,7 @@ import pytest
 
 from arena_interface import DeviceDisconnected, DeviceTimeout
 from arena_interface import messages as m
-from arena_interface._crc import crc32
+from arena_interface._crc import crc16_ccitt_false, crc32
 from arena_interface.framing import Response
 from arena_interface.protocol import (
     MANIFEST_BIN_INDEX,
@@ -35,6 +35,8 @@ from arena_interface.protocol import (
     PanelStatus,
     PdState,
     RowsSource,
+    TrialMode,
+    panel_block_size,
     stream_frame_size,
 )
 from arena_interface.telemetry import CommandRecord, StateRecord, decode_telemetry_block
@@ -1344,6 +1346,77 @@ def test_pattern_block_is_unknown_to_older_firmware() -> None:
         reply = raw(link, m.get_pattern_block(1, 0).frame)
         assert reply.status == ErrorCode.UNKNOWN_CMD
         assert ctrl.state is ArenaState.ERROR_DISPLAY
+
+
+# -- a pattern with more rows than the controller drives ----------------------
+
+
+def test_a_pattern_with_more_rows_is_played() -> None:
+    ctrl = FakeController(rows=2, cols=10, build_rows=4)
+    ctrl.files["tall.pat"] = make_test_pattern(4, 10, 3)
+    ctrl.files["wide.pat"] = make_test_pattern(2, 12, 3)
+    ctrl.files["short.pat"] = make_test_pattern(1, 10, 3)
+    with Transport(FakePort(ctrl)) as link:
+        ids = {name: i for i, name in enumerate(ctrl.pattern_names, start=1)}
+        ok(link, m.trial_params(TrialMode.OPEN_LOOP, ids["tall.pat"], frame_rate=0))
+        assert ctrl.state is ArenaState.OPEN_LOOP
+        # The header is reported as the file has it.
+        info = m.decode_pattern_info(ok(link, m.get_pattern_info(ids["tall.pat"])))
+        assert (info.rows, info.cols) == (4, 10)
+        ok(link, m.all_off())
+        for name in ("wide.pat", "short.pat"):
+            refused = send(
+                link, m.trial_params(TrialMode.OPEN_LOOP, ids[name], frame_rate=0)
+            )
+            assert refused.status == 1 and ctrl.state is ArenaState.ERROR_DISPLAY
+            assert ctrl._last_load_error == ErrorCode.ARENA_MISMATCH
+            ctrl._enter_all_off()
+
+
+def test_a_pattern_with_more_rows_is_refused_without_the_feature() -> None:
+    ctrl = FakeController(
+        rows=2, cols=10, build_rows=4, features=Feature.RANGE | Feature.MODES
+    )
+    ctrl.files["tall.pat"] = make_test_pattern(4, 10, 3)
+    with Transport(FakePort(ctrl)) as link:
+        tall = ctrl.pattern_names.index("tall.pat") + 1
+        refused = send(link, m.trial_params(TrialMode.OPEN_LOOP, tall, frame_rate=0))
+        assert refused.status == 1 and ctrl.state is ArenaState.ERROR_DISPLAY
+        assert ctrl._last_load_error == ErrorCode.ARENA_MISMATCH
+
+
+def test_an_old_byte_in_a_row_that_is_not_sent_does_not_stop_a_pattern() -> None:
+    ctrl = FakeController(rows=2, cols=10, build_rows=4)
+    data = bytearray(make_test_pattern(4, 10, 1))
+    block_size = panel_block_size(GrayLevel.GS16)
+    last_block_end = 18 + 4 + 40 * block_size
+    data[last_block_end - 1] = 128  # a duty, in the last panel of row 4
+    crc = crc16_ccitt_false(bytes(data[18:last_block_end]))
+    data[last_block_end : last_block_end + 2] = struct.pack("<H", crc)
+    ctrl.files["tall.pat"] = bytes(data)
+    with Transport(FakePort(ctrl)) as link:
+        tall = ctrl.pattern_names.index("tall.pat") + 1
+        ok(link, m.trial_params(TrialMode.OPEN_LOOP, tall, frame_rate=0))
+        assert ctrl.state is ArenaState.OPEN_LOOP
+
+
+def test_frames_of_a_pattern_with_more_rows_are_found_and_checked() -> None:
+    ctrl = FakeController(rows=2, cols=10, build_rows=4)
+    data = bytearray(make_test_pattern(4, 10, 3))
+    ctrl.files["tall.pat"] = bytes(data)
+    frame_size = 4 + 40 * panel_block_size(GrayLevel.GS16) + 2
+    with Transport(FakePort(ctrl)) as link:
+        tall = ctrl.pattern_names.index("tall.pat") + 1
+        ok(link, m.trial_params(TrialMode.OPEN_LOOP, tall, frame_rate=0))
+        ok(link, m.set_frame_position(2))  # the third frame of the file
+        assert ctrl._cur_frame == 2 and ctrl.state is ArenaState.SHOW_FRAME
+        ok(link, m.all_off())
+        # A wrong byte in a row that is not sent still fails the frame's CRC.
+        data[18 + 2 * frame_size - 3] ^= 0x01  # last panel of frame 2, row 4
+        ctrl.files["tall.pat"] = bytes(data)
+        ok(link, m.trial_params(TrialMode.OPEN_LOOP, tall, frame_rate=0))
+        refused = send(link, m.set_frame_position(1))
+        assert refused.status != 0 and ctrl._last_load_error == ErrorCode.FRAME_CRC
 
 
 def test_every_change_of_the_card_moves_the_file_list_number(

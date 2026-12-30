@@ -99,6 +99,7 @@ _DEFAULT_FEATURES = (
     | Feature.PATTERN_BLOCK_READ
     | Feature.RANGE
     | Feature.MODES
+    | Feature.LARGER_PATTERN
 )
 #: Names of the files GET_PATTERN_BLOCK reads at indexes 0xFF00 and 0xFF01.
 _ROOT_FILES = ("MANIFEST.bin", "MANIFEST.txt")
@@ -238,7 +239,8 @@ class _OpenPattern:
     name: str
     frame_count: int
     block_size: int
-    frame_size: int
+    frame_size: int  # of the file: it can hold more rows than are driven
+    sent_panels: int
 
 
 class _CardFiles(dict[str, bytes]):
@@ -675,7 +677,12 @@ class FakeController:
             mask_bits = bin(int.from_bytes(hdr[11:17], "little")).count("1")
             if not 0 < panels <= 48 or mask_bits > panels:
                 return ErrorCode.ARENA_MISMATCH
-            if (hdr[8], hdr[9]) != (self.rows, self.cols):
+            larger = (
+                Feature.LARGER_PATTERN in self.features
+                and hdr[9] == self.cols
+                and hdr[8] > self.rows
+            )
+            if (hdr[8], hdr[9]) != (self.rows, self.cols) and not larger:
                 return ErrorCode.ARENA_MISMATCH
         return 0
 
@@ -696,7 +703,8 @@ class FakeController:
             name=name,
             frame_count=struct.unpack_from("<H", data, 6)[0],
             block_size=block,
-            frame_size=FRAME_PREFIX_SIZE + self.panel_count * block + 2,
+            frame_size=FRAME_PREFIX_SIZE + data[8] * data[9] * block + 2,
+            sent_panels=self.panel_count,
         )
         self._refresh_hz = (
             self._refresh_hz if self._refresh_explicit else self._default_refresh(gray)
@@ -721,7 +729,10 @@ class FakeController:
             # Without a per-trial range the stored bytes are sent: a byte above
             # the largest range is a duty, from a file older than the range.
             block = self._open.block_size
-            last_bytes = frame[FRAME_PREFIX_SIZE + block - 1 : -2 : block]
+            # Of the blocks that are sent: a file with more rows than the
+            # controller drives has blocks that are read and not sent.
+            sent_end = FRAME_PREFIX_SIZE + self._open.sent_panels * block
+            last_bytes = frame[FRAME_PREFIX_SIZE + block - 1 : sent_end : block]
             if max(last_bytes) > RANGE_MAX:
                 err = ErrorCode.OLD_PATTERN
         self._last_load_error = err

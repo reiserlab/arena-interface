@@ -41,6 +41,7 @@ from arena_interface import (
 )
 from arena_interface import device as device_module
 from arena_interface import messages as m
+from arena_interface._crc import crc16_ccitt_false
 from arena_interface.protocol import GrayLevel, stream_frame_size
 from arena_interface.testing import FakeController, FakePort, make_test_pattern
 from arena_interface.transport import Transport
@@ -1424,3 +1425,62 @@ def test_block_read_is_not_sent_to_firmware_without_it() -> None:
             dev.patterns.download("no_such_file", blocks=True)
         assert len(ctrl.received) == sent
         assert dev.patterns.download(1) == ctrl.files[ctrl.pattern_names[0]]
+
+
+# -- a pattern with more rows than the controller drives ----------------------
+
+
+def test_upload_accepts_a_pattern_with_more_rows() -> None:
+    ctrl = FakeController(rows=2, cols=10, build_rows=4)
+    with Device.open(simulate=ctrl) as dev:
+        tall = dev.patterns.upload("tall.pat", make_test_pattern(4, 10, 2))
+        dev.start_trial(tall, TrialMode.OPEN_LOOP, frame_rate=0, duration=0.2)
+        assert ctrl.state is ArenaState.OPEN_LOOP
+        dev.stop()
+        with pytest.raises(ValueError, match="1x10"):  # fewer rows
+            dev.patterns.upload("short.pat", make_test_pattern(1, 10, 2))
+        with pytest.raises(ValueError, match="4x12"):  # other columns
+            dev.patterns.upload("wide.pat", make_test_pattern(4, 12, 2))
+
+
+def test_upload_refuses_a_pattern_with_more_rows_without_the_feature() -> None:
+    ctrl = FakeController(
+        rows=2, cols=10, build_rows=4, features=Feature.RANGE | Feature.MODES
+    )
+    with Device.open(simulate=ctrl) as dev, pytest.raises(ValueError, match="4x10"):
+        dev.patterns.upload("tall.pat", make_test_pattern(4, 10, 2))
+
+
+def test_upload_takes_a_taller_pattern_object_as_it_takes_its_bytes() -> None:
+    data = make_test_pattern(4, 10, 2)
+    ctrl = FakeController(rows=2, cols=10, build_rows=4)
+    with Device.open(simulate=ctrl) as dev:
+        dev.patterns.upload("tall.pat", Pattern.from_bytes(data))
+        assert ctrl.files["tall.pat"] == data  # not fitted: stored as it is
+    old = FakeController(
+        rows=2, cols=10, build_rows=4, features=Feature.RANGE | Feature.MODES
+    )
+    with Device.open(simulate=old) as dev:
+        with pytest.raises(ValueError):
+            dev.patterns.upload("tall.pat", Pattern.from_bytes(data))
+        assert "tall.pat" not in old.files
+
+
+def test_upload_refuses_more_panels_than_a_pattern_file_holds() -> None:
+    # 5 x 10 = 50 panels: the right columns and more rows, but no controller
+    # plays a file of more than 48 panels.
+    data = bytearray(make_test_pattern(4, 10, 1))
+    block = (len(data) - 18 - 4 - 2) // 40
+    frame = bytearray(data[18 : 18 + 4 + 40 * block] + data[22 : 22 + 10 * block])
+    data[8] = 5
+    whole = bytes(data[:18]) + bytes(frame)
+    whole += struct.pack("<H", crc16_ccitt_false(bytes(frame)))
+    ctrl = FakeController(rows=2, cols=10, build_rows=4)
+    with Device.open(simulate=ctrl) as dev:
+        mine = dev.patterns.upload("mine.pat", make_test_pattern(2, 10, 2))
+        kept = ctrl.files["mine.pat"]
+        sent = len(ctrl.received)
+        with pytest.raises(ValueError):
+            dev.patterns.upload("mine.pat", whole, overwrite=True)
+        assert len(ctrl.received) == sent and ctrl.files["mine.pat"] == kept
+        assert dev.patterns.find("mine") == mine
