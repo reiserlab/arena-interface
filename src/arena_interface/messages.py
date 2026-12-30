@@ -16,6 +16,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
+from typing import TypeVar
 
 from .errors import CommandError, ProtocolError
 from .framing import Response, encode_binary, encode_stream
@@ -37,8 +38,12 @@ from .protocol import (
     Opcode,
     OperatingMode,
     PanelDisplayMode,
+    PdState,
+    RowsSource,
     TrialMode,
 )
+
+_E = TypeVar("_E", bound=IntEnum)
 
 #: Default reply timeout (s) for ordinary commands.
 DEFAULT_TIMEOUT = 1.0
@@ -63,7 +68,23 @@ class Exchange(Enum):
     """Send a header and raw bytes, then receive one response."""
 
 
-Requirement = Capability | FirmwareFlag | Feature
+@dataclass(frozen=True)
+class FirmwareRecord:
+    """A requirement: the GET_FIRMWARE_VERSION record has this version or later.
+
+    A few commands came with a later version of that record and not with a
+    feature bit (GET_ACTIVE_ROWS with version 2).
+    """
+
+    version: int
+
+    @property
+    def name(self) -> str:
+        """The requirement in words, like the ``name`` of a flag."""
+        return f"version {self.version}"
+
+
+Requirement = Capability | FirmwareFlag | Feature | FirmwareRecord
 
 
 @dataclass(frozen=True)
@@ -76,7 +97,8 @@ class Request:
         timeout: Seconds to wait for the reply.
         exchange: How the request is carried out.
         data: Raw payload sent after ``frame`` for bulk writes.
-        requires: Capability, firmware flag or feature the device must advertise.
+        requires: Capability, firmware flag, feature or version of the
+            firmware version record the device must report.
     """
 
     opcode: Opcode
@@ -508,6 +530,21 @@ def get_health() -> Request:
     return _cmd(Opcode.GET_HEALTH, requires=Capability.HEALTH)
 
 
+def get_active_rows() -> Request:
+    """Read how many panel rows the controller drives (GET_ACTIVE_ROWS)."""
+    return _cmd(Opcode.GET_ACTIVE_ROWS, requires=FirmwareRecord(2))
+
+
+def get_metronome() -> Request:
+    """Read the counters of the send clock (GET_METRONOME)."""
+    return _cmd(Opcode.GET_METRONOME, requires=Feature.MODES)
+
+
+def get_power_input() -> Request:
+    """Read the state of the USB-C power input (GET_POWER_INPUT)."""
+    return _cmd(Opcode.GET_POWER_INPUT, requires=Feature.POWER_INPUT)
+
+
 def get_crash_report() -> Request:
     """Read the last recorded CPU fault (GET_CRASHREPORT)."""
     return _cmd(Opcode.GET_CRASHREPORT, requires=FirmwareFlag.CRASH_REPORT)
@@ -690,6 +727,14 @@ class _Cursor:
 
 
 # -- simple decoders ---------------------------------------------------------
+
+
+def _member(cls: type[_E], value: int) -> _E | int:
+    """``value`` as a member of ``cls``, or the number if firmware added one."""
+    try:
+        return cls(value)
+    except ValueError:
+        return value
 
 
 def decode_u16(payload: bytes, what: str = "reply") -> int:
@@ -982,12 +1027,15 @@ class FirmwareVersion:
     """Reply to GET_FIRMWARE_VERSION: which firmware build is running.
 
     Attributes:
-        rows: Panel rows of the arena this build drives.
+        rows: Panel rows the controller drives. A build for four rows that is
+            set to two (see ``ActiveRows``) reports 2 here.
         cols: Panel columns of the arena this build drives.
         flags: Build flags (features present, debug build, dirty tree).
         git_sha: Short git commit of the build.
         build_date: Build date ``"YYYY-MM-DD"``.
         branch: Git branch of the build.
+        version: Version of this record. Version 2 and later have
+            GET_ACTIVE_ROWS.
     """
 
     rows: int
@@ -996,6 +1044,7 @@ class FirmwareVersion:
     git_sha: str
     build_date: str
     branch: str
+    version: int = 1
 
     @property
     def panel_count(self) -> int:
@@ -1015,8 +1064,7 @@ class FirmwareVersion:
 def decode_firmware_version(payload: bytes) -> FirmwareVersion:
     """Decode a GET_FIRMWARE_VERSION reply."""
     c = _Cursor(payload, "firmware version")
-    c.u8()  # payload schema version
-    rows, cols, flags = c.u8(), c.u8(), c.u8()
+    version, rows, cols, flags = c.u8(), c.u8(), c.u8(), c.u8()
     return FirmwareVersion(
         rows=rows,
         cols=cols,
@@ -1024,6 +1072,280 @@ def decode_firmware_version(payload: bytes) -> FirmwareVersion:
         git_sha=c.text(8),
         build_date=c.text(10),
         branch=c.text(24),
+        version=version,
+    )
+
+
+@dataclass(frozen=True)
+class ActiveRows:
+    """Reply to GET_ACTIVE_ROWS: the panel rows the controller drives.
+
+    One build drives arenas with fewer rows than it was built for. Frames,
+    patterns on the card and ``FirmwareVersion.rows`` follow this setting;
+    rows above it are never addressed.
+
+    Attributes:
+        rows: Panel rows the controller drives now.
+        build_rows: Panel rows the build can drive.
+        cols: Panel columns.
+        source: Where ``rows`` comes from.
+    """
+
+    rows: int
+    build_rows: int
+    cols: int
+    source: RowsSource | int
+
+    @property
+    def stored(self) -> bool:
+        """The number of rows is a stored setting (not the build's default)."""
+        return self.source == RowsSource.STORED
+
+
+def decode_active_rows(payload: bytes) -> ActiveRows:
+    """Decode a GET_ACTIVE_ROWS reply."""
+    c = _Cursor(payload, "active rows")
+    rows, build_rows, cols, source = c.u8(), c.u8(), c.u8(), c.u8()
+    if not 1 <= rows <= build_rows or cols == 0:
+        raise ProtocolError(
+            f"active rows: {rows} of {build_rows} rows, {cols} columns is not an arena"
+        )
+    return ActiveRows(rows, build_rows, cols, _member(RowsSource, source))
+
+
+#: Version of the GET_METRONOME record this library reads.
+METRONOME_RECORD_VERSION = 1
+
+
+@dataclass(frozen=True)
+class MetronomeStatus:
+    """Reply to GET_METRONOME: counters of the clock that sends frames.
+
+    The controller sends each frame as panel pairs, one pair on each tick of
+    a fixed clock (the metronome), and samples its analog inputs between the
+    ticks. The counters count from the controller's start, or from when they
+    were last cleared (SET_METRONOME, which this library does not send), and
+    wrap at 32 bits: ``ticks`` after about 6 days.
+
+    Attributes:
+        sending: Frames are being sent.
+        supply_sampled: The supply current is sampled (boards with the
+            power input).
+        analog_paused: The analog sampling is paused.
+        metronome_hz: Ticks a second.
+        ticks_per_frame: Ticks in one frame at the refresh rate.
+        pairs_per_frame: Panel pairs in one frame.
+        lost_ticks: Ticks that were lost (stops at 255).
+        ticks: Ticks counted.
+        frames: Frames sent.
+        late_slots: Panel pairs sent later than their tick.
+        skipped_slots: Panel pairs not sent.
+        skipped_frames: Frames not sent.
+        conversions: Analog conversions taken.
+        conversions_skipped: Conversions skipped.
+        conversions_missed: Conversions missed.
+        samples: 1 ms analog samples stored.
+        samples_held: Samples that repeat the one before.
+        tick_isr_max_us: Longest tick interrupt in microseconds.
+        frame_send_us: Duration of the last frame in microseconds.
+    """
+
+    sending: bool
+    supply_sampled: bool
+    analog_paused: bool
+    metronome_hz: int
+    ticks_per_frame: int
+    pairs_per_frame: int
+    lost_ticks: int
+    ticks: int
+    frames: int
+    late_slots: int
+    skipped_slots: int
+    skipped_frames: int
+    conversions: int
+    conversions_skipped: int
+    conversions_missed: int
+    samples: int
+    samples_held: int
+    tick_isr_max_us: int
+    frame_send_us: int
+
+
+def decode_metronome(payload: bytes) -> MetronomeStatus:
+    """Decode a GET_METRONOME reply (52 bytes).
+
+    Raises:
+        ProtocolError: The record has another version or is too short.
+    """
+    c = _Cursor(payload, "metronome")
+    version, flags = c.u8(), c.u8()
+    if version != METRONOME_RECORD_VERSION:
+        raise ProtocolError(
+            f"metronome: record version {version}, this library reads version "
+            f"{METRONOME_RECORD_VERSION}"
+        )
+    return MetronomeStatus(
+        sending=bool(flags & 0x01),
+        supply_sampled=bool(flags & 0x02),
+        analog_paused=bool(flags & 0x04),
+        metronome_hz=c.u16(),
+        ticks_per_frame=c.u16(),
+        pairs_per_frame=c.u8(),
+        lost_ticks=c.u8(),
+        ticks=c.u32(),
+        frames=c.u32(),
+        late_slots=c.u32(),
+        skipped_slots=c.u32(),
+        skipped_frames=c.u32(),
+        conversions=c.u32(),
+        conversions_skipped=c.u32(),
+        conversions_missed=c.u32(),
+        samples=c.u32(),
+        samples_held=c.u32(),
+        tick_isr_max_us=c.u16(),
+        frame_send_us=c.u16(),
+    )
+
+
+#: Version of the GET_POWER_INPUT record this library reads.
+POWER_INPUT_RECORD_VERSION = 1
+
+
+@dataclass(frozen=True)
+class PowerSource:
+    """One power data object a USB-C source offers.
+
+    Attributes:
+        raw: The 32-bit object as the source sent it.
+    """
+
+    raw: int
+
+    @property
+    def fixed(self) -> bool:
+        """The object is a fixed supply (one voltage)."""
+        return self.raw >> 30 == 0
+
+    @property
+    def millivolts(self) -> int | None:
+        """Voltage of a fixed supply; None for another kind of object."""
+        return ((self.raw >> 10) & 0x3FF) * 50 if self.fixed else None
+
+    @property
+    def milliamps(self) -> int | None:
+        """Largest current of a fixed supply; None for another kind."""
+        return (self.raw & 0x3FF) * 10 if self.fixed else None
+
+
+@dataclass(frozen=True)
+class PowerInputStatus:
+    """Reply to GET_POWER_INPUT: the USB-C power input of the arena board.
+
+    Attributes:
+        chip: The USB-C chip answered when the controller started.
+        power_good: The input switch reports power good.
+        current_fresh: ``supply_ma`` is a recent reading. When False the
+            number is an old one: do not use it.
+        vbus_ok: Power arrives on the USB-C connector.
+        contract: A Power Delivery contract is in force.
+        pd_on: Power Delivery is on.
+        sources_received: The source has sent its offers since Power
+            Delivery was started.
+        pd_state: State of the negotiation.
+        cc_line: Configuration line in use (0 none, 1 or 2).
+        type_c_current: Current the source advertises without Power
+            Delivery (0 none, 1 default, 2 = 1.5 A, 3 = 3 A).
+        supply_ma: Supply current in milliamps (nominal scale).
+        contract_mv: Voltage of the contract in millivolts (meaningful
+            while ``contract`` is True).
+        contract_ma: Current of the contract in milliamps.
+        requested_position: Position (1-based) of the offer asked for.
+        messages_received: Power Delivery messages received.
+        failed_transmissions: Messages the source did not acknowledge.
+        hard_resets: Hard resets received.
+        i2c_errors: Errors on the bus to the USB-C chip.
+        power_good_drops: Times power good went low (stops at 255).
+        sources: What the source offers.
+        raw: The complete record, for fields added later.
+    """
+
+    chip: bool
+    power_good: bool
+    current_fresh: bool
+    vbus_ok: bool
+    contract: bool
+    pd_on: bool
+    sources_received: bool
+    pd_state: PdState | int
+    cc_line: int
+    type_c_current: int
+    supply_ma: int
+    contract_mv: int
+    contract_ma: int
+    requested_position: int
+    messages_received: int
+    failed_transmissions: int
+    hard_resets: int
+    i2c_errors: int
+    power_good_drops: int
+    sources: tuple[PowerSource, ...]
+    raw: bytes = field(default=b"", repr=False)
+
+    @property
+    def requested_source(self) -> PowerSource | None:
+        """The offer that was asked for, or None if there is none.
+
+        None while nothing was asked for (position 0) and when the position
+        is not among ``sources``.
+        """
+        if 1 <= self.requested_position <= len(self.sources):
+            return self.sources[self.requested_position - 1]
+        return None
+
+
+def decode_power_input(payload: bytes) -> PowerInputStatus:
+    """Decode a GET_POWER_INPUT status record (24 bytes and the offers).
+
+    Raises:
+        ProtocolError: The record has another version or is too short.
+    """
+    c = _Cursor(payload, "power input")
+    version, flags, state = c.u8(), c.u8(), c.u8()
+    if version != POWER_INPUT_RECORD_VERSION:
+        raise ProtocolError(
+            f"power input: record version {version}, this library reads "
+            f"version {POWER_INPUT_RECORD_VERSION}"
+        )
+    cc_line, type_c_current = c.u8(), c.u8()
+    c.u8()  # device id of the USB-C chip
+    c.u16()  # filtered current reading in converter counts x 16
+    supply_ma, contract_mv, contract_ma = c.u16(), c.u16(), c.u16()
+    requested_position, count = c.u8(), c.u8()
+    messages_received, failed_transmissions = c.u16(), c.u8()
+    hard_resets, i2c_errors, power_good_drops = c.u8(), c.u16(), c.u8()
+    c.u8()  # type of the last message received
+    return PowerInputStatus(
+        chip=bool(flags & 0x01),
+        power_good=bool(flags & 0x02),
+        current_fresh=bool(flags & 0x04),
+        vbus_ok=bool(flags & 0x08),
+        contract=bool(flags & 0x10),
+        pd_on=bool(flags & 0x20),
+        sources_received=bool(flags & 0x40),
+        pd_state=_member(PdState, state),
+        cc_line=cc_line,
+        type_c_current=type_c_current,
+        supply_ma=supply_ma,
+        contract_mv=contract_mv,
+        contract_ma=contract_ma,
+        requested_position=requested_position,
+        messages_received=messages_received,
+        failed_transmissions=failed_transmissions,
+        hard_resets=hard_resets,
+        i2c_errors=i2c_errors,
+        power_good_drops=power_good_drops,
+        sources=tuple(PowerSource(c.u32()) for _ in range(count)),
+        raw=bytes(payload),
     )
 
 
@@ -1084,17 +1406,11 @@ class IsrId(IntEnum):
 
 
 def _op(value: int) -> HealthOp | int:
-    try:
-        return HealthOp(value)
-    except ValueError:
-        return value
+    return _member(HealthOp, value)
 
 
 def _isr(value: int) -> IsrId | int:
-    try:
-        return IsrId(value)
-    except ValueError:
-        return value
+    return _member(IsrId, value)
 
 
 @dataclass(frozen=True)
@@ -1137,6 +1453,58 @@ class WatchdogStatus:
         return bool(self.flags & 0x04)
 
 
+class _At:
+    """A fixed-layout section at a fixed offset of a payload."""
+
+    def __init__(self, offset: int, fmt: str) -> None:
+        self.offset = offset
+        self._struct = struct.Struct(fmt)
+        self.size = self._struct.size
+
+    def unpack_from(self, payload: bytes) -> tuple[int, ...]:
+        return self._struct.unpack_from(payload, self.offset)
+
+
+#: The load estimate of a GET_HEALTH payload of version 6 or later.
+_HEALTH_LOAD = _At(114, "<8HI3H")
+
+
+@dataclass(frozen=True)
+class HealthLoad:
+    """Estimate of the processor load over the last window of about 1 s.
+
+    Shares are in permille of the window (1000 = no idle time).
+
+    Attributes:
+        busy_permille: Time not spent idle.
+        busy_permille_max: Highest ``busy_permille`` since the start.
+        isr_permille: Time in interrupts (part of ``busy_permille``).
+        input_permille: Time reading commands.
+        commands_permille: Time carrying out commands.
+        display_permille: Time reading frames and sending them to panels.
+        background_permille: Time in background work.
+        output_permille: Time writing replies.
+        loops_per_s: Main-loop iterations a second.
+        window_ms: Length of the window (1000 when healthy).
+        windows: Windows completed since the start (stops at 65535); 0 means
+            no estimate yet (every share is 0).
+        windows_dropped: Windows discarded because one step ran too long.
+    """
+
+    busy_permille: int
+    busy_permille_max: int
+    isr_permille: int
+    input_permille: int
+    commands_permille: int
+    display_permille: int
+    background_permille: int
+    output_permille: int
+    loops_per_s: int
+    window_ms: int
+    windows: int
+    windows_dropped: int
+
+
 @dataclass(frozen=True)
 class Health:
     """Controller health counters (GET_HEALTH).
@@ -1174,6 +1542,7 @@ class Health:
         slow_us: Its duration (µs).
         watchdog: Watchdog section (payload version 2+), else None.
         raw: The complete payload, for fields added in later versions.
+        load: Processor load estimate (payload version 6+), else None.
     """
 
     version: int
@@ -1204,6 +1573,7 @@ class Health:
     slow_us: int | None = None
     watchdog: WatchdogStatus | None = None
     raw: bytes = field(default=b"", repr=False)
+    load: HealthLoad | None = None
 
 
 def decode_health(payload: bytes) -> Health:
@@ -1254,6 +1624,14 @@ def decode_health(payload: bytes) -> Health:
             isr_count=c.u32(),
             kicks=c.u32(),
         )
+    if version >= 6:
+        # At a fixed place: the sections before it never move.
+        if len(payload) < _HEALTH_LOAD.offset + _HEALTH_LOAD.size:
+            raise ProtocolError(
+                f"health: version {version} is {len(payload)} bytes, too short "
+                "for its load estimate"
+            )
+        base["load"] = HealthLoad(*_HEALTH_LOAD.unpack_from(payload))
     return Health(raw=bytes(payload), **base)  # type: ignore[arg-type]
 
 

@@ -233,8 +233,11 @@ index space**.
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
 | C2 | GET_CONTROLLER_INFO | `01 C2` | `version:u8, capability:u8, mac[6], n:u8, features[n]` | `version` = 1. This firmware reports capability `0xE3` and `n` = 4. The MAC and the feature list are additive: older firmware sends 2 or 8 bytes. See [capability bits](#capability-and-feature-flags). |
-| CB | GET_FIRMWARE_VERSION | `01 CB` | 46 B: `ver, rows, cols, flags, sha[8], date[10], branch[24]` | ASCII fields right-padded with spaces. Gated by capability bit 7. |
-| CA | GET_HEALTH | `01 CA` | 114 B (`ver` = 5) | Cumulative counters, previous-boot breadcrumb, watchdog state. Layout in `CommandProcessor.cpp:1078-1128`; offsets never move between versions. Gated by capability bit 7. |
+| CB | GET_FIRMWARE_VERSION | `01 CB` | 46 B: `ver, rows, cols, flags, sha[8], date[10], branch[24]` | ASCII fields right-padded with spaces. `rows` is the number of rows the controller drives (see 0xD2). `ver` 2 and later: 0xD2 and 0xD3 exist. Gated by capability bit 7. |
+| CA | GET_HEALTH | `01 CA` | 140 B (`ver` = 6) | Cumulative counters, previous-boot breadcrumb, watchdog state and, from `ver` 6, a processor load estimate at offset 114 (u16 permille: busy, busy max, interrupts, then input, commands, display, background, output; `loops_per_s:u32`; u16 `window_ms`, `windows`, `windows_dropped`). Offsets never move between versions; the library reads the watchdog section of version 2 and the load, and keeps the whole payload in `Health.raw`. Gated by capability bit 7. |
+| D2 | GET_ACTIVE_ROWS | `01 D2` | `rows, build_rows, cols, source` | Panel rows the controller drives, rows the build can drive, columns, and where the number comes from (0 = default: all rows, 1 = stored setting, 2 = damaged record: all rows). Gate: 0xCB `ver` ≥ 2. |
+| 95 | GET_METRONOME | `01 95` | 52 B: `ver` = 1, `flags`, `hz:u16`, `ticks_per_frame:u16`, `pairs`, `lost_ticks:u8`, then u32 `ticks`, `frames`, `late_slots`, `skipped_slots`, `skipped_frames`, `conversions`, `conv_skipped`, `conv_missed`, `samples`, `samples_held`, then u16 `tick_isr_max_us`, `frame_send_us` | Counters of the send clock. `flags`: bit 0 sending, bit 1 supply current sampled, bit 2 analog sampling paused. Feature bit 15. |
+| 9B | GET_POWER_INPUT | `01 9B` | 24 B + `4 × n`: `ver` = 1, `flags`, `pd_state`, `cc`, `type_c_current`, `chip_id`, u16 `imon_x16`, `supply_ma`, `contract_mv`, `contract_ma`, `requested_position`, `n`, `rx_messages:u16`, `tx_failed`, `hard_resets`, `i2c_errors:u16`, `pg_drops`, `last_rx`, then `n` × u32 source power data objects | USB-C power input. `flags`: bit 0 chip answered, 1 power good, 2 current fresh, 3 VBUS present, 4 contract, 5 PD on, 6 source offers received. `pd_state` 0 default power, 1 waiting for the source, 2 requested, 3 accepted, 4 contract, 5 no answer, 6 rejected, 7 bus error. `02 9B 01..03` are bench queries the library does not send. A build that has the command on a board without the input answers status 1 "No power-input hardware on this variant". Feature bit 16. |
 | CC | GET_CRASHREPORT | `01 CC` | 128 B raw | PJRC `arm_fault_info_struct` (44 B) + PJRC breadcrumbs. Not cleared by reading. Gated by firmware flags bit 3. |
 | A8 | SET_TELEMETRY | `02 A8 flags` or `04 A8 flags rate:u16` | empty | bit0 record events (on at boot); bit7 synthetic producer at `rate`/s; bit4 = watchdog bits present, then bit6 watchdog off, bit5 starve watchdog (**resets the controller after 2 s**). Gated by firmware flags bit 2. |
 | A9 | GET_TELEMETRY_BLOCK | `08 A9 ack_seq:u32 max_bytes:u16 flags` | 18-byte header + whole records | Frees records with `seq ≤ ack_seq` (0xFFFFFFFF = no ack), then returns up to min(max_bytes, 178) bytes of records **without** freeing them. Record format below. |
@@ -320,6 +323,7 @@ Feature lists of the three builds (2026-12-30): `arena-10-10-v2` `0x000FFFFF`,
 | 4 | Free-running refresh timer | — |
 | 5 | SD fast path | 0xCD |
 | 6 | SD diagnostics | 0xCE |
+| 7 | The build knows Digital IO 3 and 4 | 0xAE, 0xAF |
 
 ## Pattern file format (.pat)
 

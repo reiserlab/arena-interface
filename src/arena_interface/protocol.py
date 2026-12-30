@@ -23,6 +23,8 @@ __all__ = [
     "Opcode",
     "OperatingMode",
     "PanelDisplayMode",
+    "PdState",
+    "RowsSource",
     "TrialMode",
     "panel_block_size",
     "stream_frame_size",
@@ -79,6 +81,8 @@ class Opcode(IntEnum):
     GET_PATTERN_INFO = 0x88
     GET_SD_ARCHIVE = 0x8A
     PURGE_MEMORY = 0x8F
+    GET_METRONOME = 0x95
+    GET_POWER_INPUT = 0x9B
     SET_AO_VOLTAGE = 0xA0
     GET_AO_VOLTAGE = 0xA1
     SET_AO_LUT = 0xA2
@@ -103,6 +107,7 @@ class Opcode(IntEnum):
     GET_CRASHREPORT = 0xCC
     GET_SD_INFO = 0xCD
     SET_SD_DIAG = 0xCE
+    GET_ACTIVE_ROWS = 0xD2
     SET_FIRMWARE_FILE = 0xE0
     GET_FIRMWARE_INFO = 0xE3
     ALL_ON = 0xFF
@@ -187,6 +192,33 @@ class DioRole(IntEnum):
     IN_TRIGGER = 1
     OUT_PROGRAMMABLE = 2
     OUT_DEBUG_FRAMESCAN = 3
+
+
+class RowsSource(IntEnum):
+    """Where the number of panel rows a controller drives comes from."""
+
+    DEFAULT = 0
+    """Nothing stored: every row of the build."""
+    STORED = 1
+    """The stored setting."""
+    DAMAGED = 2
+    """The stored record is damaged: every row of the build."""
+
+
+class PdState(IntEnum):
+    """State of the USB-C Power Delivery negotiation of the power input."""
+
+    DEFAULT_POWER = 0
+    """USB-C default power: no Power Delivery."""
+    WAITING_FOR_SOURCE = 1
+    REQUESTED = 2
+    ACCEPTED = 3
+    CONTRACT = 4
+    NO_ANSWER = 5
+    """No Power Delivery answer from the source; still listening."""
+    REJECTED = 6
+    BUS_ERROR = 7
+    """The controller cannot reach its USB-C chip."""
 
 
 class AoMode(IntEnum):
@@ -307,6 +339,11 @@ class FirmwareFlag(IntFlag):
     """GET_SD_INFO."""
     SD_DIAG = 0x40
     """SET_SD_DIAG."""
+    DIO34 = 0x80
+    """SET_DIO34 (0xAE) and GET_DIO34 (0xAF): the build knows Digital IO 3 and 4.
+
+    The 0xAF reply says whether the board has the two ports.
+    """
 
 
 #: Panel-block size in bytes for each gray level (header, opcode, pixels, range).

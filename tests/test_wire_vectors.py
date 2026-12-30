@@ -34,6 +34,8 @@ from arena_interface.protocol import (
     GrayLevel,
     OperatingMode,
     PanelDisplayMode,
+    PdState,
+    RowsSource,
     TrialMode,
     panel_block_size,
     stream_frame_size,
@@ -103,6 +105,9 @@ REQUESTS: dict[str, Callable[[], m.Request]] = {
     "get_dio_role": m.get_dio_role,
     "get_crash_report": m.get_crash_report,
     "get_sd_info": m.get_sd_info,
+    "active_rows": m.get_active_rows,
+    "metronome": m.get_metronome,
+    "power_input": m.get_power_input,
 }
 
 #: Requests of the file the library does not build yet, with the reason.
@@ -111,12 +116,9 @@ REQUESTS_NOT_COVERED: dict[str, str] = {
     "panel_inventory_32": "0xD1: not in the library yet",
     "panel_reply_stats": "0xD4: not in the library yet",
     "panel_tail": "0xD8: not in the library yet",
-    "metronome": "0x95: not in the library yet",
-    "power_input": "0x9B: not in the library yet",
     "identity_sweep": "0xD0: not in the library yet",
     "identity_summary": "0xDE: not in the library yet",
     "identity_5": "0xDE: not in the library yet",
-    "active_rows": "0xD2: not in the library yet",
     "pattern_block": "0x8C: not in the library yet",
     "pattern_block_whole": "0x8C: not in the library yet",
     "i2c_scan": "0xB0: not in the library yet",
@@ -164,6 +166,9 @@ def _firmware_version(payload: bytes, js: Js) -> None:
     assert (FirmwareFlag.TELEMETRY in fw.flags) == js["telemetry"]
     assert (FirmwareFlag.SD_FAST_PATH in fw.flags) == js["sdFastPath"]
     assert (FirmwareFlag.CRASH_REPORT in fw.flags) == js["crashReport"]
+    assert (FirmwareFlag.DIO34 in fw.flags) == js["dio34"]
+    assert fw.version == js["ver"]
+    assert (fw.version >= 2) == js["rowsSetting"]
     assert (fw.git_sha, fw.build_date, fw.branch) == (
         js["sha"],
         js["date"],
@@ -184,6 +189,98 @@ def _health(payload: bytes, js: Js) -> None:
     assert (h.loop_count, h.frames_sent) == (js["loopCount"], js["framesSent"])
     assert h.state == ArenaState(js["state"])
     assert h.reset_cause == js["resetCause"]
+    load, js_load = h.load, js["load"]
+    assert load is not None
+    assert (load.busy_permille, load.busy_permille_max, load.isr_permille) == (
+        js_load["busyPermille"],
+        js_load["busyPermilleMax"],
+        js_load["isrPermille"],
+    )
+    assert {
+        "input": load.input_permille,
+        "commands": load.commands_permille,
+        "display": load.display_permille,
+        "background": load.background_permille,
+        "output": load.output_permille,
+    } == js_load["sectionPermille"]
+    assert load.loops_per_s == js_load["loopsPerS"]
+    assert (load.window_ms, load.windows, load.windows_dropped) == (
+        js_load["windowMs"],
+        js_load["windows"],
+        js_load["windowsDropped"],
+    )
+
+
+def _active_rows(payload: bytes, js: Js) -> None:
+    rows = m.decode_active_rows(payload)
+    assert (rows.rows, rows.build_rows, rows.cols) == (
+        js["rows"],
+        js["buildRows"],
+        js["cols"],
+    )
+    assert (int(rows.source), rows.stored) == (js["source"], js["stored"])
+    assert RowsSource(rows.source).name.lower() == js["sourceName"]
+
+
+def _metronome(payload: bytes, js: Js) -> None:
+    met = m.decode_metronome(payload)
+    assert js["version"] == m.METRONOME_RECORD_VERSION
+    assert (met.sending, met.supply_sampled, met.analog_paused) == (
+        js["sending"],
+        js["supplySampled"],
+        js["analogPaused"],
+    )
+    assert (met.metronome_hz, met.ticks_per_frame, met.pairs_per_frame) == (
+        js["metronomeHz"],
+        js["ticksPerFrame"],
+        js["pairsPerFrame"],
+    )
+    assert (met.lost_ticks, met.ticks, met.frames) == (
+        js["lostTicks"],
+        js["ticks"],
+        js["frames"],
+    )
+    assert (met.late_slots, met.skipped_slots, met.skipped_frames) == (
+        js["lateSlots"],
+        js["skippedSlots"],
+        js["skippedFrames"],
+    )
+    assert (met.conversions, met.conversions_skipped, met.conversions_missed) == (
+        js["conversions"],
+        js["conversionsSkipped"],
+        js["conversionsMissed"],
+    )
+    assert (met.samples, met.samples_held) == (js["samples"], js["samplesHeld"])
+    assert (met.tick_isr_max_us, met.frame_send_us) == (
+        js["tickIsrMaxUs"],
+        js["frameSendUs"],
+    )
+
+
+def _power_input(payload: bytes, js: Js) -> None:
+    power = m.decode_power_input(payload)
+    assert js["version"] == m.POWER_INPUT_RECORD_VERSION
+    assert (power.chip, power.power_good, power.current_fresh) == (
+        js["chip"],
+        js["powerGood"],
+        js["currentFresh"],
+    )
+    assert (power.vbus_ok, power.contract, power.pd_on) == (
+        js["vbusOk"],
+        js["contract"],
+        js["pdOn"],
+    )
+    assert int(power.pd_state) == js["pdState"]
+    assert (power.supply_ma, power.contract_mv, power.contract_ma) == (
+        js["supplyMa"],
+        js["contractMv"],
+        js["contractMa"],
+    )
+    assert (power.hard_resets, power.power_good_drops) == (
+        js["hardResets"],
+        js["powerGoodDrops"],
+    )
+    assert [s.raw for s in power.sources] == js["sources"]
 
 
 def _operating_mode(payload: bytes, js: Js) -> None:
@@ -297,6 +394,9 @@ DECODERS: dict[str, Callable[[bytes, Js], None]] = {
     "ArenaWireG6.decodeDioRole": _dio_role,
     "ArenaWireG6.decodeCrashReport": _crash_report,
     "ArenaWireG6.decodeSdInfo": _sd_info,
+    "ArenaWireG6.decodeActiveRows": _active_rows,
+    "G6StudioWire.decodeMetronome": _metronome,
+    "G6StudioWire.decodePowerInput": _power_input,
 }
 
 #: Decoders of the file the library does not have yet, with the reason.
@@ -304,12 +404,9 @@ DECODERS_NOT_COVERED: dict[str, str] = {
     "ArenaWireG6.decodePanelInventory": "0xD0 / 0xD1: not in the library yet",
     "ArenaWireG6.decodePanelReplySummary": "0xD4: not in the library yet",
     "ArenaWireG6.decodePanelTailTable": "0xD8: not in the library yet",
-    "G6StudioWire.decodeMetronome": "0x95: not in the library yet",
-    "G6StudioWire.decodePowerInput": "0x9B: not in the library yet",
     "G6StudioWire.decodeIdentitySummary": "0xDE: not in the library yet",
     "G6StudioWire.decodePanelIdentity": "0xDE: not in the library yet",
     "G6StudioWire.decodeAnalogSamples": "0x97: not in the library yet",
-    "ArenaWireG6.decodeActiveRows": "0xD2: not in the library yet",
     "ArenaWireG6.decodePatternBlock": "0x8C: not in the library yet",
     "ArenaWireG6.decodeI2cScan": "0xB0: not in the library yet",
     "ArenaWireG6.decodeAnalogCal": "0xA7: not in the library yet",
@@ -396,3 +493,7 @@ def test_constants_match_the_javascript_modules() -> None:
         level.name: panel_block_size(level) for level in GrayLevel
     }
     assert const["modeOpenLoop"] == TrialMode.OPEN_LOOP
+    assert [x.name.lower() for x in RowsSource] == const["activeRowsSourceNames"]
+    assert len(PdState) == len(const["pdStateNames"])
+    assert const["pdStateNames"][PdState.CONTRACT] == "contract"
+    assert const["pdStateNames"][PdState.BUS_ERROR] == "bus error"

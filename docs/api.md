@@ -79,13 +79,19 @@ listed here only to group the reference by topic.
       members:
         - ControllerInfo
         - FirmwareVersion
+        - ActiveRows
         - FramePosition
         - PatternInfo
         - OperatingModeStatus
         - AnalogInputs
         - DioPort
         - Health
+        - HealthLoad
         - WatchdogStatus
+        - MetronomeStatus
+        - PowerInputStatus
+        - PowerSource
+        - FirmwareRecord
         - HealthOp
         - IsrId
         - CrashReport
@@ -109,6 +115,8 @@ listed here only to group the reference by topic.
         - Capability
         - Feature
         - FirmwareFlag
+        - RowsSource
+        - PdState
         - ErrorCode
 
 ## Exceptions

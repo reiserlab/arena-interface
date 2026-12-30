@@ -509,8 +509,30 @@ counted (`sampler.skipped`). Each reading is one USB round trip of about
 ## Diagnostics and panel firmware
 
 `dev.diagnostics` has the controller's health counters (uptime, loop and SD
-timing, and what the previous boot was doing when it last reset), the last
-CPU fault, SD card identity, debug-text output and the panel SPI clock.
+timing, an estimate of the processor load, and what the previous boot was
+doing when it last reset), the last CPU fault, SD card identity, debug-text
+output and the panel SPI clock.
+
+```python
+if dev.supports(Feature.MODES):
+    met = dev.diagnostics.metronome()  # the clock that sends frames
+    print(met.frames, met.late_slots, met.skipped_frames)
+
+if dev.supports(Feature.POWER_INPUT):  # boards with the USB-C power input
+    power = dev.diagnostics.power_input()
+    if power.contract:
+        print(power.contract_mv, "mV")
+    if power.current_fresh:            # otherwise the number is an old one
+        print(power.supply_ma, "mA")
+
+if dev.supports(FirmwareRecord(2)):
+    rows = dev.active_rows()           # e.g. 2 of the 4 rows of the build
+    print(rows.rows, rows.build_rows, rows.stored)
+```
+
+Each of these calls is one request on the same link as the display commands,
+and the controller records every command in its telemetry ring. Read them
+before and after a trial, not at a high rate during one.
 
 `dev.panel_firmware` stores a panel firmware image on the SD card, then
 programs and verifies panels one at a time, by panel number (the first panel

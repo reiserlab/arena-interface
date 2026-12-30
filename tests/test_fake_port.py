@@ -27,6 +27,8 @@ from arena_interface.protocol import (
     Opcode,
     OperatingMode,
     PanelDisplayMode,
+    PdState,
+    RowsSource,
     stream_frame_size,
 )
 from arena_interface.telemetry import CommandRecord, StateRecord, decode_telemetry_block
@@ -756,6 +758,119 @@ def test_health(link: Transport) -> None:
     assert health.current_frame == 3
     assert health.frame_position_commands == 1
     assert health.sd_mounted and health.pattern_open and health.display_active
+    assert health.version == 6
+
+
+def test_health_load_comes_with_the_first_completed_window(
+    link: Transport, ctrl: FakeController
+) -> None:
+    load = m.decode_health(ok(link, m.get_health())).load
+    assert load is not None
+    # No window has completed in the first second: no estimate, all zero.
+    assert (load.windows, load.busy_permille, load.loops_per_s) == (0, 0, 0)
+    ctrl._boot_time -= 3.0  # three seconds later
+    load = m.decode_health(ok(link, m.get_health())).load
+    assert load is not None
+    assert load.windows == 3 and load.window_ms == 1000
+    assert 0 < load.busy_permille <= load.busy_permille_max <= 1000
+
+
+def test_firmware_version_record(link: Transport) -> None:
+    fw = m.decode_firmware_version(ok(link, m.get_firmware_version()))
+    assert fw.version == 2 and (fw.rows, fw.cols) == (2, 10)
+
+
+def test_active_rows(link: Transport) -> None:
+    rows = m.decode_active_rows(ok(link, m.get_active_rows()))
+    assert (rows.rows, rows.build_rows, rows.cols) == (2, 2, 10)
+    assert rows.source is RowsSource.DEFAULT
+
+
+def test_active_rows_of_a_build_set_to_fewer_rows() -> None:
+    ctrl = FakeController(rows=2, cols=10, build_rows=4)
+    with Transport(FakePort(ctrl)) as link:
+        rows = m.decode_active_rows(ok(link, m.get_active_rows()))
+        assert (rows.rows, rows.build_rows) == (2, 4) and rows.stored
+        # The version record follows the setting.
+        assert m.decode_firmware_version(ok(link, m.get_firmware_version())).rows == 2
+    with pytest.raises(ValueError, match="cannot drive"):
+        FakeController(rows=4, cols=10, build_rows=2)
+
+
+def test_metronome_counts_frames(link: Transport, ctrl: FakeController) -> None:
+    idle = m.decode_metronome(ok(link, m.get_metronome()))
+    assert not idle.sending and idle.metronome_hz == 8000
+    assert (idle.ticks_per_frame, idle.pairs_per_frame) == (20, 10)
+    ok(link, m.set_refresh_rate(200))
+    ok(link, m.all_on())
+    time.sleep(0.05)
+    busy = m.decode_metronome(ok(link, m.get_metronome()))
+    assert busy.sending and busy.ticks_per_frame == 40
+    assert busy.frames > idle.frames and busy.ticks > idle.ticks
+    assert not busy.supply_sampled  # no power input on this board
+    # Its own count: clearing the frames-sent counter leaves it.
+    ok(link, m.reset_frames_sent())
+    assert m.decode_u32(ok(link, m.get_frames_sent())) < busy.frames
+    assert m.decode_metronome(ok(link, m.get_metronome())).frames >= busy.frames
+
+
+def test_power_input() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES | Feature.POWER_INPUT)
+    with Transport(FakePort(ctrl)) as link:
+        power = m.decode_power_input(ok(link, m.get_power_input()))
+        assert power.contract and power.pd_state is PdState.CONTRACT
+        # The firmware asks for about 5 V, whatever else the source offers.
+        assert (power.contract_mv, power.contract_ma) == (5000, 3000)
+        assert [s.millivolts for s in power.sources] == [5000, 9000, 15000, 20000]
+        assert power.requested_source is power.sources[0]
+        assert m.decode_metronome(ok(link, m.get_metronome())).supply_sampled
+        assert raw(link, bytes([0x02, 0x9B, 0x01])).status == 1
+
+
+@pytest.mark.parametrize(
+    ("frame", "kwargs"),
+    [
+        (bytes([0x01, 0xD2]), {"firmware_record": 1}),
+        (bytes([0x01, 0xD2]), {"capabilities": Capability.G6_MODE}),
+        (bytes([0x01, 0x95]), {"features": Feature.RANGE}),
+        (bytes([0x01, 0x9B]), {"features": Feature.RANGE | Feature.MODES}),
+    ],
+)
+def test_commands_a_build_lacks_show_the_glyph(
+    frame: bytes, kwargs: dict[str, object]
+) -> None:
+    # What the library's gates protect against: sent raw, the command is unknown.
+    ctrl = FakeController(**kwargs)  # type: ignore[arg-type]
+    with Transport(FakePort(ctrl)) as link:
+        assert raw(link, frame).status == ErrorCode.UNKNOWN_CMD
+        assert ctrl.state is ArenaState.ERROR_DISPLAY
+
+
+def test_power_input_on_a_board_without_one_is_refused_in_the_reply() -> None:
+    # A build newer than the power input knows the command: no glyph, the
+    # display runs on. (The library does not send it without the feature.)
+    ctrl = FakeController(
+        features=Feature.RANGE | Feature.MODES | Feature.LARGER_PATTERN
+    )
+    with Transport(FakePort(ctrl)) as link:
+        ok(link, m.all_on())
+        reply = raw(link, bytes([0x01, 0x9B]))
+        assert reply.status == 1
+        assert reply.text == "No power-input hardware on this variant"
+        assert ctrl.state is ArenaState.ALL_ON
+
+
+def test_rows_source_of_the_simulated_controller() -> None:
+    stored = FakeController(rows=4, cols=10, rows_source=RowsSource.STORED)
+    with Transport(FakePort(stored)) as link:
+        rows = m.decode_active_rows(ok(link, m.get_active_rows()))
+        assert (rows.rows, rows.build_rows, rows.stored) == (4, 4, True)
+    damaged = FakeController(rows=4, cols=10, rows_source=RowsSource.DAMAGED)
+    with Transport(FakePort(damaged)) as link:
+        rows = m.decode_active_rows(ok(link, m.get_active_rows()))
+        assert rows.source is RowsSource.DAMAGED
+    with pytest.raises(ValueError, match="all its rows"):
+        FakeController(rows=2, build_rows=4, rows_source=RowsSource.DEFAULT)
 
 
 def test_crash_report_empty(link: Transport) -> None:

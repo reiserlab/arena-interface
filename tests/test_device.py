@@ -23,6 +23,7 @@ from arena_interface import (
     ErrorCode,
     Feature,
     FirmwareFlag,
+    FirmwareRecord,
     OperatingMode,
     PanelDisplayMode,
     Pattern,
@@ -206,6 +207,44 @@ def test_feature_bits_gate_commands() -> None:
         with pytest.raises(UnsupportedCommand, match="feature PANEL_RAW"):
             dev._send(request)
         assert len(ctrl.received) == sent
+
+
+def test_active_rows_needs_the_newer_version_record() -> None:
+    with Device.open(simulate=FakeController(build_rows=4)) as dev:
+        rows = dev.active_rows()
+        assert (rows.rows, rows.build_rows, rows.stored) == (2, 4, True)
+        assert dev.arena_shape == (2, 10)
+    old = FakeController(firmware_record=1)
+    with Device.open(simulate=old) as dev:
+        assert not dev.supports(FirmwareRecord(2))
+        sent = len(old.received)
+        with pytest.raises(UnsupportedCommand, match="version 2 of the firmware"):
+            dev.active_rows()
+        assert len(old.received) == sent
+    # Firmware that cannot report its version at all has no such command either.
+    oldest = FakeController(capabilities=Capability.G6_MODE)
+    dev = Device.open(simulate=oldest, arena_shape=(2, 10))
+    with dev, pytest.raises(UnsupportedCommand):
+        dev.active_rows()
+
+
+def test_metronome_and_power_input() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES | Feature.POWER_INPUT)
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.diagnostics.metronome().metronome_hz == 8000
+        assert dev.diagnostics.power_input().contract_mv == 5000
+        load = dev.diagnostics.health().load
+        assert load is not None and load.windows == 0  # the first second
+    plain = FakeController()  # a board without the USB-C power input
+    with Device.open(simulate=plain) as dev:
+        sent = len(plain.received)
+        with pytest.raises(UnsupportedCommand, match="POWER_INPUT"):
+            dev.diagnostics.power_input()
+        assert len(plain.received) == sent
+    older = FakeController(features=Feature.RANGE)
+    dev = Device.open(simulate=older)
+    with dev, pytest.raises(UnsupportedCommand, match="MODES"):
+        dev.diagnostics.metronome()
 
 
 def _info_reply(ctrl: FakeController) -> bytes:

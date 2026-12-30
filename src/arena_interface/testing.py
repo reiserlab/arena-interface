@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 import serial
 
 from ._crc import crc8_autosar, crc16_ccitt_false, crc32
-from .messages import Requirement
+from .messages import FirmwareRecord, Requirement
 from .protocol import (
     DURATION_TICK_S,
     FRAME_PREFIX_SIZE,
@@ -53,6 +53,7 @@ from .protocol import (
     FirmwareFlag,
     GrayLevel,
     Opcode,
+    RowsSource,
     panel_block_size,
     stream_frame_size,
 )
@@ -113,6 +114,9 @@ _GATES: dict[int, Requirement] = {
     Opcode.SET_SD_DIAG: FirmwareFlag.SD_DIAG,
     Opcode.SET_OPERATING_MODE: Feature.MODES,
     Opcode.GET_OPERATING_MODE: Feature.MODES,
+    Opcode.GET_METRONOME: Feature.MODES,
+    Opcode.GET_POWER_INPUT: Feature.POWER_INPUT,
+    Opcode.GET_ACTIVE_ROWS: FirmwareRecord(2),
 }
 
 
@@ -230,6 +234,13 @@ class FakeController:
             GET_PATTERN_INFO sends 12 bytes, and STOP_DISPLAY blanks the
             display without turning the outputs off.
         mac: Controller MAC address bytes.
+        build_rows: Panel rows the build can drive, when it is set to drive
+            fewer (``rows`` of them). None: the build drives ``rows`` rows.
+        rows_source: Where the number of rows comes from, as GET_ACTIVE_ROWS
+            reports it. None: stored when ``rows`` is below ``build_rows``,
+            else the default.
+        firmware_record: Version of the GET_FIRMWARE_VERSION record. Version
+            1 simulates firmware without GET_ACTIVE_ROWS.
         board_id: Arena board the build is for, as GET_OPERATING_MODE reports
             it (2 = 10-10 v2, 3 = 10-14). The board does not follow from the
             panel grid: both of these are 4 x 10 builds.
@@ -262,6 +273,9 @@ class FakeController:
         firmware_flags: FirmwareFlag = _DEFAULT_FLAGS,
         features: Feature | None = _DEFAULT_FEATURES,
         mac: bytes = bytes.fromhex("04e9e5000001"),
+        build_rows: int | None = None,
+        rows_source: RowsSource | None = None,
+        firmware_record: int = 2,
         board_id: int = 2,
         git_sha: str = "fake0001",
         branch: str = "simulated",
@@ -274,6 +288,19 @@ class FakeController:
         self.features = Feature(0) if features is None else Feature(features)
         self._feature_list = features is not None
         self.mac = bytes(mac)
+        self.build_rows = rows if build_rows is None else build_rows
+        if not 1 <= rows <= self.build_rows:
+            raise ValueError(
+                f"a build for {self.build_rows} rows cannot drive {rows} rows"
+            )
+        if rows_source is None:
+            rows_source = (
+                RowsSource.STORED if rows < self.build_rows else RowsSource.DEFAULT
+            )
+        self.rows_source = RowsSource(rows_source)
+        if self.rows_source != RowsSource.STORED and rows != self.build_rows:
+            raise ValueError("without a stored setting a build drives all its rows")
+        self.firmware_record = firmware_record
         self.board_id = board_id  # constants.h board_id_*
         if Feature.MODES in self.features and not self._rate_valid(_MODE_TABLE[0][1]):
             raise ValueError(
@@ -382,6 +409,7 @@ class FakeController:
         self._refresh_hz = self._default_refresh(GrayLevel.GS16)
         self._refresh_explicit = False
         self._frames_sent = 0.0
+        self._metronome_frames = 0.0  # its own count: 0x34 does not clear it
         self._frames_clock = now
         self._spi_mhz = 25
         self._diag_on = False
@@ -446,7 +474,9 @@ class FakeController:
     def _tick(self) -> None:
         now = time.monotonic()
         if self._state != ArenaState.ALL_OFF:
-            self._frames_sent += (now - self._frames_clock) * self._refresh_hz
+            sent = (now - self._frames_clock) * self._refresh_hz
+            self._frames_sent += sent
+            self._metronome_frames += sent
         self._frames_clock = now
         if self._state == ArenaState.ERROR_DISPLAY and now >= self._error_until:
             self._enter_all_off()
@@ -784,12 +814,22 @@ class FakeController:
 
     def _implements(self, op: int) -> bool:
         gate = _GATES.get(op)
+        if op == Opcode.GET_POWER_INPUT:
+            # Every build since the power input (feature bit 16) knows the
+            # command; a board without the hardware refuses it in the reply.
+            return int(self.features) >> 16 != 0
         if isinstance(gate, Capability):
             return gate in self.capabilities
         if isinstance(gate, Feature):
             return gate in self.features
         if isinstance(gate, FirmwareFlag):
             return gate in self.firmware_flags
+        if isinstance(gate, FirmwareRecord):
+            # The record comes with GET_FIRMWARE_VERSION, which needs HEALTH.
+            return (
+                Capability.HEALTH in self.capabilities
+                and self.firmware_record >= gate.version
+            )
         return True
 
     def _display_running(self) -> bool:
@@ -1317,7 +1357,7 @@ class FakeController:
 
     def _firmware_version(self, p: bytes) -> bytes:
         payload = (
-            bytes([1, self.rows, self.cols, self.firmware_flags])
+            bytes([self.firmware_record, self.rows, self.cols, self.firmware_flags])
             + self.git_sha.encode()[:8].ljust(8)
             + self.build_date.encode()[:10].ljust(10)
             + self.branch.encode()[:24].ljust(24)
@@ -1332,12 +1372,12 @@ class FakeController:
             | (0x04 if self._display_running() else 0)
             | (0x08 if self._boot_count else 0)
         )
-        payload = bytearray(114)
+        payload = bytearray(140)
         struct.pack_into(
             "<BBIIIIIIBIIIIBHIBI",
             payload,
             0,
-            5,
+            6,
             flags,
             uptime_ms & 0xFFFFFFFF,
             uptime_ms * 50 & 0xFFFFFFFF,  # loop count
@@ -1356,7 +1396,96 @@ class FakeController:
             4 if self._boot_count else 0,
             0,
         )
+        # Version 6: the load estimate, at a fixed place. Shares in permille:
+        # busy, its maximum, interrupts, then input, commands, display,
+        # background and output; loops a second; window; windows; dropped.
+        # The firmware publishes one estimate for each completed window of
+        # about 1 s, so there is none (all zero) in the first second. The
+        # simulation does not model load: the values are fixed.
+        windows = min(uptime_ms // 1000, 0xFFFF)
+        if windows:
+            struct.pack_into(
+                "<8HI3H",
+                payload,
+                114,
+                *(65, 520, 30),
+                *(10, 20, 0, 20, 15),
+                52000,
+                *(1000, windows, 0),
+            )
         return _resp(Opcode.GET_HEALTH, 0, bytes(payload))
+
+    def _active_rows(self, p: bytes) -> bytes:
+        return _resp(
+            Opcode.GET_ACTIVE_ROWS,
+            0,
+            bytes([self.rows, self.build_rows, self.cols, self.rows_source]),
+        )
+
+    def _metronome(self, p: bytes) -> bytes:
+        self._tick()
+        ticks = int((time.monotonic() - self._boot_time) * _METRONOME_HZ)
+        flags = (0x01 if self._display_running() else 0) | (
+            0x02 if Feature.POWER_INPUT in self.features else 0
+        )
+        payload = struct.pack(
+            "<BBHHBB10IHH",
+            1,
+            flags,
+            _METRONOME_HZ,
+            _METRONOME_HZ // self._refresh_hz,
+            self._pairs(),
+            0,  # lost ticks
+            ticks & 0xFFFFFFFF,
+            int(self._metronome_frames) & 0xFFFFFFFF,
+            0,  # late slots
+            0,  # skipped slots
+            0,  # skipped frames
+            ticks * 3 // 4 & 0xFFFFFFFF,  # conversions taken
+            ticks // 8 & 0xFFFFFFFF,  # conversions skipped
+            0,  # conversions missed
+            ticks // 8 & 0xFFFFFFFF,  # 1 ms samples
+            0,  # samples held
+            38,  # longest tick interrupt, µs
+            1100 if self._display_running() else 0,  # last frame, µs
+        )
+        return _resp(Opcode.GET_METRONOME, 0, payload)
+
+    def _power_input(self, p: bytes) -> bytes:
+        op = Opcode.GET_POWER_INPUT
+        if Feature.POWER_INPUT not in self.features:
+            # The build has the command, the board has no USB-C power input.
+            return _resp(op, 1, "No power-input hardware on this variant")
+        if p:
+            # [02 9B 01..03] are bench queries the simulation does not have.
+            return _resp(
+                op, 1, "Expected [01 9B], [02 9B 01], [02 9B 02] or [02 9B 03]"
+            )
+        # A source that offers 5, 9, 15 and 20 V; the contract is 5 V, 3 A (the
+        # firmware asks only for a fixed supply of about 5 V).
+        offers = [(mv // 50) << 10 | 300 for mv in (5000, 9000, 15000, 20000)]
+        payload = struct.pack(
+            "<6B4H2BH2BH2B",
+            1,
+            0x7F,  # chip, power good, current fresh, VBUS, contract, PD on, offers
+            4,  # contract
+            1,  # CC line
+            3,  # 3 A advertised
+            0x91,  # chip id
+            1500 * 16,  # filtered current reading
+            1500,  # supply mA
+            5000,
+            3000,
+            1,  # offer asked for
+            len(offers),
+            12,  # messages received
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        return _resp(op, 0, payload + struct.pack(f"<{len(offers)}I", *offers))
 
     def _crash_report(self, p: bytes) -> bytes:
         return _resp(Opcode.GET_CRASHREPORT, 0, bytes(128))
@@ -1529,6 +1658,9 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.GET_CONTROLLER_INFO: FakeController._controller_info,
     Opcode.GET_FIRMWARE_VERSION: FakeController._firmware_version,
     Opcode.GET_HEALTH: FakeController._health,
+    Opcode.GET_ACTIVE_ROWS: FakeController._active_rows,
+    Opcode.GET_METRONOME: FakeController._metronome,
+    Opcode.GET_POWER_INPUT: FakeController._power_input,
     Opcode.GET_CRASHREPORT: FakeController._crash_report,
     Opcode.SET_TELEMETRY: FakeController._set_telemetry,
     Opcode.GET_TELEMETRY_BLOCK: FakeController._telemetry_block,

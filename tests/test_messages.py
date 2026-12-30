@@ -1,3 +1,4 @@
+import dataclasses
 import struct
 
 import pytest
@@ -17,6 +18,8 @@ from arena_interface.protocol import (
     Opcode,
     OperatingMode,
     PanelDisplayMode,
+    PdState,
+    RowsSource,
     TrialMode,
     stream_frame_size,
 )
@@ -487,6 +490,126 @@ def test_decode_firmware_version() -> None:
     assert FirmwareFlag.TELEMETRY in v.flags
     assert FirmwareFlag.DEBUG_BUILD not in v.flags
     assert str(v) == "06a6f25* 2x10 2026-09-12 feat/controller-health"
+    assert v.version == 1
+    assert FirmwareFlag.DIO34 not in v.flags
+    v2 = m.decode_firmware_version(bytes([2, 2, 10, 0xA4]) + payload[4:])
+    assert v2.version == 2 and FirmwareFlag.DIO34 in v2.flags
+
+
+def test_new_identity_requests() -> None:
+    assert m.get_active_rows().frame == bytes([0x01, 0xD2])
+    assert m.get_active_rows().requires == m.FirmwareRecord(2)
+    assert m.get_metronome().frame == bytes([0x01, 0x95])
+    assert m.get_metronome().requires is Feature.MODES
+    assert m.get_power_input().frame == bytes([0x01, 0x9B])
+    assert m.get_power_input().requires is Feature.POWER_INPUT
+
+
+def test_decode_active_rows() -> None:
+    rows = m.decode_active_rows(bytes([2, 4, 10, 1]))
+    assert (rows.rows, rows.build_rows, rows.cols) == (2, 4, 10)
+    assert rows.source is RowsSource.STORED and rows.stored
+    assert not m.decode_active_rows(bytes([4, 4, 10, 0])).stored
+    assert m.decode_active_rows(bytes([4, 4, 10, 2])).source is RowsSource.DAMAGED
+    assert m.decode_active_rows(bytes([4, 4, 10, 9])).source == 9  # a later source
+    for bad in ([0, 4, 10, 0], [5, 4, 10, 0], [2, 4, 0, 0]):
+        with pytest.raises(ProtocolError, match="not an arena"):
+            m.decode_active_rows(bytes(bad))
+    with pytest.raises(ProtocolError):
+        m.decode_active_rows(bytes([2, 4, 10]))
+
+
+def _metronome_payload() -> bytes:
+    return struct.pack(
+        "<BBHHBB10IHH",
+        *(1, 0x05, 8000, 20, 10, 3),
+        *(65600, 3280, 7, 2, 1, 49200, 8200, 4, 8200, 5),
+        *(38, 1100),
+    )
+
+
+def test_decode_metronome() -> None:
+    payload = _metronome_payload()
+    assert len(payload) == 52
+    met = m.decode_metronome(payload)
+    assert met.sending and not met.supply_sampled and met.analog_paused
+    assert (met.metronome_hz, met.ticks_per_frame, met.pairs_per_frame) == (
+        8000,
+        20,
+        10,
+    )
+    assert (met.lost_ticks, met.ticks, met.frames) == (3, 65600, 3280)
+    assert (met.late_slots, met.skipped_slots, met.skipped_frames) == (7, 2, 1)
+    assert (met.conversions, met.conversions_skipped, met.conversions_missed) == (
+        49200,
+        8200,
+        4,
+    )
+    assert (met.samples, met.samples_held) == (8200, 5)
+    assert (met.tick_isr_max_us, met.frame_send_us) == (38, 1100)
+    # A longer record of the same version is read; another version is not.
+    assert m.decode_metronome(payload + b"\x00\x00") == met
+    with pytest.raises(ProtocolError, match="version 2"):
+        m.decode_metronome(bytes([2]) + payload[1:])
+    with pytest.raises(ProtocolError):
+        m.decode_metronome(payload[:51])
+
+
+def _power_payload(offers: list[int]) -> bytes:
+    head = struct.pack(
+        "<6B4H2BH2BH2B",
+        *(1, 0x5B, 4, 2, 3, 0x91),
+        *(2912, 182, 20000, 3000),
+        *(4, len(offers)),
+        12,
+        *(1, 2),
+        3,
+        *(4, 0x81),
+    )
+    return head + struct.pack(f"<{len(offers)}I", *offers)
+
+
+def test_decode_power_input() -> None:
+    fixed_20v = (20000 // 50) << 10 | 300
+    variable = 0x8000_0000 | 1234
+    power = m.decode_power_input(_power_payload([102700, fixed_20v, variable]))
+    assert power.chip and power.power_good and not power.current_fresh
+    assert power.vbus_ok and power.contract and not power.pd_on
+    assert power.sources_received
+    assert power.pd_state is PdState.CONTRACT
+    assert (power.cc_line, power.type_c_current) == (2, 3)
+    assert (power.supply_ma, power.contract_mv, power.contract_ma) == (
+        182,
+        20000,
+        3000,
+    )
+    assert power.requested_position == 4
+    assert (power.messages_received, power.failed_transmissions) == (12, 1)
+    assert (power.hard_resets, power.i2c_errors, power.power_good_drops) == (2, 3, 4)
+    assert [(s.fixed, s.millivolts, s.milliamps) for s in power.sources] == [
+        (True, 5000, 3000),
+        (True, 20000, 3000),
+        (False, None, None),
+    ]
+    assert len(power.raw) == 36
+    assert power.requested_source is None  # position 4 of three offers
+    assert m.decode_power_input(
+        _power_payload([102700, fixed_20v, variable, fixed_20v])
+    ).requested_source == m.PowerSource(fixed_20v)
+
+
+def test_decode_power_input_refuses_what_it_cannot_read() -> None:
+    payload = _power_payload([102700])
+    assert m.decode_power_input(_power_payload([])).sources == ()
+    with pytest.raises(ProtocolError, match="version 2"):
+        m.decode_power_input(bytes([2]) + payload[1:])
+    with pytest.raises(ProtocolError):
+        m.decode_power_input(payload[:23])
+    with pytest.raises(ProtocolError):  # the record names one offer more than it holds
+        m.decode_power_input(payload[:-1])
+    state = bytearray(payload)
+    state[2] = 9  # a state a later firmware may add
+    assert m.decode_power_input(bytes(state)).pd_state == 9
 
 
 def _health_payload(version: int, length: int) -> bytes:
@@ -544,6 +667,42 @@ def test_decode_health_v5() -> None:
     assert h.watchdog.previous_pc_captured
     assert h.watchdog.kicks == 314
     assert len(h.raw) == 114
+    assert h.load is None
+
+
+def test_decode_health_v6_load() -> None:
+    payload = bytearray(_health_payload(6, 140))
+    struct.pack_into(
+        "<8HI3H", payload, 114, 65, 520, 30, 10, 20, 5, 20, 10, 52000, 1000, 7, 1
+    )
+    load = m.decode_health(bytes(payload)).load
+    assert load is not None
+    assert (load.busy_permille, load.busy_permille_max, load.isr_permille) == (
+        65,
+        520,
+        30,
+    )
+    assert (
+        load.input_permille,
+        load.commands_permille,
+        load.display_permille,
+        load.background_permille,
+        load.output_permille,
+    ) == (10, 20, 5, 20, 10)
+    assert load.loops_per_s == 52000
+    assert (load.window_ms, load.windows, load.windows_dropped) == (1000, 7, 1)
+    # Version 6 cut short is not a health record.
+    with pytest.raises(ProtocolError, match="too short for its load"):
+        m.decode_health(bytes(payload[:139]))
+    # Version 5 has no estimate, whatever bytes follow.
+    payload[0] = 5
+    assert m.decode_health(bytes(payload)).load is None
+
+
+def test_health_keeps_the_order_of_its_fields() -> None:
+    # `load` was added after `raw`: code that passes `raw` by position still works.
+    names = [f.name for f in dataclasses.fields(m.Health)]
+    assert names[-2:] == ["raw", "load"]
 
 
 def test_decode_health_v1_base_only() -> None:

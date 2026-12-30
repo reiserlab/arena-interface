@@ -43,16 +43,20 @@ from .errors import (
 )
 from .framing import Response
 from .messages import (
+    ActiveRows,
     AnalogInputs,
     ControllerInfo,
     CrashReport,
     DioPort,
     FirmwareImageInfo,
+    FirmwareRecord,
     FirmwareVersion,
     FramePosition,
     Health,
+    MetronomeStatus,
     OperatingModeStatus,
     PatternInfo,
+    PowerInputStatus,
     Request,
     Requirement,
     SdInfo,
@@ -117,6 +121,8 @@ CLOSE_TIMEOUT = 0.5
 
 
 def _describe(requirement: Requirement) -> str:
+    if isinstance(requirement, FirmwareRecord):
+        return f"{requirement.name} of the firmware version record"
     if isinstance(requirement, Capability):
         kind = "capability"
     elif isinstance(requirement, Feature):
@@ -487,6 +493,17 @@ class Device:
             return self.firmware.rows, self.firmware.cols
         return self._user_shape
 
+    def active_rows(self) -> ActiveRows:
+        """Panel rows the controller drives, and how many its build can drive.
+
+        One build drives an arena with fewer rows than it was built for when
+        it is set so; ``arena_shape`` already follows the setting.
+
+        Raises:
+            UnsupportedCommand: The firmware does not report the setting.
+        """
+        return m.decode_active_rows(self._send(m.get_active_rows()).payload)
+
     @property
     def panel_count(self) -> int | None:
         """Number of panels the firmware drives, if known."""
@@ -530,6 +547,9 @@ class Device:
     def supports(self, requirement: Requirement) -> bool:
         """True if the controller advertises a capability, firmware flag or feature.
 
+        A ``FirmwareRecord`` asks for a version of the firmware version
+        record, for the few commands that came with one.
+
         Commands added to the firmware over time are tied to a
         [`Feature`][arena_interface.protocol.Feature] bit. The library checks
         the bit before it sends such a command, because a controller shows an
@@ -541,6 +561,9 @@ class Device:
             ...     dev.supports(Feature.PANEL_RAW)
             False
         """
+        if isinstance(requirement, FirmwareRecord):
+            firmware = self.firmware  # read once: a reconnect may replace it
+            return firmware is not None and firmware.version >= requirement.version
         if isinstance(requirement, Capability):
             return requirement in self.capabilities
         if isinstance(requirement, Feature):
@@ -1746,6 +1769,19 @@ class Diagnostics:
     def health(self) -> Health:
         """Controller health counters and previous-boot breadcrumbs."""
         return m.decode_health(self._dev._send(m.get_health()).payload)
+
+    def metronome(self) -> MetronomeStatus:
+        """Counters of the clock that sends frames: late and skipped sends."""
+        return m.decode_metronome(self._dev._send(m.get_metronome()).payload)
+
+    def power_input(self) -> PowerInputStatus:
+        """State of the USB-C power input (boards that have one).
+
+        Raises:
+            UnsupportedCommand: The firmware has no power input
+                (``Feature.POWER_INPUT``).
+        """
+        return m.decode_power_input(self._dev._send(m.get_power_input()).payload)
 
     def crash_report(self) -> CrashReport:
         """The last CPU fault recorded by the controller, if any."""
