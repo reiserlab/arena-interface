@@ -8,6 +8,7 @@ import struct
 import time
 import zipfile
 from collections.abc import Iterator
+from dataclasses import replace
 
 import pytest
 
@@ -27,6 +28,9 @@ from arena_interface.protocol import (
     Opcode,
     OperatingMode,
     PanelDisplayMode,
+    PanelInventoryFlag,
+    PanelScan,
+    PanelStatus,
     PdState,
     RowsSource,
     stream_frame_size,
@@ -1003,3 +1007,252 @@ def test_make_test_pattern_layout() -> None:
     assert data[:4] == b"G6PT"
     assert len(data) == 18 + 3 * (4 + 20 * 53 + 2)
     assert struct.unpack_from("<H", data, 6)[0] == 3
+
+
+# -- the panels as a fleet ---------------------------------------------------
+
+
+def _panel_image(app: bytes) -> bytes:
+    """A panel firmware file: the image and its 32-byte footer."""
+    footer = b"G6PANFW\x00" + b"sim".ljust(16, b"\x00")
+    return app + footer + struct.pack("<II", crc32(app), len(app))
+
+
+def inventory(link: Transport, first: int = 0) -> m.PanelInventory:
+    return m.decode_panel_inventory(ok(link, m.get_panel_inventory(first)))
+
+
+def test_inventory_after_a_start(link: Transport) -> None:
+    inv = inventory(link)
+    assert inv.complete and inv.settled and inv.panel_count == 20
+    assert inv.present == tuple(range(1, 21)) and inv.absent == ()
+    # No panel image on the controller: fingerprints of a prefix, no reference.
+    assert PanelInventoryFlag.FP_PREFIX in inv.flags
+    assert PanelInventoryFlag.REF_PRESENT not in inv.flags
+    assert {e.status for e in inv.entries} == {PanelStatus.FW_NO_REFERENCE}
+    assert len(set(inv.fingerprints.values())) == 1 and len(inv.fingerprints) == 20
+
+
+def test_presence_scan_finds_a_missing_panel(
+    link: Transport, ctrl: FakeController
+) -> None:
+    before = inventory(link)
+    ctrl.absent_panels = {8}
+    assert inventory(link).absent == ()  # not noticed without a scan
+    after = m.decode_panel_inventory(ok(link, m.panel_inventory_scan()))
+    assert after.absent == (8,) and len(after.present) == 19
+    assert after.scan_id != before.scan_id
+    assert after.entries[7].crc32 == 0 and 8 not in after.fingerprints
+    assert after.fingerprints[7] == before.fingerprints[7]  # the others keep theirs
+    # The panel comes back: present, not fingerprinted until the next sweep.
+    ctrl.absent_panels = set()
+    back = m.decode_panel_inventory(ok(link, m.panel_inventory_scan()))
+    assert back.entries[7].status is PanelStatus.PRESENT and 8 not in back.fingerprints
+    swept = m.decode_panel_inventory(
+        ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
+    )
+    assert swept.entries[7].status is PanelStatus.FW_NO_REFERENCE
+
+
+def test_fingerprints_compare_with_the_stored_panel_image(
+    link: Transport, ctrl: FakeController
+) -> None:
+    app = bytes(range(256)) * 8
+    image = _panel_image(app)
+    ok(link, m.set_firmware_file(image))
+    info = m.decode_firmware_info(ok(link, m.get_firmware_info()))
+    before = inventory(link)
+    ok(link, m.program_panel(3))
+    # Programming changes the panel, not what the inventory holds.
+    assert inventory(link) == replace(before, age_ms=inventory(link).age_ms)
+    inv = m.decode_panel_inventory(
+        ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
+    )
+    assert PanelInventoryFlag.REF_PRESENT in inv.flags
+    assert PanelInventoryFlag.FP_PREFIX not in inv.flags
+    # The image without its footer, as GET_FIRMWARE_INFO names it.
+    assert (inv.reference_crc32, inv.fingerprint_length) == (crc32(app), len(app))
+    assert (inv.reference_crc32, inv.fingerprint_length) == (info.crc32, info.size)
+    assert inv.entries[2].status is PanelStatus.FW_MATCH
+    assert inv.entries[2].crc32 == crc32(app)
+    assert inv.entries[0].status is PanelStatus.FW_DIFFERS
+    assert inv.entries[0].crc32 != crc32(app)
+
+
+def test_an_image_without_a_valid_footer_is_no_reference(link: Transport) -> None:
+    ok(link, m.set_firmware_file(bytes(range(256)) * 8))
+    inv = m.decode_panel_inventory(
+        ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
+    )
+    assert PanelInventoryFlag.FP_PREFIX in inv.flags and inv.reference_crc32 == 0
+    assert {e.status for e in inv.entries} == {PanelStatus.FW_NO_REFERENCE}
+
+
+def test_a_fingerprint_sweep_takes_a_while(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ctrl.sweep_reads = 2
+    started = m.decode_panel_inventory(
+        ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
+    )
+    assert PanelInventoryFlag.FP_IN_PROGRESS in started.flags
+    assert not started.settled and started.fingerprints == {}
+    assert {e.status for e in started.entries} == {PanelStatus.PRESENT}
+    assert not inventory(link).settled  # one read: still running
+    ok(link, m.all_on())
+    assert not inventory(link).settled  # a display holds the sweep
+    assert not inventory(link).settled
+    ok(link, m.all_off())
+    done = inventory(link)
+    assert done.settled and len(done.fingerprints) == 20
+    assert done.scan_id == started.scan_id  # a sweep is not a new scan
+
+
+def test_an_identity_sweep_takes_a_while(link: Transport, ctrl: FakeController) -> None:
+    ctrl.sweep_reads = 2
+    ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+    summary = m.decode_panel_identity_summary(ok(link, m.get_panel_identity()))
+    assert summary.running and not summary.completed
+    assert (summary.sweep_id, summary.panels_read) == (1, 0)
+    assert not m.decode_panel_identity(ok(link, m.get_panel_identity(1))).asked
+    summary = m.decode_panel_identity_summary(ok(link, m.get_panel_identity()))
+    assert summary.completed and not summary.running and summary.panels_read == 20
+
+
+def test_programming_a_panel_voids_its_identity_record(link: Transport) -> None:
+    ok(link, m.set_firmware_file(_panel_image(bytes(100))))
+    ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+    ok(link, m.program_panel(3))
+    stale = m.decode_panel_identity(ok(link, m.get_panel_identity(3)))
+    assert stale.stale and stale.asked and not stale.read and stale.label is None
+    assert m.decode_panel_identity(ok(link, m.get_panel_identity(4))).read
+
+
+def test_inventory_of_forty_panels_takes_two_pages() -> None:
+    ctrl = FakeController(rows=4, cols=10)
+    with Transport(FakePort(ctrl)) as link:
+        first, second = inventory(link), inventory(link, 32)
+        assert [e.panel for e in first.entries] == list(range(1, 33))
+        assert [e.panel for e in second.entries] == list(range(33, 41))
+        assert first.scan_id == second.scan_id and not first.complete
+        assert inventory(link, 40).entries == ()  # past the end
+
+
+def test_panel_scan_is_refused_during_a_display(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.all_on())
+    reply = send(link, m.panel_inventory_scan())
+    assert reply.status == ErrorCode.DISPLAY_ACTIVE
+    assert reply.text == "Stop display before rescanning panels"
+    assert ctrl.state is ArenaState.ALL_ON  # refused in the reply: no glyph
+    assert inventory(link).complete  # reading is always allowed
+    assert raw(link, bytes([0x02, 0xD0, 0x03])).status == 1
+
+
+def test_identity_sweep(link: Transport, ctrl: FakeController) -> None:
+    summary = m.decode_panel_identity_summary(ok(link, m.get_panel_identity()))
+    assert not summary.completed and summary.panels_read == 0
+    assert not m.decode_panel_identity(ok(link, m.get_panel_identity(1))).asked
+    ctrl.absent_panels = {8}
+    ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+    summary = m.decode_panel_identity_summary(ok(link, m.get_panel_identity()))
+    assert summary.completed and not summary.running
+    assert (summary.panel_count, summary.panels_read, summary.sweep_id) == (20, 19, 1)
+    one = m.decode_panel_identity(ok(link, m.get_panel_identity(1)))
+    assert one.asked and one.read and one.sweep_id == 1
+    assert one.scan is not None and one.trigger is not None and one.label is not None
+    assert one.scan.active_mode == PanelDisplayMode.ONESHOT  # the Standard mode
+    assert one.scan.active_is_build_default and one.scan.stored_mode is None
+    assert not one.trigger.table_set and not one.trigger.rising_edge
+    assert one.label.has_label and one.label.serial == 1001
+    other = m.decode_panel_identity(ok(link, m.get_panel_identity(2)))
+    assert other.label is not None and other.label.chip_id != one.label.chip_id
+    # A panel that did not answer the scan is not asked.
+    missing = m.decode_panel_identity(ok(link, m.get_panel_identity(8)))
+    assert not missing.asked and not missing.read
+    assert raw(link, bytes([0x02, 0xDE, 21])).status == 1
+    assert raw(link, bytes([0x03, 0xD1, 0, 0])).status == 1
+
+
+def test_identity_sweep_needs_its_feature() -> None:
+    ctrl = FakeController(features=Feature.PANEL_INVENTORY | Feature.RANGE)
+    with Transport(FakePort(ctrl)) as link:
+        assert raw(link, bytes([0x02, 0xD0, 0x02])).status == 1  # an action it lacks
+        assert ctrl.state is ArenaState.ALL_OFF
+        assert raw(link, bytes([0x01, 0xDE])).status == ErrorCode.UNKNOWN_CMD
+        assert ctrl.state is ArenaState.ERROR_DISPLAY
+
+
+def test_reply_check_counts_frames(link: Transport, ctrl: FakeController) -> None:
+    stats = m.decode_panel_reply_stats(ok(link, m.get_panel_reply_stats()))
+    assert stats.check_on and (stats.panels, len(stats.bad_per_panel)) == (20, 20)
+    assert stats.checked == 0 and stats.last_bad_panel is None
+    ctrl.absent_panels = {8}
+    ok(link, m.panel_inventory_scan())
+    ok(link, m.all_on())
+    time.sleep(0.05)
+    stats = m.decode_panel_reply_stats(ok(link, m.get_panel_reply_stats()))
+    # Every reply is judged: 19 match, and the empty position counts as absent.
+    assert stats.checked > 0 and stats.bad == 0 and stats.psram_unsettled == 0
+    assert stats.checked == stats.match + stats.absent
+    assert stats.match == 19 * stats.absent and stats.shift == (stats.match, 0, 0)
+    # A scan with the display stopped does not change what was counted.
+    ok(link, m.all_off())
+    stopped = m.decode_panel_reply_stats(ok(link, m.get_panel_reply_stats()))
+    ctrl.absent_panels = set()
+    ok(link, m.panel_inventory_scan())
+    again = m.decode_panel_reply_stats(ok(link, m.get_panel_reply_stats()))
+    assert (again.checked, again.match, again.absent) == (
+        stopped.checked,
+        stopped.match,
+        stopped.absent,
+    )
+    ok(link, m.all_on())
+    # Off: nothing more is counted. Clear: back to zero.
+    off = m.decode_panel_reply_stats(ok(link, m.set_panel_reply_check(False)))
+    assert not off.check_on
+    time.sleep(0.03)
+    later = m.decode_panel_reply_stats(ok(link, m.get_panel_reply_stats()))
+    assert later.checked == off.checked
+    cleared = m.decode_panel_reply_stats(
+        ok(link, m.set_panel_reply_check(True, clear=True))
+    )
+    assert cleared.check_on and cleared.checked < off.checked
+    assert ctrl.state is ArenaState.ALL_ON  # allowed while the display runs
+    assert raw(link, bytes([0x02, 0xD5, 0x04])).status == 1
+
+
+def test_panel_tail(link: Transport, ctrl: FakeController) -> None:
+    ctrl.absent_panels = {2}
+    ok(link, m.panel_inventory_scan())
+    table = m.decode_panel_tail(ok(link, m.get_panel_tail()))
+    assert table.check_on and table.logging
+    assert (table.temperature_period, table.panels, len(table.rows)) == (10, 20, 20)
+    assert table.rows[0].temperature_c == 30.0 and table.rows[0].flags == 0
+    assert table.rows[1].temperature_c is None and table.rows[1].flags is None
+    ok(link, m.set_panel_reply_check(False, temperature_period=0))
+    table = m.decode_panel_tail(ok(link, m.get_panel_tail()))
+    assert not table.check_on and table.temperature_period == 0
+
+
+def test_a_build_set_to_fewer_rows_reports_every_panel_of_the_build() -> None:
+    ctrl = FakeController(rows=2, cols=10, build_rows=4)
+    with Transport(FakePort(ctrl)) as link:
+        assert inventory(link).panel_count == 20
+        stats = m.decode_panel_reply_stats(ok(link, m.get_panel_reply_stats()))
+        assert stats.panels == 20 and len(stats.bad_per_panel) == 40
+        table = m.decode_panel_tail(ok(link, m.get_panel_tail()))
+        assert table.panels == 20 and len(table.rows) == 40
+        assert table.rows[20].temperature_c is None  # a row that is not driven
+        # The identity record of a panel in a row that is not driven: refused.
+        assert raw(link, bytes([0x02, 0xDE, 20])).ok
+        assert raw(link, bytes([0x02, 0xDE, 21])).status == 1
+
+
+@pytest.mark.parametrize("opcode", [0xD0, 0xD1, 0xD4, 0xD5, 0xD8, 0xDE])
+def test_panel_commands_are_unknown_to_older_firmware(opcode: int) -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES)
+    with Transport(FakePort(ctrl)) as link:
+        assert raw(link, bytes([0x02, opcode, 0x00])).status == ErrorCode.UNKNOWN_CMD
+        assert ctrl.state is ArenaState.ERROR_DISPLAY

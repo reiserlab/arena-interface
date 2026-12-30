@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 import serial
 
 from ._crc import crc8_autosar, crc16_ccitt_false, crc32
-from .messages import FirmwareRecord, Requirement
+from .messages import INVENTORY_PAGE_PANELS, FirmwareRecord, Requirement
 from .protocol import (
     DURATION_TICK_S,
     FRAME_PREFIX_SIZE,
@@ -53,6 +53,9 @@ from .protocol import (
     FirmwareFlag,
     GrayLevel,
     Opcode,
+    PanelInventoryFlag,
+    PanelScan,
+    PanelStatus,
     RowsSource,
     panel_block_size,
     stream_frame_size,
@@ -83,7 +86,20 @@ _DEFAULT_CAPS = (
     | Capability.HEALTH
 )
 #: Feature bits (GET_CONTROLLER_INFO) of the commands this simulation implements.
-_DEFAULT_FEATURES = Feature.PSRAM_RANGE | Feature.RANGE | Feature.MODES
+_DEFAULT_FEATURES = (
+    Feature.PANEL_INVENTORY
+    | Feature.PANEL_REPLY_CHECK
+    | Feature.PSRAM_RANGE
+    | Feature.PANEL_TAIL
+    | Feature.PANEL_IDENTITY
+    | Feature.BOOT_SCAN_FLAG
+    | Feature.RANGE
+    | Feature.MODES
+)
+#: Fingerprint of the firmware the simulated panels run until one is programmed.
+_PANEL_FIRMWARE_CRC = 0x0A120004
+#: Bytes a fingerprint covers when the controller holds no panel image.
+_FINGERPRINT_PREFIX_BYTES = 65536
 #: Fewest bytes of the feature list in the GET_CONTROLLER_INFO reply (more are
 #: sent when a higher bit is set).
 _FEATURE_BYTES = 4
@@ -117,6 +133,12 @@ _GATES: dict[int, Requirement] = {
     Opcode.GET_METRONOME: Feature.MODES,
     Opcode.GET_POWER_INPUT: Feature.POWER_INPUT,
     Opcode.GET_ACTIVE_ROWS: FirmwareRecord(2),
+    Opcode.PANEL_INVENTORY_SCAN: Feature.PANEL_INVENTORY,
+    Opcode.GET_PANEL_INVENTORY: Feature.PANEL_INVENTORY,
+    Opcode.GET_PANEL_IDENTITY: Feature.PANEL_IDENTITY,
+    Opcode.GET_PANEL_REPLY_STATS: Feature.PANEL_REPLY_CHECK,
+    Opcode.SET_PANEL_REPLY_CHECK: Feature.PANEL_REPLY_CHECK,
+    Opcode.GET_PANEL_TAIL: Feature.PANEL_TAIL,
 }
 
 
@@ -257,6 +279,13 @@ class FakeController:
             answer: SET_AO_VOLTAGE is refused, and STOP_DISPLAY stops the
             display but reports the failure and leaves the voltage.
         dio_inputs: BNC levels seen on Digital IO ports in an input role.
+        absent_panels: Numbers of the panels that do not answer (the first
+            panel is 1). The controller notices at its next presence scan
+            (PANEL_INVENTORY_SCAN, or a start).
+        sweep_reads: How many reads of the inventory (of the identity
+            summary) a fingerprint sweep (an identity sweep) takes before it
+            is done, counted while nothing is displayed. 0, the default:
+            done at once. The sweep of a start is always done at once.
         response_delay: Seconds before each reply becomes readable.
         muted: When True, commands are processed but no reply is sent.
         received: Every complete message received, in order (for assertions).
@@ -321,6 +350,9 @@ class FakeController:
         self.analog_in: tuple[int, int] = (0, 0)
         self.analog_loopback: tuple[float, float] | None = None
         self.analog_out_fault = False
+        self.absent_panels: set[int] = set()
+        self.sweep_reads = 0
+        self._panel_crc: dict[int, int] = {}  # firmware each panel runs
         self.dio_inputs: list[bool] = [False, False]
         self.response_delay = 0.0
         self.muted = False
@@ -410,6 +442,22 @@ class FakeController:
         self._refresh_explicit = False
         self._frames_sent = 0.0
         self._metronome_frames = 0.0  # its own count: 0x34 does not clear it
+        self._reply_check = True  # on after a start
+        self._reply_frames = 0.0  # part of a frame not yet counted
+        self._reply_counts = [0, 0]  # replies that matched; of absent panels
+        self._tail_period = 10  # temperature log period, 100 ms units
+        self._scan_id = 0
+        self._panel_status: dict[int, PanelStatus] = {}
+        self._panel_fp: dict[int, int] = {}  # fingerprints the inventory holds
+        self._inventory_flags = PanelInventoryFlag(0)
+        self._fp_reads_left: int | None = None  # a fingerprint sweep runs
+        self._identity: dict[int, bytes] = {}
+        self._identity_done = False
+        self._identity_reads_left: int | None = None  # an identity sweep runs
+        self._identity_time = now
+        self._sweep_id = 0
+        self._scan_presence()  # the scan and the fingerprint sweep of a start
+        self._finish_fingerprints()
         self._frames_clock = now
         self._spi_mhz = 25
         self._diag_on = False
@@ -477,6 +525,17 @@ class FakeController:
             sent = (now - self._frames_clock) * self._refresh_hz
             self._frames_sent += sent
             self._metronome_frames += sent
+            if self._reply_check:
+                # Counted as the frames go out, for the panels as they are
+                # known then: a later scan does not change what was counted.
+                self._reply_frames += sent
+                whole = int(self._reply_frames)
+                self._reply_frames -= whole
+                absent = sum(
+                    s == PanelStatus.ABSENT for s in self._panel_status.values()
+                )
+                self._reply_counts[0] += whole * (self.panel_count - absent)
+                self._reply_counts[1] += whole * absent
         self._frames_clock = now
         if self._state == ArenaState.ERROR_DISPLAY and now >= self._error_until:
             self._enter_all_off()
@@ -1614,7 +1673,277 @@ class FakeController:
         return _resp(op, 0, f"panel {number}: {verb} OK (simulated)")
 
     def _program(self, p: bytes) -> bytes:
-        return self._panel_isp(Opcode.PROGRAM_PANEL, p, "flashing")
+        reply = self._panel_isp(Opcode.PROGRAM_PANEL, p, "flashing")
+        if reply[1] == 0 and self.firmware_image is not None:
+            reference = self._reference()
+            # The panel runs the image now. The inventory keeps what its last
+            # sweep found; the panel's identity record is void.
+            self._panel_crc[p[0]] = (
+                reference[0] if reference else crc32(self.firmware_image)
+            )
+            if p[0] in self._identity:
+                self._identity[p[0]] = bytes([0x48, self._sweep_id]) + bytes(60)
+        return reply
+
+    # The panels as a fleet
+
+    @property
+    def _build_panels(self) -> int:
+        return self.build_rows * self.cols
+
+    def _reference(self) -> tuple[int, int] | None:
+        """CRC and size of the stored panel image, from its 32-byte footer.
+
+        None without an image, or with one whose footer is not valid: then a
+        fingerprint covers a fixed number of bytes and compares with nothing.
+        """
+        image = self.firmware_image
+        if image is None or len(image) <= _FOOTER_SIZE:
+            return None
+        footer = image[-_FOOTER_SIZE:]
+        image_crc, size = struct.unpack_from("<II", footer, 24)
+        if footer[:7] != b"G6PANFW" or size != len(image) - _FOOTER_SIZE:
+            return None
+        return image_crc, size
+
+    def _scan_presence(self) -> None:
+        """Look for every panel; those still there keep their fingerprint."""
+        old = self._panel_status
+        self._panel_status = {}
+        for number in range(1, self.panel_count + 1):
+            if number in self.absent_panels:
+                self._panel_status[number] = PanelStatus.ABSENT
+                self._panel_fp.pop(number, None)
+            elif old.get(number, PanelStatus.ABSENT) >= PanelStatus.PRESENT:
+                self._panel_status[number] = old[number]
+            else:
+                self._panel_status[number] = PanelStatus.PRESENT
+        self._scan_id = (self._scan_id + 1) & 0xFF
+        self._scan_time = time.monotonic()
+        self._inventory_flags |= PanelInventoryFlag.PRESENCE_VALID
+
+    def _start_fingerprints(self) -> None:
+        """Start a fingerprint sweep over the panels that answer."""
+        self._inventory_flags &= ~(
+            PanelInventoryFlag.FP_VALID
+            | PanelInventoryFlag.REF_PRESENT
+            | PanelInventoryFlag.FP_PREFIX
+        )
+        self._inventory_flags |= PanelInventoryFlag.FP_IN_PROGRESS
+        self._panel_fp = {}
+        for number, status in self._panel_status.items():
+            if status != PanelStatus.ABSENT:
+                self._panel_status[number] = PanelStatus.PRESENT
+        self._fp_reads_left = self.sweep_reads
+        if not self._fp_reads_left:
+            self._finish_fingerprints()
+
+    def _finish_fingerprints(self) -> None:
+        """Fingerprint every panel that answers, and compare with the image."""
+        reference = self._reference()
+        for number, status in self._panel_status.items():
+            if status == PanelStatus.ABSENT:
+                continue
+            running = self._panel_crc.get(number, _PANEL_FIRMWARE_CRC)
+            self._panel_fp[number] = running
+            if reference is None:
+                self._panel_status[number] = PanelStatus.FW_NO_REFERENCE
+            elif running == reference[0]:
+                self._panel_status[number] = PanelStatus.FW_MATCH
+            else:
+                self._panel_status[number] = PanelStatus.FW_DIFFERS
+        flags = PanelInventoryFlag.PRESENCE_VALID | PanelInventoryFlag.FP_VALID
+        flags |= (
+            PanelInventoryFlag.FP_PREFIX
+            if reference is None
+            else PanelInventoryFlag.REF_PRESENT
+        )
+        self._inventory_flags = flags
+        self._fingerprint_ref = reference[0] if reference else 0
+        self._fingerprint_len = reference[1] if reference else _FINGERPRINT_PREFIX_BYTES
+        self._fp_reads_left = None
+
+    def _sweep_step(self, left: int | None) -> int | None:
+        """One read of a host while a sweep runs; a display holds the sweep."""
+        if left is None or self._display_running():
+            return left
+        return left - 1
+
+    def _inventory_page(self, op: int, first: int) -> bytes:
+        numbers = range(
+            first + 1, min(first + INVENTORY_PAGE_PANELS, self.panel_count) + 1
+        )
+        payload = struct.pack(
+            "<5BIIIB",
+            1,
+            self.panel_count,
+            self._inventory_flags,
+            first,
+            len(numbers),
+            self._fingerprint_ref,
+            self._fingerprint_len,
+            int((time.monotonic() - self._scan_time) * 1000) & 0xFFFFFFFF,
+            self._scan_id,
+        )
+        for number in numbers:
+            payload += struct.pack(
+                "<BI", self._panel_status[number], self._panel_fp.get(number, 0)
+            )
+        return _resp(op, 0, payload)
+
+    def _inventory_scan(self, p: bytes) -> bytes:
+        op = Opcode.PANEL_INVENTORY_SCAN
+        if len(p) != 1:
+            return _resp(op, 1, "Expected [02 D0 action]")
+        identity = Feature.PANEL_IDENTITY in self.features
+        if p[0] > (PanelScan.IDENTITY if identity else PanelScan.FINGERPRINT):
+            return _resp(
+                op,
+                1,
+                "action must be 0 presence, 1 presence+fingerprint, "
+                "2 presence+identity",
+            )
+        if self._display_running():
+            return _resp(
+                op, ErrorCode.DISPLAY_ACTIVE, "Stop display before rescanning panels"
+            )
+        self._scan_presence()
+        if p[0] == PanelScan.FINGERPRINT:
+            self._start_fingerprints()
+        if p[0] == PanelScan.IDENTITY:
+            self._start_identity()
+        return self._inventory_page(op, 0)
+
+    def _get_inventory(self, p: bytes) -> bytes:
+        if len(p) > 1:
+            return _resp(
+                Opcode.GET_PANEL_INVENTORY, 1, "Expected [01 D1] or [02 D1 first]"
+            )
+        self._fp_reads_left = self._sweep_step(self._fp_reads_left)
+        if self._fp_reads_left is not None and self._fp_reads_left <= 0:
+            self._finish_fingerprints()
+        return self._inventory_page(Opcode.GET_PANEL_INVENTORY, p[0] if p else 0)
+
+    def _start_identity(self) -> None:
+        """Start an identity sweep: the old records are dropped."""
+        self._sweep_id = (self._sweep_id + 1) & 0xFF
+        self._identity = {}
+        self._identity_done = False
+        self._identity_reads_left = self.sweep_reads
+        if not self._identity_reads_left:
+            self._finish_identity()
+
+    def _finish_identity(self) -> None:
+        """Read the three pages of every panel that answers."""
+        self._identity_done = True
+        self._identity_reads_left = None
+        self._identity_time = time.monotonic()
+        for number, status in self._panel_status.items():
+            if status == PanelStatus.ABSENT:
+                continue  # not asked
+            # Page 0: applied, the build's default; mode and standard table.
+            scan = struct.pack(
+                "<3B4HB", 1, 0x09, self._panel_mode, 7700, 9900, 16100, 11300, 0xFF
+            )
+            # Page 1: applied, no table set (derived); falling edge.
+            trig = struct.pack("<3B4HB", 2, 0x09, 0, 2567, 3300, 5367, 3767, 0xFF)
+            # Page 2: a label (type 5, a serial number, 2026-12-19) and checksum.
+            chip = bytes.fromhex("e661385283") + bytes([0, number, 0x25])
+            label = struct.pack(
+                "<2B8sHIHH", 3, 0x03, chip, 5, 1000 + number, 9849, 0x4659
+            )
+            pages = b"".join(page.ljust(20, b"\x00") for page in (scan, trig, label))
+            self._identity[number] = bytes([0x0F, self._sweep_id]) + pages
+
+    def _panel_identity(self, p: bytes) -> bytes:
+        op = Opcode.GET_PANEL_IDENTITY
+        if not p:
+            self._identity_reads_left = self._sweep_step(self._identity_reads_left)
+            if self._identity_reads_left is not None and self._identity_reads_left <= 0:
+                self._finish_identity()
+            running = self._identity_reads_left is not None
+            known = self._identity_done or running
+            age = (
+                int((time.monotonic() - self._identity_time) * 1000)
+                if self._identity_done
+                else 0
+            )
+            summary = struct.pack(
+                "<6BI",
+                1,
+                (0x01 if self._identity_done else 0) | (0x02 if running else 0),
+                self.panel_count if known else 0,
+                len(self._identity),
+                self._sweep_id,
+                1 if running else 0,
+                age & 0xFFFFFFFF,
+            )
+            return _resp(op, 0, summary)
+        if len(p) != 1 or not 1 <= p[0] <= self.panel_count:
+            return _resp(op, 1, "Expected [01 DE] or [02 DE panel]")
+        record = self._identity.get(p[0], bytes([0, self._sweep_id]) + bytes(60))
+        return _resp(op, 0, record)
+
+    def _reply_stats_reply(self, op: int) -> bytes:
+        self._tick()
+        match, absent = (c & 0xFFFFFFFF for c in self._reply_counts)
+        counts = [(match + absent) & 0xFFFFFFFF, match, 0, 0, 0, 0, 0, 0, absent, 0]
+        payload = struct.pack(
+            "<4B13I2B4s3sI",
+            1,
+            1 if self._reply_check else 0,
+            self.panel_count,
+            self._build_panels,
+            *counts,
+            *(match, 0, 0),  # matches with the reply shifted by 0, 1, 2 bits
+            0xFF,  # no bad reply
+            0xFF,
+            bytes(4),
+            bytes(3),
+            0,
+        )
+        return _resp(op, 0, payload + bytes(2 * self._build_panels))
+
+    def _reply_stats(self, p: bytes) -> bytes:
+        if p:
+            # [02 D4 panel], one panel's counters, is not simulated.
+            return _resp(Opcode.GET_PANEL_REPLY_STATS, 1, "Expected [01 D4]")
+        return self._reply_stats_reply(Opcode.GET_PANEL_REPLY_STATS)
+
+    def _set_reply_check(self, p: bytes) -> bytes:
+        op = Opcode.SET_PANEL_REPLY_CHECK
+        tail = Feature.PANEL_TAIL in self.features
+        if len(p) not in ((1, 2) if tail else (1,)) or p[0] & ~0x03:
+            return _resp(
+                op,
+                1,
+                "Expected [02 D5 flags] or [03 D5 flags period], flags bit0 "
+                "check, bit1 clear",
+            )
+        self._tick()
+        if len(p) == 2:
+            self._tail_period = p[1]
+        self._reply_check = bool(p[0] & 0x01)
+        if p[0] & 0x02:
+            self._reply_counts = [0, 0]
+        return self._reply_stats_reply(op)
+
+    def _panel_tail(self, p: bytes) -> bytes:
+        op = Opcode.GET_PANEL_TAIL
+        if p:
+            # [02 D8 panel], one panel's full record, is not simulated.
+            return _resp(op, 1, "Expected [01 D8]")
+        flags = (0x01 if self._reply_check else 0) | (
+            0x02 if self._telemetry_events else 0
+        )
+        payload = bytes([1, flags, self._tail_period, self.panel_count])
+        for number in range(1, self._build_panels + 1):
+            if self._panel_status.get(number, PanelStatus.ABSENT) == PanelStatus.ABSENT:
+                payload += b"\xff\xff\xff\xff"  # no value yet
+            else:
+                # 30.0 to 33.0 degrees, half a second old, no status flag.
+                payload += struct.pack("<HBB", 300 + 6 * ((number - 1) % 6), 0, 5)
+        return _resp(op, 0, payload)
 
     def _verify(self, p: bytes) -> bytes:
         return self._panel_isp(Opcode.VERIFY_PANEL, p, "verifying")
@@ -1659,6 +1988,12 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.GET_FIRMWARE_VERSION: FakeController._firmware_version,
     Opcode.GET_HEALTH: FakeController._health,
     Opcode.GET_ACTIVE_ROWS: FakeController._active_rows,
+    Opcode.PANEL_INVENTORY_SCAN: FakeController._inventory_scan,
+    Opcode.GET_PANEL_INVENTORY: FakeController._get_inventory,
+    Opcode.GET_PANEL_IDENTITY: FakeController._panel_identity,
+    Opcode.GET_PANEL_REPLY_STATS: FakeController._reply_stats,
+    Opcode.SET_PANEL_REPLY_CHECK: FakeController._set_reply_check,
+    Opcode.GET_PANEL_TAIL: FakeController._panel_tail,
     Opcode.GET_METRONOME: FakeController._metronome,
     Opcode.GET_POWER_INPUT: FakeController._power_input,
     Opcode.GET_CRASHREPORT: FakeController._crash_report,

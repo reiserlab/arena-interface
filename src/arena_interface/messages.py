@@ -13,6 +13,7 @@ display rather than just returning an error.
 
 from __future__ import annotations
 
+import datetime
 import struct
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -38,6 +39,10 @@ from .protocol import (
     Opcode,
     OperatingMode,
     PanelDisplayMode,
+    PanelInventoryFlag,
+    PanelScan,
+    PanelStatus,
+    PanelTailFlag,
     PdState,
     RowsSource,
     TrialMode,
@@ -53,6 +58,14 @@ SD_TIMEOUT = 30.0
 PURGE_TIMEOUT = 180.0
 #: Timeout (s) for programming or verifying one panel over SPI ISP.
 PANEL_ISP_TIMEOUT = 60.0
+#: Timeout (s) for a panel scan: the controller asks every panel before it replies.
+PANEL_SCAN_TIMEOUT = 10.0
+#: Reply timeout of the reads a host polls while the controller works through
+#: the panels (after a start, or a sweep): one step of that work can hold a
+#: reply for about 3.4 s.
+PANEL_READ_TIMEOUT = 6.0
+#: Panels in one page of the panel inventory.
+INVENTORY_PAGE_PANELS = 32
 #: Value of ``ack_seq`` meaning "acknowledge nothing".
 TELEMETRY_NO_ACK = 0xFFFFFFFF
 
@@ -663,6 +676,103 @@ def verify_panel(panel_number: int) -> Request:
         _u8(panel_number, "panel_number", 1),
         timeout=PANEL_ISP_TIMEOUT,
     )
+
+
+# -- the panels as a fleet ---------------------------------------------------
+
+
+def panel_inventory_scan(action: PanelScan | int = PanelScan.PRESENCE) -> Request:
+    """Look for the panels again (PANEL_INVENTORY_SCAN).
+
+    The display must be stopped. The reply is the first page of the panel
+    inventory.
+
+    Args:
+        action: What follows the presence scan: nothing, a firmware
+            fingerprint of every panel, or a read of every panel's identity
+            and settings. The last two run in the background. The identity
+            read is for panels whose firmware has those queries: a panel
+            with older firmware shows its error display (PE04) when asked,
+            and the controller's feature list cannot tell.
+    """
+    action = PanelScan(_enum(PanelScan, action, "action"))
+    requires = Feature.PANEL_INVENTORY
+    if action is PanelScan.IDENTITY:
+        requires |= Feature.PANEL_IDENTITY
+    return _cmd(
+        Opcode.PANEL_INVENTORY_SCAN,
+        bytes([action]),
+        timeout=PANEL_SCAN_TIMEOUT,
+        requires=requires,
+    )
+
+
+def get_panel_inventory(first: int = 0) -> Request:
+    """Read one page of the panel inventory (GET_PANEL_INVENTORY).
+
+    Args:
+        first: Index (0-based) of the first panel of the page; a page holds
+            up to 32 panels.
+    """
+    params = _u8(first, "first") if first else b""
+    return _cmd(
+        Opcode.GET_PANEL_INVENTORY,
+        params,
+        timeout=PANEL_READ_TIMEOUT,
+        requires=Feature.PANEL_INVENTORY,
+    )
+
+
+def get_panel_identity(panel_number: int | None = None) -> Request:
+    """Read the identity sweep's summary or one panel's record (GET_PANEL_IDENTITY).
+
+    Args:
+        panel_number: Panel number (the first panel is 1), or None for the
+            summary of the last sweep.
+    """
+    params = b"" if panel_number is None else _u8(panel_number, "panel_number", 1)
+    return _cmd(
+        Opcode.GET_PANEL_IDENTITY,
+        params,
+        timeout=PANEL_READ_TIMEOUT,
+        requires=Feature.PANEL_IDENTITY,
+    )
+
+
+def get_panel_reply_stats() -> Request:
+    """Read the counters of the panel reply check (GET_PANEL_REPLY_STATS)."""
+    return _cmd(Opcode.GET_PANEL_REPLY_STATS, requires=Feature.PANEL_REPLY_CHECK)
+
+
+def set_panel_reply_check(
+    check: bool = True,
+    *,
+    clear: bool = False,
+    temperature_period: int | None = None,
+) -> Request:
+    """Turn the panel reply check on or off (SET_PANEL_REPLY_CHECK).
+
+    The reply is that of GET_PANEL_REPLY_STATS.
+
+    Args:
+        check: Check what every panel answers. Every request sets this, also
+            one sent only to clear the counters or to set the period.
+        clear: Clear the counters. They cannot be read afterwards.
+        temperature_period: How often the controller logs each panel's
+            temperature, in units of 100 ms (10 = once a second, 0 = when it
+            changes). None leaves it as it is.
+    """
+    params = bytes([(1 if check else 0) | (2 if clear else 0)])
+    requires = Feature.PANEL_REPLY_CHECK
+    if temperature_period is not None:
+        params += _u8(temperature_period, "temperature_period")
+        requires |= Feature.PANEL_TAIL
+    return _cmd(Opcode.SET_PANEL_REPLY_CHECK, params, requires=requires)
+
+
+def get_panel_tail() -> Request:
+    """Read every panel's latest temperature and status flags (GET_PANEL_TAIL)."""
+    return _cmd(Opcode.GET_PANEL_TAIL, requires=Feature.PANEL_TAIL)
 
 
 # -- response checking -------------------------------------------------------
@@ -1779,3 +1889,597 @@ def decode_sd_diag(payload: bytes) -> tuple[bool, bool]:
     """Decode a SET_SD_DIAG reply into (legacy_seek, no_same_index_skip)."""
     flags = decode_u8(payload, "SD diag flags")
     return bool(flags & 0x01), bool(flags & 0x02)
+
+
+# -- the panels as a fleet ---------------------------------------------------
+
+#: Version of the panel inventory page, the identity summary, the reply
+#: statistics and the panel tail table this library reads (all are 1).
+PANEL_RECORD_VERSION = 1
+
+
+def _version(c: _Cursor, what: str) -> None:
+    version = c.u8()
+    if version != PANEL_RECORD_VERSION:
+        raise ProtocolError(
+            f"{what}: record version {version}, this library reads version "
+            f"{PANEL_RECORD_VERSION}"
+        )
+
+
+#: Statuses of a panel that answered the presence scan.
+_PANEL_ANSWERED = (
+    PanelStatus.PRESENT,
+    PanelStatus.FW_MATCH,
+    PanelStatus.FW_DIFFERS,
+    PanelStatus.FW_NO_REFERENCE,
+    PanelStatus.FW_FAILED,
+)
+
+
+@dataclass(frozen=True)
+class PanelEntry:
+    """One panel of the panel inventory.
+
+    Attributes:
+        panel: Panel number (the first panel is 1).
+        status: What the inventory knows about the panel.
+        crc32: Fingerprint of the panel's firmware; 0 unless ``status`` is
+            one of the fingerprinted ones.
+    """
+
+    panel: int
+    status: PanelStatus | int
+    crc32: int
+
+    @property
+    def present(self) -> bool:
+        """The panel answered the presence scan (False for an unknown status)."""
+        return self.status in _PANEL_ANSWERED
+
+    @property
+    def status_name(self) -> str:
+        """The status in words, e.g. ``"fw_match"``; ``"status 9"`` if unknown."""
+        if isinstance(self.status, PanelStatus):
+            return self.status.name.lower()
+        return f"status {self.status}"
+
+    @property
+    def fingerprinted(self) -> bool:
+        """``crc32`` is a fingerprint of the panel's firmware."""
+        return self.status in (
+            PanelStatus.FW_MATCH,
+            PanelStatus.FW_DIFFERS,
+            PanelStatus.FW_NO_REFERENCE,
+        )
+
+
+@dataclass(frozen=True)
+class PanelInventory:
+    """The panel inventory, or one page of it (GET_PANEL_INVENTORY).
+
+    Attributes:
+        panel_count: Panels of the rows the controller drives.
+        flags: What the inventory holds.
+        first: Index (0-based) of the first panel of ``entries``.
+        reference_crc32: CRC of the panel image stored on the controller (0
+            if there is none).
+        fingerprint_length: Bytes of panel firmware each fingerprint covers.
+        age_ms: Milliseconds since the presence scan finished.
+        scan_id: Changes with every presence scan. Pages of one inventory
+            carry the same number.
+        entries: The panels, in order.
+    """
+
+    panel_count: int
+    flags: PanelInventoryFlag
+    first: int
+    reference_crc32: int
+    fingerprint_length: int
+    age_ms: int
+    scan_id: int
+    entries: tuple[PanelEntry, ...]
+
+    @property
+    def complete(self) -> bool:
+        """``entries`` holds every panel (not one page of several)."""
+        return self.first == 0 and len(self.entries) == self.panel_count
+
+    @property
+    def settled(self) -> bool:
+        """A presence scan is done and no scan or sweep is still due."""
+        busy = PanelInventoryFlag.BOOT_SCAN_PENDING | PanelInventoryFlag.FP_IN_PROGRESS
+        return PanelInventoryFlag.PRESENCE_VALID in self.flags and not self.flags & busy
+
+    @property
+    def present(self) -> tuple[int, ...]:
+        """Numbers of the panels that answered."""
+        return tuple(e.panel for e in self.entries if e.present)
+
+    @property
+    def absent(self) -> tuple[int, ...]:
+        """Numbers of the panels that did not answer."""
+        return tuple(e.panel for e in self.entries if e.status == PanelStatus.ABSENT)
+
+    @property
+    def fingerprints(self) -> dict[int, int]:
+        """Panel number -> firmware fingerprint, where the inventory holds one.
+
+        Empty until a fingerprint sweep has completed. Without a stored panel
+        image (``PanelInventoryFlag.FP_PREFIX``) a fingerprint covers only the
+        start of the firmware: two different images can share it.
+        """
+        if PanelInventoryFlag.FP_VALID not in self.flags or not self.fingerprint_length:
+            return {}
+        return {e.panel: e.crc32 for e in self.entries if e.fingerprinted}
+
+
+def decode_panel_inventory(payload: bytes) -> PanelInventory:
+    """Decode one page of the panel inventory (reply to 0xD0 and 0xD1).
+
+    Raises:
+        ProtocolError: The page has another version, its length does not fit
+            the number of panels it names, or it names panels the arena does
+            not have.
+    """
+    c = _Cursor(payload, "panel inventory")
+    _version(c, "panel inventory")
+    panel_count, flags, first, n = c.u8(), c.u8(), c.u8(), c.u8()
+    reference, length, age_ms, scan_id = c.u32(), c.u32(), c.u32(), c.u8()
+    if n > INVENTORY_PAGE_PANELS or first + n > panel_count:
+        raise ProtocolError(
+            f"panel inventory: a page of {n} panels from index {first} does not "
+            f"fit {panel_count} panels in pages of {INVENTORY_PAGE_PANELS}"
+        )
+    if c.remaining != 5 * n:
+        raise ProtocolError(
+            f"panel inventory: {c.remaining} bytes for {n} panels of 5 bytes each"
+        )
+    entries = tuple(
+        PanelEntry(first + k + 1, _member(PanelStatus, c.u8()), c.u32())
+        for k in range(n)
+    )
+    return PanelInventory(
+        panel_count=panel_count,
+        flags=PanelInventoryFlag(flags),
+        first=first,
+        reference_crc32=reference,
+        fingerprint_length=length,
+        age_ms=age_ms,
+        scan_id=scan_id,
+        entries=entries,
+    )
+
+
+@dataclass(frozen=True)
+class PanelIdentitySummary:
+    """Where the identity sweep stands (GET_PANEL_IDENTITY without a panel).
+
+    Attributes:
+        completed: A sweep has completed.
+        running: A sweep runs, or waits while the display runs.
+        panel_count: Panels of the rows the controller drives.
+        panels_read: Panels whose three pages were read.
+        sweep_id: Number of the sweep.
+        panel_in_progress: Panel being read (0 = none).
+        age_ms: Milliseconds since the sweep ended.
+    """
+
+    completed: bool
+    running: bool
+    panel_count: int
+    panels_read: int
+    sweep_id: int
+    panel_in_progress: int
+    age_ms: int
+
+
+def decode_panel_identity_summary(payload: bytes) -> PanelIdentitySummary:
+    """Decode the summary of the identity sweep (10 bytes)."""
+    c = _Cursor(payload, "panel identity summary")
+    _version(c, "panel identity summary")
+    flags = c.u8()
+    return PanelIdentitySummary(
+        completed=bool(flags & 0x01),
+        running=bool(flags & 0x02),
+        panel_count=c.u8(),
+        panels_read=c.u8(),
+        sweep_id=c.u8(),
+        panel_in_progress=c.u8(),
+        age_ms=c.u32(),
+    )
+
+
+Windows = tuple[int, int, int, int]
+"""A panel's table of four bank windows, as the panel reports it."""
+
+_PAGE_SIZE = 20
+
+
+def _windows(page: bytes, at: int) -> Windows:
+    a, b, c, d = struct.unpack_from("<4H", page, at)
+    return (a, b, c, d)
+
+
+@dataclass(frozen=True)
+class PanelScanSettings:
+    """A panel's scan mode and standard window table (identity page 0).
+
+    Attributes:
+        applied: The panel applied its settings.
+        active_equals_stored: What is in force is what the panel stores.
+        active_is_build_default: What is in force is the default of the
+            panel's firmware.
+        store_failed: The panel could not store its settings.
+        active_mode: Scan mode in force.
+        active_windows: Window table in force.
+        stored_mode: Stored scan mode; None if the panel stores none.
+        stored_windows: Stored window table; None if the panel stores none.
+    """
+
+    applied: bool
+    active_equals_stored: bool
+    active_is_build_default: bool
+    store_failed: bool
+    active_mode: int
+    active_windows: Windows
+    stored_mode: int | None
+    stored_windows: Windows | None
+
+
+@dataclass(frozen=True)
+class PanelTriggerSettings:
+    """A panel's Triggered window table and trigger edge (identity page 1).
+
+    Attributes:
+        applied: The panel applied its settings.
+        table_set: A Triggered table was set (else it follows the standard
+            table).
+        active_equals_stored: What is in force is what the panel stores.
+        store_failed: The panel could not store its settings.
+        rising_edge: The panel triggers on the rising edge.
+        windows: Window table in force.
+        stored_rising_edge: Stored edge; None if the panel stores none.
+        stored_windows: Stored window table; None if the panel stores none.
+    """
+
+    applied: bool
+    table_set: bool
+    active_equals_stored: bool
+    store_failed: bool
+    rising_edge: bool
+    windows: Windows
+    stored_rising_edge: bool | None
+    stored_windows: Windows | None
+
+
+@dataclass(frozen=True)
+class PanelLabel:
+    """A panel's chip id, label and configuration checksum (identity page 2).
+
+    Attributes:
+        chip_id: Unique id of the panel's processor, 16 hexadecimal digits.
+        has_label: The panel carries a label (type, serial number, date).
+        panel_type: Panel type of the label; None without a label.
+        serial: Serial number of the label; None without a label.
+        date: Date of the label; None without a label or a date.
+        checksum: Checksum of the panel's configuration.
+    """
+
+    chip_id: str
+    has_label: bool
+    panel_type: int | None
+    serial: int | None
+    date: datetime.date | None
+    checksum: int
+
+
+def _scan_page(page: bytes) -> PanelScanSettings | None:
+    if page[0] != 1:
+        return None
+    flags = page[1]
+    stored = bool(flags & 0x02) and page[11] != 0xFF
+    return PanelScanSettings(
+        applied=bool(flags & 0x01),
+        active_equals_stored=bool(flags & 0x04),
+        active_is_build_default=bool(flags & 0x08),
+        store_failed=bool(flags & 0x10),
+        active_mode=page[2],
+        active_windows=_windows(page, 3),
+        stored_mode=page[11] if stored else None,
+        stored_windows=_windows(page, 12) if stored else None,
+    )
+
+
+def _trigger_page(page: bytes) -> PanelTriggerSettings | None:
+    if page[0] != 2:
+        return None
+    flags = page[1]
+    stored = bool(flags & 0x02) and page[11] != 0xFF
+    return PanelTriggerSettings(
+        applied=bool(flags & 0x01),
+        table_set=not flags & 0x08,
+        active_equals_stored=bool(flags & 0x04),
+        store_failed=bool(flags & 0x10),
+        rising_edge=bool(page[2] & 0x01),
+        windows=_windows(page, 3),
+        stored_rising_edge=bool(page[11] & 0x01) if stored else None,
+        stored_windows=_windows(page, 12) if stored else None,
+    )
+
+
+def _label_page(page: bytes) -> PanelLabel | None:
+    if page[0] != 3:
+        return None
+    has_label = bool(page[1] & 0x02)
+    panel_type, serial, days, checksum = struct.unpack_from("<HIHH", page, 10)
+    date = None
+    if has_label and days:
+        date = datetime.date(2000, 1, 1) + datetime.timedelta(days=days)
+    return PanelLabel(
+        chip_id=page[2:10].hex().upper(),
+        has_label=has_label,
+        panel_type=panel_type if has_label else None,
+        serial=serial if has_label else None,
+        date=date,
+        checksum=checksum,
+    )
+
+
+@dataclass(frozen=True)
+class PanelIdentity:
+    """What one panel said about itself in the last identity sweep.
+
+    Attributes:
+        asked: The panel was asked in this sweep.
+        wrong_format: A page came back in another format: the panel's
+            firmware is older than these pages.
+        panel_status: The panel answered with an error status.
+        stale: A command wrote to the panel after the sweep, so its pages
+            were dropped: sweep again.
+        sweep_id: Number of the sweep.
+        scan: Scan mode and standard window table; None if not read.
+        trigger: Triggered window table and edge; None if not read.
+        label: Chip id, label and configuration checksum; None if not read.
+    """
+
+    asked: bool
+    wrong_format: bool
+    panel_status: bool
+    stale: bool
+    sweep_id: int
+    scan: PanelScanSettings | None
+    trigger: PanelTriggerSettings | None
+    label: PanelLabel | None
+
+    @property
+    def read(self) -> bool:
+        """All three pages were read."""
+        return None not in (self.scan, self.trigger, self.label)
+
+
+def decode_panel_identity(payload: bytes) -> PanelIdentity:
+    """Decode one panel's identity record (62 bytes).
+
+    Raises:
+        ProtocolError: The record has another length (it carries no version).
+    """
+    if len(payload) != 2 + 3 * _PAGE_SIZE:
+        raise ProtocolError(
+            f"panel identity: {len(payload)} bytes, expected {2 + 3 * _PAGE_SIZE}"
+        )
+    c = _Cursor(payload, "panel identity")
+    state, sweep_id = c.u8(), c.u8()
+    pages = [c.raw(_PAGE_SIZE) for _ in range(3)]
+    return PanelIdentity(
+        asked=bool(state & 0x08),
+        wrong_format=bool(state & 0x10),
+        panel_status=bool(state & 0x20),
+        stale=bool(state & 0x40),
+        sweep_id=sweep_id,
+        scan=_scan_page(pages[0]) if state & 0x01 else None,
+        trigger=_trigger_page(pages[1]) if state & 0x02 else None,
+        label=_label_page(pages[2]) if state & 0x04 else None,
+    )
+
+
+@dataclass(frozen=True)
+class PanelReplyStats:
+    """Counters of the panel reply check (GET_PANEL_REPLY_STATS).
+
+    Every panel answers a frame with a short reply that says what it
+    received before. The controller compares it with what it sent.
+
+    Attributes:
+        check_on: The check is on.
+        panels: Panels of the rows the controller drives.
+        checked: Replies judged: ``match``, the six kinds below and
+            ``absent`` together.
+        match: Replies that confirm the block the controller sent.
+        empty: The panel answered that it took no block (``81 00 00``): it
+            refused the block before, started again since, or was still
+            busy with it.
+        no_reply: Nothing drove the return line (all zeros or all ones): no
+            panel, no power, or a fault on the way back.
+        mismatch: The panel confirmed something else than was sent.
+        psram_empty: As ``empty``, after one of the short blocks that play a
+            frame from the panels' own memory. The firmware keeps these
+            three apart: they are not settled as errors.
+        psram_no_reply: As ``no_reply``, after such a block.
+        psram_mismatch: As ``mismatch``, after such a block.
+        absent: "No reply" from a position the last presence scan found
+            empty: not an error.
+        unchecked: Replies not judged, because the controller did not know
+            what the panel received last (the first frame after a start,
+            after single-panel traffic, and the like).
+        shift: Of ``match``, how many matched with the reply shifted by 0, 1
+            and 2 bits (the return path delays it at high SPI clocks).
+        last_bad_panel: Number of the panel with the last bad reply; None if
+            there was none since the counters were cleared.
+        last_bad_class: Kind of that reply (1 empty, 2 none, 3 mismatch);
+            None if there was none.
+        last_bad_received: First 4 bytes of that reply as received.
+        last_bad_expected: The 3 bytes that were expected.
+        last_bad_ms: Controller time of that reply in milliseconds.
+        bad_per_panel: Bad replies of each panel of the build, the first
+            panel first.
+
+    The counters are 32 bits wide and wrap: compare two readings instead of
+    clearing them.
+    """
+
+    check_on: bool
+    panels: int
+    checked: int
+    match: int
+    empty: int
+    no_reply: int
+    mismatch: int
+    psram_empty: int
+    psram_no_reply: int
+    psram_mismatch: int
+    absent: int
+    unchecked: int
+    shift: tuple[int, int, int]
+    last_bad_panel: int | None
+    last_bad_class: int | None
+    last_bad_received: bytes
+    last_bad_expected: bytes
+    last_bad_ms: int
+    bad_per_panel: tuple[int, ...]
+
+    @property
+    def bad(self) -> int:
+        """Bad replies, as the firmware counts them: empty, none and mismatch."""
+        return self.empty + self.no_reply + self.mismatch
+
+    @property
+    def psram_unsettled(self) -> int:
+        """Replies after a stored-frame block that were not a match."""
+        return self.psram_empty + self.psram_no_reply + self.psram_mismatch
+
+
+def decode_panel_reply_stats(payload: bytes) -> PanelReplyStats:
+    """Decode the summary of the panel reply check (69 bytes and 2 a panel).
+
+    Raises:
+        ProtocolError: The record has another version, or its length does
+            not fit the number of panels it names.
+    """
+    c = _Cursor(payload, "panel reply statistics")
+    _version(c, "panel reply statistics")
+    flags, panels, panels_max = c.u8(), c.u8(), c.u8()
+    counts = [c.u32() for _ in range(10)]
+    shift = (c.u32(), c.u32(), c.u32())
+    bad_panel, bad_class = c.u8(), c.u8()
+    received, expected, bad_ms = c.raw(4), c.raw(3), c.u32()
+    if c.remaining != 2 * panels_max:
+        raise ProtocolError(
+            f"panel reply statistics: {c.remaining} bytes for {panels_max} "
+            "panels of 2 bytes each"
+        )
+    if panels > panels_max:
+        raise ProtocolError(
+            f"panel reply statistics: {panels} panels driven of {panels_max}"
+        )
+    return PanelReplyStats(
+        check_on=bool(flags & 0x01),
+        panels=panels,
+        checked=counts[0],
+        match=counts[1],
+        empty=counts[2],
+        no_reply=counts[3],
+        mismatch=counts[4],
+        psram_empty=counts[5],
+        psram_no_reply=counts[6],
+        psram_mismatch=counts[7],
+        absent=counts[8],
+        unchecked=counts[9],
+        shift=shift,
+        last_bad_panel=None if bad_panel == 0xFF else bad_panel + 1,
+        last_bad_class=None if bad_class == 0xFF else bad_class,
+        last_bad_received=received,
+        last_bad_expected=expected,
+        last_bad_ms=bad_ms,
+        bad_per_panel=tuple(c.u16() for _ in range(panels_max)),
+    )
+
+
+@dataclass(frozen=True)
+class PanelTail:
+    """Latest temperature and status flags of one panel.
+
+    Attributes:
+        panel: Panel number (the first panel is 1).
+        temperature_c: Temperature in degrees Celsius; None before the first
+            value.
+        flags: Status flags; None before the first value.
+        temperature_age_s: Age of the temperature in seconds (25.4 at most);
+            None before the first value.
+    """
+
+    panel: int
+    temperature_c: float | None
+    flags: PanelTailFlag | None
+    temperature_age_s: float | None
+
+
+@dataclass(frozen=True)
+class PanelTailTable:
+    """Temperatures and status flags of every panel (GET_PANEL_TAIL).
+
+    Attributes:
+        check_on: The panel reply check is on (the values come with the
+            replies).
+        logging: The controller logs these values to its telemetry.
+        temperature_period: Log period of a panel's temperature in units of
+            100 ms (0 = when it changes).
+        panels: Panels of the rows the controller drives.
+        rows: One entry for each panel of the build, the first panel first.
+    """
+
+    check_on: bool
+    logging: bool
+    temperature_period: int
+    panels: int
+    rows: tuple[PanelTail, ...]
+
+
+def decode_panel_tail(payload: bytes) -> PanelTailTable:
+    """Decode the panel tail table (4 bytes and 4 a panel).
+
+    Raises:
+        ProtocolError: The table has another version or a length or content
+            that cannot be one.
+    """
+    c = _Cursor(payload, "panel tail")
+    _version(c, "panel tail")
+    flags, period, panels = c.u8(), c.u8(), c.u8()
+    if c.remaining % 4 or panels > c.remaining // 4:
+        raise ProtocolError(
+            f"panel tail: {c.remaining} bytes do not hold {panels} panels of "
+            "4 bytes each"
+        )
+    rows = []
+    for number in range(1, c.remaining // 4 + 1):
+        temp, status, age = c.u16(), c.u8(), c.u8()
+        if (temp == 0xFFFF) != (age == 0xFF):
+            raise ProtocolError(
+                f"panel tail: panel {number} has a temperature without an age, "
+                "or an age without a temperature"
+            )
+        rows.append(
+            PanelTail(
+                panel=number,
+                temperature_c=None if temp == 0xFFFF else temp / 10,
+                flags=None if status == 0xFF else PanelTailFlag(status),
+                temperature_age_s=None if age == 0xFF else age / 10,
+            )
+        )
+    return PanelTailTable(
+        check_on=bool(flags & 0x01),
+        logging=bool(flags & 0x02),
+        temperature_period=period,
+        panels=panels,
+        rows=tuple(rows),
+    )

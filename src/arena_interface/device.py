@@ -23,7 +23,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import TracebackType
 from typing import Any, NoReturn, TypeVar
 
@@ -55,6 +55,11 @@ from .messages import (
     Health,
     MetronomeStatus,
     OperatingModeStatus,
+    PanelIdentity,
+    PanelIdentitySummary,
+    PanelInventory,
+    PanelReplyStats,
+    PanelTailTable,
     PatternInfo,
     PowerInputStatus,
     Request,
@@ -78,6 +83,7 @@ from .protocol import (
     FirmwareFlag,
     GrayLevel,
     OperatingMode,
+    PanelScan,
     TrialMode,
     stream_frame_size,
 )
@@ -182,6 +188,8 @@ class Device:
         """The controller's event log (commands, frame changes, state changes)."""
         self.panel_firmware = PanelFirmware(self)
         """Panel firmware update."""
+        self.panels = Panels(self)
+        """The panels as a fleet: which are there, what they run and report."""
         try:
             identity = self._read_identity(transport)
         except BaseException:
@@ -1884,3 +1892,151 @@ class PanelFirmware:
         if reply.status not in (0, 1):
             m.check(reply)
         return PanelCheck(matches=reply.ok, message=reply.text)
+
+
+#: Times the panel inventory is read again when it changes between two pages.
+INVENTORY_TRIES = 3
+
+
+class Panels:
+    """The panels as a fleet (``device.panels``).
+
+    Which panels answer, which firmware they run, what they say about
+    themselves, whether they received what was sent, and how warm they are.
+    Panel numbers start at 1, as on the panel map.
+    """
+
+    def __init__(self, device: Device) -> None:
+        """Bind to a device."""
+        self._dev = device
+
+    def inventory(self) -> PanelInventory:
+        """Which panels answered the last scan, and their firmware fingerprints.
+
+        Reads what the controller holds; no panel is addressed. The
+        controller scans by itself after a start: ``settled`` of the result
+        is False while that scan or a fingerprint sweep is still due. A
+        sweep waits while a display runs, so poll with a time limit. While
+        the controller works through the panels a reply to any command can
+        take a few seconds.
+
+        Raises:
+            ProtocolError: The inventory changed every time it was read.
+        """
+        with self._dev._lock:  # the pages of one read belong together
+            for _ in range(INVENTORY_TRIES):
+                first = m.decode_panel_inventory(
+                    self._dev._send(m.get_panel_inventory()).payload
+                )
+                whole = self._rest(first)
+                if whole is not None:
+                    return whole
+        raise ProtocolError("the panel inventory changed while it was read")
+
+    def scan(self, action: PanelScan = PanelScan.PRESENCE) -> PanelInventory:
+        """Look for the panels again and return the new inventory.
+
+        Stop the display first. With ``PanelScan.FINGERPRINT`` or
+        ``PanelScan.IDENTITY`` the controller then works through the panels
+        in the background: read ``inventory()`` until it is ``settled``, or
+        ``identity_summary()`` until it is ``completed`` with a new
+        ``sweep_id``. That work waits while a display runs, so poll with a
+        time limit.
+
+        ``PanelScan.IDENTITY`` is for panels whose firmware answers the
+        identity queries. A panel with older firmware shows its error
+        display (PE04) when asked, and the controller cannot tell which
+        firmware a panel runs before it asks.
+
+        Args:
+            action: What follows the presence scan.
+
+        Raises:
+            CommandError: The display runs (``ErrorCode.DISPLAY_ACTIVE``).
+        """
+        with self._dev._lock:  # no other request between the scan and its pages
+            first = m.decode_panel_inventory(
+                self._dev._send(m.panel_inventory_scan(action)).payload
+            )
+            # The controller can scan again by itself (the retry after a
+            # start): then the newest inventory is the answer.
+            return self._rest(first) or self.inventory()
+
+    def _rest(self, first: PanelInventory) -> PanelInventory | None:
+        """Add the pages after ``first``; None if they are of another scan."""
+        entries = list(first.entries)
+        while len(entries) < first.panel_count:
+            reply = self._dev._send(m.get_panel_inventory(len(entries)))
+            page = m.decode_panel_inventory(reply.payload)
+            if (
+                page.scan_id != first.scan_id
+                or page.panel_count != first.panel_count
+                or page.first != len(entries)
+                or not page.entries
+            ):
+                return None
+            entries += page.entries
+        if first.first != 0 or len(entries) != first.panel_count:
+            return None
+        return replace(first, entries=tuple(entries))
+
+    def identity_summary(self) -> PanelIdentitySummary:
+        """Where the identity sweep stands (see ``scan``)."""
+        reply = self._dev._send(m.get_panel_identity())
+        return m.decode_panel_identity_summary(reply.payload)
+
+    def identity(self, panel_number: int) -> PanelIdentity:
+        """What one panel said about itself in the last identity sweep.
+
+        Its chip id and label, its scan mode and its window tables. Reads
+        what the controller holds; start a sweep with
+        ``scan(PanelScan.IDENTITY)``.
+        """
+        reply = self._dev._send(m.get_panel_identity(panel_number))
+        return m.decode_panel_identity(reply.payload)
+
+    def reply_stats(self) -> PanelReplyStats:
+        """Counters of the panel reply check: did the panels get the frames?"""
+        reply = self._dev._send(m.get_panel_reply_stats())
+        return m.decode_panel_reply_stats(reply.payload)
+
+    def set_reply_check(
+        self,
+        check: bool = True,
+        *,
+        clear: bool = False,
+        temperature_period: int | None = None,
+    ) -> PanelReplyStats:
+        """Turn the panel reply check on or off, or clear its counters.
+
+        The check is on after a start. Allowed while the display runs.
+
+        For one trial, read ``reply_stats()`` before and after it and take
+        the difference: cleared counters are gone, also for other programs
+        that read them.
+
+        Args:
+            check: Check what every panel answers. Every call sets this:
+                ``set_reply_check(clear=True)`` also turns the check on.
+            clear: Clear the counters.
+            temperature_period: How often the controller logs each panel's
+                temperature to its telemetry, in units of 100 ms (10 = once
+                a second, 0 = when it changes). None leaves it as it is. A
+                short period fills the telemetry log fast (about 2.8 kB a
+                second for 20 panels at 1).
+
+        Returns:
+            The counters after the change.
+        """
+        req = m.set_panel_reply_check(
+            check, clear=clear, temperature_period=temperature_period
+        )
+        return m.decode_panel_reply_stats(self._dev._send(req).payload)
+
+    def tail(self) -> PanelTailTable:
+        """Every panel's latest temperature and status flags.
+
+        The panels send them with their replies ("reply tail"), so they are
+        current only while frames are sent and the reply check is on.
+        """
+        return m.decode_panel_tail(self._dev._send(m.get_panel_tail()).payload)

@@ -26,11 +26,15 @@ from arena_interface import (
     FirmwareRecord,
     OperatingMode,
     PanelDisplayMode,
+    PanelInventory,
+    PanelScan,
+    PanelStatus,
     Pattern,
     PortInfo,
     ProtocolError,
     TrialMode,
     UnsupportedCommand,
+    testing,
 )
 from arena_interface import device as device_module
 from arena_interface import messages as m
@@ -1089,3 +1093,146 @@ def test_open_gives_up_on_a_silent_controller(ctrl: FakeController) -> None:
     ctrl.muted = True
     with pytest.raises(DeviceTimeout, match="27 tries"):
         Device.open(simulate=ctrl)
+
+
+# -- the panels as a fleet ---------------------------------------------------
+
+
+def test_panel_inventory_reads_every_page() -> None:
+    ctrl = FakeController(rows=4, cols=10)
+    with Device.open(simulate=ctrl) as dev:
+        inv = dev.panels.inventory()
+        assert inv.complete and inv.settled and len(inv.entries) == 40
+        assert inv.present == tuple(range(1, 41))
+        ctrl.absent_panels = {35}
+        inv = dev.panels.scan()
+        assert inv.complete and inv.absent == (35,)
+        assert inv.entries[34].status is PanelStatus.ABSENT
+        assert dev.panels.scan(PanelScan.FINGERPRINT).fingerprints.keys() == set(
+            range(1, 41)
+        ) - {35}
+
+
+def test_panel_inventory_is_read_again_when_a_scan_falls_between_pages() -> None:
+    ctrl = FakeController(rows=4, cols=10)
+    old = testing._HANDLERS[0xD1]
+    calls: list[bytes] = []
+
+    def rescan_once(self: FakeController, p: bytes) -> bytes:
+        calls.append(p)
+        if len(calls) == 2:  # between page 1 and page 2 of the first read
+            self._scan_presence()
+        return old(self, p)
+
+    with Device.open(simulate=ctrl) as dev:
+        testing._HANDLERS[0xD1] = rescan_once
+        try:
+            inv = dev.panels.inventory()
+        finally:
+            testing._HANDLERS[0xD1] = old
+        assert inv.complete and len(calls) == 4  # two pages, twice
+        assert [e.panel for e in inv.entries] == list(range(1, 41))
+
+
+def test_panel_inventory_that_never_holds_still_is_an_error() -> None:
+    ctrl = FakeController(rows=4, cols=10)
+    old = testing._HANDLERS[0xD1]
+
+    def always_rescan(self: FakeController, p: bytes) -> bytes:
+        self._scan_presence()
+        return old(self, p)
+
+    with Device.open(simulate=ctrl) as dev:
+        testing._HANDLERS[0xD1] = always_rescan
+        try:
+            with pytest.raises(ProtocolError, match="changed while it was read"):
+                dev.panels.inventory()
+        finally:
+            testing._HANDLERS[0xD1] = old
+
+
+def test_a_panel_scan_is_not_mixed_with_another_thread_s_scan() -> None:
+    """Two threads scan a 40-panel arena: each gets the pages of its own scan."""
+    ctrl = FakeController(rows=4, cols=10)
+    old = testing._HANDLERS[0xD1]
+    second_page = threading.Event()
+    other_done = threading.Event()
+    results: dict[str, object] = {}
+
+    def slow_second_page(self: FakeController, p: bytes) -> bytes:
+        if p and not second_page.is_set():
+            second_page.set()
+            other_done.wait(0.3)  # the other thread tries to get in here
+        return old(self, p)
+
+    with Device.open(simulate=ctrl) as dev:
+
+        def other() -> None:
+            second_page.wait(2)
+            results["other"] = dev.panels.scan()
+            other_done.set()
+
+        testing._HANDLERS[0xD1] = slow_second_page
+        thread = threading.Thread(target=other)
+        thread.start()
+        try:
+            mine = dev.panels.scan()
+        finally:
+            thread.join(5)
+            testing._HANDLERS[0xD1] = old
+        theirs = results["other"]
+        assert isinstance(theirs, PanelInventory)
+        # The other scan came after mine was read whole, not between its pages.
+        assert mine.complete and theirs.complete
+        assert theirs.scan_id == (mine.scan_id + 1) & 0xFF
+
+
+def test_waiting_for_a_sweep(dev: Device, ctrl: FakeController) -> None:
+    ctrl.sweep_reads = 3
+    assert not dev.panels.scan(PanelScan.FINGERPRINT).settled
+    reads = 1
+    while not dev.panels.inventory().settled:
+        reads += 1
+    assert reads == 3
+    before = dev.panels.identity_summary().sweep_id
+    dev.panels.scan(PanelScan.IDENTITY)
+    summary = dev.panels.identity_summary()
+    assert summary.running and summary.sweep_id == before + 1
+    while not (summary := dev.panels.identity_summary()).completed:
+        pass
+    assert summary.sweep_id == before + 1 and summary.panels_read == 20
+
+
+def test_panel_identity_reply_check_and_tail(dev: Device, ctrl: FakeController) -> None:
+    assert not dev.panels.identity_summary().completed
+    dev.panels.scan(PanelScan.IDENTITY)
+    assert dev.panels.identity_summary().panels_read == 20
+    label = dev.panels.identity(4).label
+    assert label is not None and label.serial == 1004
+    dev.all_on()
+    time.sleep(0.03)
+    stats = dev.panels.reply_stats()
+    assert stats.check_on and stats.checked > 0 and stats.bad == 0
+    assert dev.panels.set_reply_check(clear=True).checked < stats.checked
+    assert not dev.panels.set_reply_check(False).check_on
+    assert dev.panels.tail().rows[0].temperature_c == 30.0
+    with pytest.raises(CommandError, match="Stop display"):
+        dev.panels.scan()
+    dev.stop()
+
+
+def test_panel_commands_are_not_sent_to_firmware_without_them() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.PANEL_INVENTORY)
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.panels.inventory().complete
+        sent = len(ctrl.received)
+        with pytest.raises(UnsupportedCommand, match="PANEL_IDENTITY"):
+            dev.panels.scan(PanelScan.IDENTITY)
+        with pytest.raises(UnsupportedCommand, match="PANEL_IDENTITY"):
+            dev.panels.identity(1)
+        with pytest.raises(UnsupportedCommand, match="PANEL_REPLY_CHECK"):
+            dev.panels.reply_stats()
+        with pytest.raises(UnsupportedCommand, match="PANEL_TAIL"):
+            dev.panels.tail()
+        assert len(ctrl.received) == sent
+        assert ctrl.state is ArenaState.ALL_OFF

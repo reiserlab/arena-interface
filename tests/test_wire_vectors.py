@@ -34,6 +34,9 @@ from arena_interface.protocol import (
     GrayLevel,
     OperatingMode,
     PanelDisplayMode,
+    PanelInventoryFlag,
+    PanelScan,
+    PanelStatus,
     PdState,
     RowsSource,
     TrialMode,
@@ -108,17 +111,17 @@ REQUESTS: dict[str, Callable[[], m.Request]] = {
     "active_rows": m.get_active_rows,
     "metronome": m.get_metronome,
     "power_input": m.get_power_input,
+    "panel_inventory": m.get_panel_inventory,
+    "panel_inventory_32": lambda: m.get_panel_inventory(32),
+    "panel_reply_stats": m.get_panel_reply_stats,
+    "panel_tail": m.get_panel_tail,
+    "identity_sweep": lambda: m.panel_inventory_scan(PanelScan.IDENTITY),
+    "identity_summary": m.get_panel_identity,
+    "identity_5": lambda: m.get_panel_identity(5),
 }
 
 #: Requests of the file the library does not build yet, with the reason.
 REQUESTS_NOT_COVERED: dict[str, str] = {
-    "panel_inventory": "0xD1: not in the library yet",
-    "panel_inventory_32": "0xD1: not in the library yet",
-    "panel_reply_stats": "0xD4: not in the library yet",
-    "panel_tail": "0xD8: not in the library yet",
-    "identity_sweep": "0xD0: not in the library yet",
-    "identity_summary": "0xDE: not in the library yet",
-    "identity_5": "0xDE: not in the library yet",
     "pattern_block": "0x8C: not in the library yet",
     "pattern_block_whole": "0x8C: not in the library yet",
     "i2c_scan": "0xB0: not in the library yet",
@@ -379,6 +382,138 @@ def _sd_info(payload: bytes, js: Js) -> None:
     )
 
 
+def _panel_inventory(payload: bytes, js: Js) -> None:
+    inv = m.decode_panel_inventory(payload)
+    assert (inv.panel_count, int(inv.flags), inv.first) == (
+        js["panelCount"],
+        js["flags"],
+        js["first"],
+    )
+    assert [f.name for f in PanelInventoryFlag if f in inv.flags] == js["flagNames"]
+    assert (inv.reference_crc32, inv.fingerprint_length) == (
+        js["refCrc32"],
+        js["fpLen"],
+    )
+    assert (inv.age_ms, inv.scan_id) == (js["ageMs"], js["scanId"])
+    assert [(e.panel, int(e.status), e.crc32) for e in inv.entries] == [
+        (e["panel"], e["status"], e["crc32"]) for e in js["entries"]
+    ]
+    assert [PanelStatus(e.status).name.lower() for e in inv.entries] == [
+        e["statusName"] for e in js["entries"]
+    ]
+    assert inv.absent == tuple(e["panel"] for e in js["entries"] if e["status"] == 1)
+
+
+def _panel_reply_stats(payload: bytes, js: Js) -> None:
+    st = m.decode_panel_reply_stats(payload)
+    assert (st.check_on, st.panels) == (js["checkOn"], js["panels"])
+    assert (st.checked, st.match, st.empty, st.no_reply, st.mismatch) == (
+        js["checked"],
+        js["match"],
+        js["empty"],
+        js["none"],
+        js["mismatch"],
+    )
+    assert (st.psram_empty, st.psram_no_reply, st.psram_mismatch) == (
+        js["psramEmpty"],
+        js["psramNone"],
+        js["psramMismatch"],
+    )
+    assert (st.absent, st.unchecked) == (js["absent"], js["unchecked"])
+    assert list(st.shift) == js["shift"]
+    assert (st.last_bad_panel, st.last_bad_class) == (
+        js["lastBadPanel"],
+        js["lastBadClass"],
+    )
+    assert st.last_bad_received.hex(" ") == js["lastBadRawHex"]
+    assert st.last_bad_expected.hex(" ") == js["lastBadExpHex"]
+    assert st.last_bad_ms == js["lastBadMs"]
+    # The library keeps a count for every panel of the build; the page keeps
+    # those of the active rows.
+    assert len(st.bad_per_panel) == js["panelsMax"]
+    assert list(st.bad_per_panel[: js["panels"]]) == js["badPerPanel"]
+
+
+def _panel_tail(payload: bytes, js: Js) -> None:
+    table = m.decode_panel_tail(payload)
+    assert (table.check_on, table.logging) == (js["checkOn"], js["logging"])
+    assert (table.temperature_period, table.panels) == (js["tempPeriod"], js["panels"])
+    assert len(table.rows) == js["panelsMax"]
+    assert [
+        (
+            r.panel,
+            r.temperature_c,
+            None if r.flags is None else int(r.flags),
+            r.temperature_age_s,
+        )
+        for r in table.rows
+    ] == [(r["panel"], r["tempC"], r["flags"], r["tempAgeS"]) for r in js["rows"]]
+
+
+def _identity_summary(payload: bytes, js: Js) -> None:
+    s = m.decode_panel_identity_summary(payload)
+    assert (s.completed, s.running) == (js["completed"], js["running"])
+    assert (s.panel_count, s.panels_read) == (js["panelCount"], js["panelsRead"])
+    assert (s.sweep_id, s.panel_in_progress, s.age_ms) == (
+        js["sweepId"],
+        js["panelInProgress"],
+        js["ageMs"],
+    )
+
+
+def _panel_identity(payload: bytes, js: Js) -> None:
+    ident = m.decode_panel_identity(payload)
+    assert (ident.asked, ident.wrong_format, ident.panel_status, ident.stale) == (
+        js["asked"],
+        js["wrongFormat"],
+        js["panelStatus"],
+        js["stale"],
+    )
+    assert ident.sweep_id == js["sweepId"]
+    assert ident.read == (js["state"] & 7 == 7)
+    scan, js_scan = ident.scan, js["scan"]
+    assert (scan is None) == (js_scan is None)
+    if scan is not None:
+        assert (scan.applied, scan.active_equals_stored, scan.store_failed) == (
+            js_scan["applied"],
+            js_scan["activeEqualsStored"],
+            js_scan["storeFailed"],
+        )
+        assert scan.active_is_build_default == js_scan["activeIsBuildDefault"]
+        assert scan.active_mode == js_scan["activeMode"]
+        assert list(scan.active_windows) == js_scan["activeWindows"]
+        assert scan.stored_mode == js_scan["storedMode"]
+        assert _list(scan.stored_windows) == js_scan["storedWindows"]
+    trig, js_trig = ident.trigger, js["trig"]
+    assert (trig is None) == (js_trig is None)
+    if trig is not None:
+        assert (trig.applied, trig.table_set, trig.rising_edge) == (
+            js_trig["applied"],
+            js_trig["tableSet"],
+            js_trig["risingEdge"],
+        )
+        assert (trig.active_equals_stored, trig.store_failed) == (
+            js_trig["activeEqualsStored"],
+            js_trig["storeFailed"],
+        )
+        assert list(trig.windows) == js_trig["windows"]
+        assert trig.stored_rising_edge == js_trig["storedRisingEdge"]
+        assert _list(trig.stored_windows) == js_trig["storedWindows"]
+    label, js_id = ident.label, js["id"]
+    assert (label is None) == (js_id is None)
+    if label is not None:
+        assert (label.chip_id, label.has_label) == (js_id["chipId"], js_id["hasLabel"])
+        assert (label.panel_type, label.serial) == (js_id["type"], js_id["serial"])
+        assert (None if label.date is None else label.date.isoformat()) == js_id[
+            "dateIso"
+        ]
+        assert label.checksum == js_id["checksum"]
+
+
+def _list(windows: tuple[int, ...] | None) -> list[int] | None:
+    return None if windows is None else list(windows)
+
+
 DECODERS: dict[str, Callable[[bytes, Js], None]] = {
     "ArenaWireG6.decodeControllerInfo": _controller_info,
     "ArenaWireG6.decodeFirmwareVersion": _firmware_version,
@@ -397,15 +532,15 @@ DECODERS: dict[str, Callable[[bytes, Js], None]] = {
     "ArenaWireG6.decodeActiveRows": _active_rows,
     "G6StudioWire.decodeMetronome": _metronome,
     "G6StudioWire.decodePowerInput": _power_input,
+    "ArenaWireG6.decodePanelInventory": _panel_inventory,
+    "ArenaWireG6.decodePanelReplySummary": _panel_reply_stats,
+    "ArenaWireG6.decodePanelTailTable": _panel_tail,
+    "G6StudioWire.decodeIdentitySummary": _identity_summary,
+    "G6StudioWire.decodePanelIdentity": _panel_identity,
 }
 
 #: Decoders of the file the library does not have yet, with the reason.
 DECODERS_NOT_COVERED: dict[str, str] = {
-    "ArenaWireG6.decodePanelInventory": "0xD0 / 0xD1: not in the library yet",
-    "ArenaWireG6.decodePanelReplySummary": "0xD4: not in the library yet",
-    "ArenaWireG6.decodePanelTailTable": "0xD8: not in the library yet",
-    "G6StudioWire.decodeIdentitySummary": "0xDE: not in the library yet",
-    "G6StudioWire.decodePanelIdentity": "0xDE: not in the library yet",
     "G6StudioWire.decodeAnalogSamples": "0x97: not in the library yet",
     "ArenaWireG6.decodePatternBlock": "0x8C: not in the library yet",
     "ArenaWireG6.decodeI2cScan": "0xB0: not in the library yet",

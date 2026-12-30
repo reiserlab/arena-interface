@@ -23,6 +23,10 @@ __all__ = [
     "Opcode",
     "OperatingMode",
     "PanelDisplayMode",
+    "PanelInventoryFlag",
+    "PanelScan",
+    "PanelStatus",
+    "PanelTailFlag",
     "PdState",
     "RowsSource",
     "TrialMode",
@@ -107,7 +111,13 @@ class Opcode(IntEnum):
     GET_CRASHREPORT = 0xCC
     GET_SD_INFO = 0xCD
     SET_SD_DIAG = 0xCE
+    PANEL_INVENTORY_SCAN = 0xD0
+    GET_PANEL_INVENTORY = 0xD1
     GET_ACTIVE_ROWS = 0xD2
+    GET_PANEL_REPLY_STATS = 0xD4
+    SET_PANEL_REPLY_CHECK = 0xD5
+    GET_PANEL_TAIL = 0xD8
+    GET_PANEL_IDENTITY = 0xDE
     SET_FIRMWARE_FILE = 0xE0
     GET_FIRMWARE_INFO = 0xE3
     ALL_ON = 0xFF
@@ -192,6 +202,64 @@ class DioRole(IntEnum):
     IN_TRIGGER = 1
     OUT_PROGRAMMABLE = 2
     OUT_DEBUG_FRAMESCAN = 3
+
+
+class PanelStatus(IntEnum):
+    """What the panel inventory knows about one panel."""
+
+    UNKNOWN = 0
+    """Not scanned."""
+    ABSENT = 1
+    """No answer: missing, without power or miswired."""
+    PRESENT = 2
+    """Answered; its firmware was not fingerprinted."""
+    FW_MATCH = 3
+    """Its firmware is the image stored on the controller."""
+    FW_DIFFERS = 4
+    """Its firmware differs from the stored image."""
+    FW_NO_REFERENCE = 5
+    """Fingerprinted, but the controller holds no image to compare with."""
+    FW_FAILED = 6
+    """The fingerprint could not be read."""
+
+
+class PanelScan(IntEnum):
+    """What PANEL_INVENTORY_SCAN does after it has looked for the panels."""
+
+    PRESENCE = 0
+    """Nothing more. Panels still present keep their fingerprint."""
+    FINGERPRINT = 1
+    """Fingerprint the firmware of every panel again (in the background)."""
+    IDENTITY = 2
+    """Read every panel's identity and settings (in the background)."""
+
+
+class PanelInventoryFlag(IntFlag):
+    """Flags of a panel inventory page."""
+
+    PRESENCE_VALID = 0x01
+    """A presence scan has completed."""
+    FP_VALID = 0x02
+    """The last fingerprint sweep has completed."""
+    FP_IN_PROGRESS = 0x04
+    """A fingerprint sweep runs, or waits while the display runs."""
+    REF_PRESENT = 0x08
+    """The sweep compared with the panel image stored on the controller."""
+    FP_PREFIX = 0x10
+    """No stored image: fingerprints cover only the start of the firmware."""
+    BOOT_SCAN_PENDING = 0x20
+    """The scan the controller makes by itself after a start is still due."""
+
+
+class PanelTailFlag(IntFlag):
+    """Status flags a panel sends with its replies."""
+
+    RESTARTED = 0x01
+    ERROR_SHOWING = 0x02
+    ERROR_EVENT = 0x04
+    QUEUE_DROP = 0x08
+    SCAN_FAULT = 0x10
+    PSRAM_MISSING = 0x20
 
 
 class RowsSource(IntEnum):

@@ -534,6 +534,75 @@ Each of these calls is one request on the same link as the display commands,
 and the controller records every command in its telemetry ring. Read them
 before and after a trial, not at a high rate during one.
 
+### The panels
+
+`dev.panels` asks about the panels as a fleet: which ones answer, which
+firmware they run, what they say about themselves, whether they received the
+frames, and how warm they are. Panel numbers start at 1.
+
+```python
+if dev.supports(Feature.PANEL_INVENTORY):
+    inv = dev.panels.inventory()        # what the controller found; no panel is asked
+    print(inv.absent)                   # e.g. (8,) when panel 8 does not answer
+    for entry in inv.entries:
+        print(entry.panel, entry.status_name, f"{entry.crc32:08X}")
+
+    dev.stop()                          # a scan needs the display off
+    inv = dev.panels.scan()             # look again, e.g. after reseating a panel
+
+if dev.supports(Feature.PANEL_IDENTITY):  # and panels with current firmware, see below
+    dev.panels.scan(PanelScan.IDENTITY) # then read every panel, in the background
+    deadline = time.monotonic() + 60    # the sweep waits while a display runs
+    while not (summary := dev.panels.identity_summary()).completed:
+        if time.monotonic() > deadline:
+            raise TimeoutError("the identity sweep did not finish")
+        time.sleep(0.2)
+    record = dev.panels.identity(3)
+    if record.sweep_id == summary.sweep_id and record.label is not None:
+        print(record.label.chip_id, record.label.serial)
+
+if dev.supports(Feature.PANEL_REPLY_CHECK):
+    before = dev.panels.reply_stats()
+    ...                                 # run a trial
+    after = dev.panels.reply_stats()
+    print(after.checked - before.checked, after.bad - before.bad)
+    print(after.bad_per_panel)
+
+if dev.supports(Feature.PANEL_TAIL):
+    for row in dev.panels.tail().rows:
+        print(row.panel, row.temperature_c)
+```
+
+The controller looks for the panels by itself after a start, and reads their
+firmware fingerprints one panel at a time while nothing is displayed:
+`inv.settled` is False until both are done. That work waits while a display
+runs, so wait for it with a time limit. While it runs, the reply to any
+command can take a few seconds (one step on a panel that does not answer
+takes about 3.4 s), longer than the one second most commands wait: poll
+`inventory()` until it is settled before you start other work on an arena
+that was just connected. A fingerprint is compared with the panel image
+stored on the controller (see `dev.panel_firmware`); without a stored image
+the status is `FW_NO_REFERENCE` and only equal or different fingerprints can
+be told apart. Programming a panel does not change the inventory: scan with
+`PanelScan.FINGERPRINT` afterwards.
+
+`PanelScan.IDENTITY` asks every panel that answers for three pages about
+itself. Only panels with firmware that knows these queries answer them: a
+panel with older firmware shows its error display (PE04) instead. The
+controller's feature list says what the controller can do, not what the
+panels run, so use this on arenas whose panels you know.
+
+The reply check counts, for every block sent, whether the panel confirmed the
+block before. `stats.bad` counts the replies the firmware treats as errors:
+the panel took no block, nothing came back, or it confirmed something else.
+A bad reply says the exchange with that panel failed once; it does not say
+what the panel showed. Replies after the short blocks that play a frame from
+the panels' own memory are counted apart (`stats.psram_unsettled`): the
+firmware does not treat them as errors yet. The counters cannot be brought
+back after `set_reply_check(clear=True)`, so compare two readings instead.
+Temperatures and status flags arrive with the replies, so `tail()` is
+current only while frames are sent.
+
 `dev.panel_firmware` stores a panel firmware image on the SD card, then
 programs and verifies panels one at a time, by panel number (the first panel
 is 1, as on the panel map). The display must be off.

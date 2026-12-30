@@ -1,4 +1,5 @@
 import dataclasses
+import datetime
 import struct
 
 import pytest
@@ -18,6 +19,10 @@ from arena_interface.protocol import (
     Opcode,
     OperatingMode,
     PanelDisplayMode,
+    PanelInventoryFlag,
+    PanelScan,
+    PanelStatus,
+    PanelTailFlag,
     PdState,
     RowsSource,
     TrialMode,
@@ -781,3 +786,282 @@ def test_decode_firmware_info() -> None:
     )
     info = m.decode_firmware_info(payload)
     assert info == m.FirmwareImageInfo("G6PANEL", "v1.4.2", 0xDEADBEEF, 65536)
+
+
+# -- the panels as a fleet ---------------------------------------------------
+
+
+def test_panel_fleet_requests() -> None:
+    assert m.panel_inventory_scan().frame == bytes([0x02, 0xD0, 0x00])
+    assert m.panel_inventory_scan(PanelScan.FINGERPRINT).frame == bytes([2, 0xD0, 1])
+    sweep = m.panel_inventory_scan(PanelScan.IDENTITY)
+    assert sweep.frame == bytes([0x02, 0xD0, 0x02])
+    assert sweep.requires == Feature.PANEL_INVENTORY | Feature.PANEL_IDENTITY
+    assert m.panel_inventory_scan().requires is Feature.PANEL_INVENTORY
+    assert m.panel_inventory_scan().timeout == m.PANEL_SCAN_TIMEOUT
+    with pytest.raises(ValueError):
+        m.panel_inventory_scan(3)
+    assert m.get_panel_inventory().frame == bytes([0x01, 0xD1])
+    assert m.get_panel_inventory(32).frame == bytes([0x02, 0xD1, 0x20])
+    assert m.get_panel_identity().frame == bytes([0x01, 0xDE])
+    assert m.get_panel_identity(5).frame == bytes([0x02, 0xDE, 0x05])
+    with pytest.raises(ValueError):
+        m.get_panel_identity(0)
+    assert m.get_panel_reply_stats().frame == bytes([0x01, 0xD4])
+    assert m.set_panel_reply_check().frame == bytes([0x02, 0xD5, 0x01])
+    assert m.set_panel_reply_check(False, clear=True).frame == bytes([2, 0xD5, 2])
+    period = m.set_panel_reply_check(temperature_period=0)
+    assert period.frame == bytes([0x03, 0xD5, 0x01, 0x00])
+    assert period.requires == Feature.PANEL_REPLY_CHECK | Feature.PANEL_TAIL
+    assert m.set_panel_reply_check().requires is Feature.PANEL_REPLY_CHECK
+    assert m.get_panel_tail().frame == bytes([0x01, 0xD8])
+    assert m.get_panel_tail().requires is Feature.PANEL_TAIL
+
+
+def _inventory_page(first: int, statuses: list[int], flags: int = 0x0B) -> bytes:
+    head = struct.pack(
+        "<5BIIIB", 1, 40, flags, first, len(statuses), 0xB0B0005, 81920, 6200, 7
+    )
+    body = b"".join(
+        struct.pack("<BI", s, 0xB0B0005 if s == 3 else 0xA120004 if s in (4, 5) else 0)
+        for s in statuses
+    )
+    return head + body
+
+
+def test_decode_panel_inventory() -> None:
+    page = m.decode_panel_inventory(_inventory_page(0, [3, 1, 4, 2, 6, 0]))
+    assert page.panel_count == 40 and page.first == 0 and not page.complete
+    assert page.flags == (
+        PanelInventoryFlag.PRESENCE_VALID
+        | PanelInventoryFlag.FP_VALID
+        | PanelInventoryFlag.REF_PRESENT
+    )
+    assert page.settled
+    assert (page.reference_crc32, page.fingerprint_length) == (0xB0B0005, 81920)
+    assert (page.age_ms, page.scan_id) == (6200, 7)
+    assert [e.panel for e in page.entries] == [1, 2, 3, 4, 5, 6]
+    assert [e.status for e in page.entries] == [
+        PanelStatus.FW_MATCH,
+        PanelStatus.ABSENT,
+        PanelStatus.FW_DIFFERS,
+        PanelStatus.PRESENT,
+        PanelStatus.FW_FAILED,
+        PanelStatus.UNKNOWN,
+    ]
+    assert page.present == (1, 3, 4, 5) and page.absent == (2,)
+    # A failed fingerprint reads 0 and is not a value.
+    assert page.fingerprints == {1: 0xB0B0005, 3: 0xA120004}
+    second = m.decode_panel_inventory(_inventory_page(32, [3] * 8))
+    assert [e.panel for e in second.entries] == list(range(33, 41))
+
+
+def test_decode_panel_inventory_flags_and_bad_pages() -> None:
+    pending = m.decode_panel_inventory(_inventory_page(0, [2, 2], flags=0x21))
+    assert PanelInventoryFlag.BOOT_SCAN_PENDING in pending.flags
+    assert not pending.settled and pending.fingerprints == {}
+    sweeping = m.decode_panel_inventory(_inventory_page(0, [3, 2], flags=0x05))
+    assert not sweeping.settled and sweeping.fingerprints == {}
+    # A status the library does not know: kept as a number, not "present".
+    unknown = m.decode_panel_inventory(_inventory_page(0, [9, 3])).entries
+    assert unknown[0].status == 9 and not unknown[0].present
+    assert (unknown[0].status_name, unknown[1].status_name) == ("status 9", "fw_match")
+    assert [
+        e.present
+        for e in m.decode_panel_inventory(_inventory_page(0, [0, 1, 2, 6])).entries
+    ] == [False, False, True, True]
+    page = _inventory_page(0, [3, 3])
+    for bad in (page[:-1], page + b"\x00", bytes([2]) + page[1:], page[:17]):
+        with pytest.raises(ProtocolError):
+            m.decode_panel_inventory(bad)
+    # Pages that name panels the arena does not have, or more than a page holds.
+    past_end = bytearray(_inventory_page(32, [3] * 8))
+    past_end[1] = 39  # 40 panels named, 39 in the arena
+    too_long = bytearray(_inventory_page(0, [3] * 33))
+    too_long[1] = 40
+    for bad in (bytes(past_end), bytes(too_long)):
+        with pytest.raises(ProtocolError, match="does not fit"):
+            m.decode_panel_inventory(bad)
+
+
+def test_decode_panel_identity_summary() -> None:
+    done = m.decode_panel_identity_summary(
+        bytes.fromhex("01 01 14 13 01 00 10 27 00 00")
+    )
+    assert done.completed and not done.running
+    assert (done.panel_count, done.panels_read, done.sweep_id) == (20, 19, 1)
+    assert (done.panel_in_progress, done.age_ms) == (0, 10000)
+    running = m.decode_panel_identity_summary(
+        bytes.fromhex("01 02 14 03 02 04 00 00 00 00")
+    )
+    assert running.running and running.panel_in_progress == 4
+    with pytest.raises(ProtocolError):
+        m.decode_panel_identity_summary(bytes(9))
+    with pytest.raises(ProtocolError, match="version 2"):
+        m.decode_panel_identity_summary(bytes([2]) + bytes(9))
+
+
+def _identity_record(state: int = 0x0F) -> bytes:
+    scan = struct.pack("<3B4HB4H", 1, 0x07, 2, 7700, 9900, 16100, 11300, 1, 1, 2, 3, 4)
+    trig = struct.pack("<3B4HB4H", 2, 0x03, 1, 2567, 3300, 5367, 3767, 0, 5, 6, 7, 8)
+    chip = bytes.fromhex("7082F8A93607FEEE")
+    label = struct.pack("<2B8sHIHH", 3, 0x03, chip, 5, 305419896, 9849, 0x5790)
+    return bytes([state, 4]) + scan + trig + label
+
+
+def test_decode_panel_identity() -> None:
+    record = _identity_record()
+    assert len(record) == 62
+    ident = m.decode_panel_identity(record)
+    assert ident.asked and ident.read and ident.sweep_id == 4
+    assert not (ident.wrong_format or ident.panel_status or ident.stale)
+    scan, trig, label = ident.scan, ident.trigger, ident.label
+    assert scan is not None and trig is not None and label is not None
+    assert scan.applied and scan.active_equals_stored
+    assert not scan.active_is_build_default and not scan.store_failed
+    assert scan.active_mode == 2 and scan.stored_mode == 1
+    assert scan.active_windows == (7700, 9900, 16100, 11300)
+    assert scan.stored_windows == (1, 2, 3, 4)
+    assert trig.applied and trig.table_set and trig.rising_edge
+    assert trig.windows == (2567, 3300, 5367, 3767)
+    assert trig.stored_rising_edge is False and trig.stored_windows == (5, 6, 7, 8)
+    assert label.chip_id == "7082F8A93607FEEE" and label.has_label
+    assert (label.panel_type, label.serial) == (5, 305419896)
+    assert label.date == datetime.date(2026, 12, 19)
+    assert label.checksum == 0x5790
+
+
+def test_decode_panel_identity_without_stored_settings_or_label() -> None:
+    record = bytearray(_identity_record())
+    record[2 + 1] = 0x09  # page 0: applied, the build's default, nothing stored
+    record[2 + 11] = 0xFF
+    record[22 + 1] = 0x09  # page 1: no table set
+    record[42 + 1] = 0x01  # page 2: no label
+    ident = m.decode_panel_identity(bytes(record))
+    assert ident.scan is not None and ident.trigger is not None
+    assert ident.scan.active_is_build_default
+    assert ident.scan.stored_mode is None and ident.scan.stored_windows is None
+    assert not ident.trigger.table_set and ident.trigger.stored_windows is None
+    assert ident.label is not None and not ident.label.has_label
+    assert ident.label.panel_type is None and ident.label.date is None
+
+
+def test_decode_panel_identity_states() -> None:
+    not_asked = m.decode_panel_identity(bytes(62))
+    assert not not_asked.asked and not not_asked.read
+    assert (not_asked.scan, not_asked.trigger, not_asked.label) == (None, None, None)
+    # An older panel answers every page with page 0: only that page is kept.
+    old = m.decode_panel_identity(_identity_record(0x19))
+    assert old.asked and old.wrong_format and not old.read
+    assert old.scan is not None and old.trigger is None and old.label is None
+    stale = m.decode_panel_identity(bytes([0x48, 1]) + bytes(60))
+    assert stale.stale and stale.asked and not stale.read
+    # A page marked valid whose format byte is another one is not read.
+    wrong = bytearray(_identity_record())
+    wrong[22] = 1
+    assert m.decode_panel_identity(bytes(wrong)).trigger is None
+    for bad in (_identity_record()[:61], _identity_record() + b"\x00"):
+        with pytest.raises(ProtocolError):  # the record carries no version
+            m.decode_panel_identity(bad)
+
+
+def _reply_stats_payload(panels_max: int = 4) -> bytes:
+    head = struct.pack(
+        "<4B13I2B4s3sI",
+        *(1, 1, 3, panels_max),
+        *(1000, 990, 1, 2, 3, 4, 5, 6, 7, 8),
+        *(9, 10, 11),
+        *(2, 7),
+        bytes.fromhex("0102030a"),
+        bytes.fromhex("0b0c0d"),
+        123456,
+    )
+    return head + struct.pack(f"<{panels_max}H", *range(1, panels_max + 1))
+
+
+def test_decode_panel_reply_stats() -> None:
+    payload = _reply_stats_payload()
+    assert len(payload) == 69 + 8
+    stats = m.decode_panel_reply_stats(payload)
+    assert stats.check_on and stats.panels == 3
+    assert (stats.checked, stats.match) == (1000, 990)
+    assert (stats.empty, stats.no_reply, stats.mismatch) == (1, 2, 3)
+    assert (stats.psram_empty, stats.psram_no_reply, stats.psram_mismatch) == (4, 5, 6)
+    assert (stats.absent, stats.unchecked) == (7, 8)
+    # Bad as the firmware counts it; replies after a stored-frame block apart.
+    assert (stats.bad, stats.psram_unsettled) == (6, 15)
+    assert stats.shift == (9, 10, 11)
+    assert (stats.last_bad_panel, stats.last_bad_class) == (3, 7)  # panel index 2
+    assert stats.last_bad_received == bytes.fromhex("0102030a")
+    assert stats.last_bad_expected == bytes.fromhex("0b0c0d")
+    assert stats.last_bad_ms == 123456
+    assert stats.bad_per_panel == (1, 2, 3, 4)
+    none = bytearray(payload)
+    none[56] = none[57] = 0xFF
+    clean = m.decode_panel_reply_stats(bytes(none))
+    assert clean.last_bad_panel is None and clean.last_bad_class is None
+    more_than_the_build = bytearray(payload)
+    more_than_the_build[2] = 5  # 5 panels driven, 4 in the build
+    for bad in (
+        payload[:-1],
+        payload + b"\x00",
+        bytes([2]) + payload[1:],
+        payload[:68],
+        bytes(more_than_the_build),
+    ):
+        with pytest.raises(ProtocolError):
+            m.decode_panel_reply_stats(bad)
+
+
+def test_replies_after_a_stored_frame_block_are_not_bad_replies() -> None:
+    head = struct.pack(
+        "<4B13I2B4s3sI",
+        *(1, 1, 2, 2),
+        *(100, 94, 0, 0, 0, 1, 2, 3, 0, 0),
+        *(94, 0, 0),
+        *(0xFF, 0xFF),
+        bytes(4),
+        bytes(3),
+        0,
+    )
+    stats = m.decode_panel_reply_stats(head + bytes(4))
+    assert (stats.bad, stats.psram_unsettled) == (0, 6)
+    assert stats.last_bad_panel is None and stats.bad_per_panel == (0, 0)
+
+
+def test_decode_panel_tail() -> None:
+    payload = bytes([1, 0x03, 10, 3]) + struct.pack(
+        "<HBBHBBHBBHBB", 316, 0, 5, 0xFFFF, 0xFF, 0xFF, 250, 0x21, 254, 300, 0xFF, 0
+    )
+    table = m.decode_panel_tail(payload)
+    assert table.check_on and table.logging
+    assert (table.temperature_period, table.panels) == (10, 3)
+    assert [r.panel for r in table.rows] == [1, 2, 3, 4]  # every panel of the build
+    assert table.rows[0].temperature_c == pytest.approx(31.6)
+    assert table.rows[0].flags == PanelTailFlag(0)
+    assert table.rows[0].temperature_age_s == pytest.approx(0.5)
+    silent = table.rows[1]
+    assert (silent.temperature_c, silent.flags, silent.temperature_age_s) == (
+        None,
+        None,
+        None,
+    )
+    assert table.rows[2].flags == PanelTailFlag.RESTARTED | PanelTailFlag.PSRAM_MISSING
+    assert table.rows[2].temperature_age_s == pytest.approx(25.4)
+    assert table.rows[3].flags is None and table.rows[3].temperature_c == 30.0
+
+
+def test_decode_panel_tail_refuses_what_cannot_be_a_table() -> None:
+    row = struct.pack("<HBB", 316, 0, 5)
+    good = bytes([1, 0, 10, 1]) + row
+    assert len(m.decode_panel_tail(good).rows) == 1
+    for bad in (
+        good[:-1],  # not whole rows
+        bytes([1, 0, 10, 2]) + row,  # more panels than rows
+        bytes([2, 0, 10, 1]) + row,  # another version
+        bytes([1, 0, 10, 1]) + struct.pack("<HBB", 0xFFFF, 0, 5),  # age, no value
+        bytes([1, 0, 10, 1]) + struct.pack("<HBB", 316, 0, 0xFF),  # value, no age
+        bytes([1, 0, 10]),
+    ):
+        with pytest.raises(ProtocolError):
+            m.decode_panel_tail(bad)

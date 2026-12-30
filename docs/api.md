@@ -14,6 +14,7 @@ listed here only to group the reference by topic.
         - PatternEntry
         - IO
         - Diagnostics
+        - Panels
         - PanelFirmware
         - PanelCheck
 
@@ -91,6 +92,16 @@ listed here only to group the reference by topic.
         - MetronomeStatus
         - PowerInputStatus
         - PowerSource
+        - PanelInventory
+        - PanelEntry
+        - PanelIdentitySummary
+        - PanelIdentity
+        - PanelScanSettings
+        - PanelTriggerSettings
+        - PanelLabel
+        - PanelReplyStats
+        - PanelTailTable
+        - PanelTail
         - FirmwareRecord
         - HealthOp
         - IsrId
@@ -116,6 +127,10 @@ listed here only to group the reference by topic.
         - Feature
         - FirmwareFlag
         - RowsSource
+        - PanelScan
+        - PanelStatus
+        - PanelInventoryFlag
+        - PanelTailFlag
         - PdState
         - ErrorCode
 
