@@ -53,6 +53,7 @@ from .messages import (
     Health,
     PatternInfo,
     Request,
+    Requirement,
     SdInfo,
 )
 from .pattern import DEFAULT_DUTY_CYCLE, Origin, Pattern
@@ -62,6 +63,7 @@ from .protocol import (
     AoMode,
     Capability,
     DioRole,
+    Feature,
     FirmwareFlag,
     GrayLevel,
     PanelDisplayMode,
@@ -105,8 +107,13 @@ RESYNC_TIMEOUT = 0.1
 CLOSE_TIMEOUT = 0.5
 
 
-def _describe(requirement: Capability | FirmwareFlag) -> str:
-    kind = "capability" if isinstance(requirement, Capability) else "firmware flag"
+def _describe(requirement: Requirement) -> str:
+    if isinstance(requirement, Capability):
+        kind = "capability"
+    elif isinstance(requirement, Feature):
+        kind = "feature"
+    else:
+        kind = "firmware flag"
     return f"{kind} {requirement.name}"
 
 
@@ -448,10 +455,29 @@ class Device:
                 return preset
         return Arena(*shape)
 
-    def supports(self, requirement: Capability | FirmwareFlag) -> bool:
-        """True if the controller advertises a capability or firmware flag."""
+    @property
+    def features(self) -> Feature:
+        """Feature bits advertised by the controller (empty on old firmware)."""
+        return self.info.features
+
+    def supports(self, requirement: Requirement) -> bool:
+        """True if the controller advertises a capability, firmware flag or feature.
+
+        Commands added to the firmware over time are tied to a
+        [`Feature`][arena_interface.protocol.Feature] bit. The library checks
+        the bit before it sends such a command, because a controller shows an
+        error glyph and ends the display when it gets a command it lacks.
+
+        Example:
+            >>> from arena_interface import Feature
+            >>> with Device.open(simulate=True) as dev:
+            ...     dev.supports(Feature.PANEL_RAW)
+            False
+        """
         if isinstance(requirement, Capability):
             return requirement in self.capabilities
+        if isinstance(requirement, Feature):
+            return requirement in self.features
         return requirement in self.firmware_flags
 
     # -- display ----------------------------------------------------------

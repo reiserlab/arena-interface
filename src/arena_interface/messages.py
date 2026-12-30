@@ -3,7 +3,7 @@
 Each command has a builder that validates its arguments and returns a
 ``Request``: the bytes to send, the opcode
 the reply will echo, a suitable timeout, the kind of exchange, and the
-capability or firmware flag the device must advertise. Replies are turned
+capability, firmware flag or feature the device must advertise. Replies are turned
 into dataclasses by the ``decode_*`` functions.
 
 Arguments are validated against the ranges the firmware accepts, because
@@ -30,6 +30,7 @@ from .protocol import (
     ArenaState,
     Capability,
     DioRole,
+    Feature,
     FirmwareFlag,
     GrayLevel,
     Opcode,
@@ -60,7 +61,7 @@ class Exchange(Enum):
     """Send a header and raw bytes, then receive one response."""
 
 
-Requirement = Capability | FirmwareFlag
+Requirement = Capability | FirmwareFlag | Feature
 
 
 @dataclass(frozen=True)
@@ -73,7 +74,7 @@ class Request:
         timeout: Seconds to wait for the reply.
         exchange: How the request is carried out.
         data: Raw payload sent after ``frame`` for bulk writes.
-        requires: Capability or firmware flag the device must advertise.
+        requires: Capability, firmware flag or feature the device must advertise.
     """
 
     opcode: Opcode
@@ -800,19 +801,36 @@ class ControllerInfo:
         protocol_version: Controller protocol version (1).
         capabilities: Advertised capability bits.
         mac: Controller MAC address ``"AA:BB:..."``, or None if not reported.
+        features: The feature list that follows the MAC address (empty for
+            firmware that sends none).
     """
 
     protocol_version: int
     capabilities: Capability
     mac: str | None
+    features: Feature = Feature(0)
 
 
 def decode_controller_info(payload: bytes) -> ControllerInfo:
-    """Decode a GET_CONTROLLER_INFO reply."""
+    """Decode a GET_CONTROLLER_INFO reply.
+
+    The reply is ``version, capabilities``, then optionally the 6-byte MAC
+    address, then optionally a feature list ``N, features[N]`` (bit *k* of the
+    little-endian value is feature *k*).
+
+    Raises:
+        ProtocolError: If the reply ends inside the MAC address or inside the
+            feature list (a reply that was cut, not older firmware).
+    """
     c = _Cursor(payload, "controller info")
     version, caps = c.u8(), c.u8()
-    mac = ":".join(f"{b:02X}" for b in c.raw(6)) if c.remaining >= 6 else None
-    return ControllerInfo(version, Capability(caps), mac)
+    if c.remaining == 0:
+        return ControllerInfo(version, Capability(caps), None)
+    mac = ":".join(f"{b:02X}" for b in c.raw(6))
+    features = 0
+    if c.remaining:
+        features = int.from_bytes(c.raw(c.u8()), "little")
+    return ControllerInfo(version, Capability(caps), mac, Feature(features))
 
 
 @dataclass(frozen=True)

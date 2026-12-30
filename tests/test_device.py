@@ -20,6 +20,7 @@ from arena_interface import (
     DeviceTimeout,
     DioRole,
     ErrorCode,
+    Feature,
     FirmwareFlag,
     PanelDisplayMode,
     Pattern,
@@ -29,6 +30,7 @@ from arena_interface import (
     UnsupportedCommand,
 )
 from arena_interface import device as device_module
+from arena_interface import messages as m
 from arena_interface.protocol import GrayLevel, stream_frame_size
 from arena_interface.testing import FakeController, FakePort, make_test_pattern
 from arena_interface.transport import Transport
@@ -187,6 +189,58 @@ def test_unsupported_command_is_not_sent() -> None:
             dev.io.read_analog_in()
         assert len(ctrl.received) == sent
         assert ctrl.state is ArenaState.ALL_OFF  # no error glyph
+
+
+def test_feature_bits_gate_commands() -> None:
+    ctrl = FakeController(features=Feature.PANEL_INVENTORY | Feature.RANGE)
+    request = m.Request(
+        m.Opcode.GET_CONTROLLER_INFO, b"\x01\xc2", requires=Feature.PANEL_RAW
+    )
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.features == Feature.PANEL_INVENTORY | Feature.RANGE
+        assert dev.supports(Feature.RANGE)
+        assert not dev.supports(Feature.PANEL_RAW)
+        sent = len(ctrl.received)
+        with pytest.raises(UnsupportedCommand, match="feature PANEL_RAW"):
+            dev._send(request)
+        assert len(ctrl.received) == sent
+
+
+def _info_reply(ctrl: FakeController) -> bytes:
+    """The payload of the controller's GET_CONTROLLER_INFO reply."""
+    reply = ctrl._binary(0xC2, b"")
+    assert reply[0] == len(reply) - 1 and reply[1] == 0 and reply[2] == 0xC2
+    return reply[3:]
+
+
+def test_firmware_without_feature_list_supports_no_feature() -> None:
+    ctrl = FakeController(features=None)
+    assert len(_info_reply(ctrl)) == 8  # version, capability, MAC
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.info.mac == "04:E9:E5:00:00:01"
+        assert dev.features == Feature(0)
+        assert not dev.supports(Feature.RANGE)
+
+
+def test_firmware_without_mac_connects() -> None:
+    ctrl = FakeController(mac=b"", features=Feature.RANGE)
+    assert len(_info_reply(ctrl)) == 2  # the feature list follows the MAC
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.info.mac is None
+        assert dev.features == Feature(0)
+
+
+def test_feature_list_reaches_the_device() -> None:
+    ctrl = FakeController(features=Feature.QWIIC | Feature.PANEL_RAW)
+    assert _info_reply(ctrl)[8:] == bytes([4, 0x02, 0x00, 0x08, 0x00])
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.features == Feature.QWIIC | Feature.PANEL_RAW
+    # A list longer than four bytes, from firmware newer than this library.
+    wide = FakeController(features=Feature(1 << 33) | Feature.RANGE)
+    assert _info_reply(wide)[8:] == bytes([5, 0x00, 0x40, 0x00, 0x00, 0x02])
+    with Device.open(simulate=wide) as dev:
+        assert int(dev.features) == (1 << 33) | (1 << 14)
+        assert dev.supports(Feature.RANGE)
 
 
 # -- display ----------------------------------------------------------------

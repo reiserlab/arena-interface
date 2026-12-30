@@ -11,6 +11,7 @@ from arena_interface.protocol import (
     ArenaState,
     Capability,
     DioRole,
+    Feature,
     FirmwareFlag,
     GrayLevel,
     Opcode,
@@ -292,7 +293,79 @@ def test_decode_controller_info() -> None:
 
 
 def test_decode_controller_info_without_mac() -> None:
-    assert m.decode_controller_info(bytes([1, 0x01])).mac is None
+    info = m.decode_controller_info(bytes([1, 0x01]))
+    assert info.mac is None
+    assert info.features == Feature(0)
+
+
+def test_decode_controller_info_without_feature_list() -> None:
+    info = m.decode_controller_info(bytes([1, 0xA3, 4, 0xE9, 0xE5, 0x12, 0x34, 0x56]))
+    assert info.features == Feature(0)
+
+
+def test_decode_controller_info_features() -> None:
+    # The reply of the arena-10-14 build: feature list 0x000AFFFF.
+    mac = bytes([0x04, 0xE9, 0xE5, 0x12, 0x34, 0x56])
+    info = m.decode_controller_info(
+        bytes([1, 0xE3]) + mac + bytes([4, 0xFF, 0xFF, 0x0A, 0x00])
+    )
+    assert info.mac == "04:E9:E5:12:34:56"
+    assert Capability.AI_CAL in info.capabilities
+    assert Feature.RANGE in info.features and Feature.MODES in info.features
+    assert Feature.LARGER_PATTERN in info.features
+    assert Feature.PANEL_RAW in info.features
+    assert Feature.POWER_INPUT not in info.features
+    assert Feature.LED_SCAN not in info.features
+    assert int(info.features) == 0x000AFFFF
+
+
+def test_feature_bit_numbers() -> None:
+    # constants.h, feature_bit_*: a bit is never reused or moved.
+    numbers = {
+        "PANEL_INVENTORY": 0,
+        "QWIIC": 1,
+        "AI_SAMPLER": 2,
+        "PANEL_REPLY_CHECK": 3,
+        "MODE4_INPUT": 4,
+        "PSRAM_RANGE": 5,
+        "PANEL_DIAG": 6,
+        "AI_CAL_SHORT_SPAN": 7,
+        "PANEL_TAIL": 8,
+        "DIO34_PWM": 9,
+        "PANEL_WINDOWS": 10,
+        "PANEL_IDENTITY": 11,
+        "BOOT_SCAN_FLAG": 12,
+        "PATTERN_BLOCK_READ": 13,
+        "RANGE": 14,
+        "MODES": 15,
+        "POWER_INPUT": 16,
+        "LARGER_PATTERN": 17,
+        "LED_SCAN": 18,
+        "PANEL_RAW": 19,
+    }
+    assert {f.name: int(f).bit_length() - 1 for f in Feature} == numbers
+    for name, bit in numbers.items():
+        info = m.decode_controller_info(
+            bytes([1, 0xE3]) + bytes(6) + bytes([4]) + (1 << bit).to_bytes(4, "little")
+        )
+        assert info.features == Feature[name]
+
+
+def test_decode_controller_info_keeps_bits_it_does_not_name() -> None:
+    mac = bytes(6)
+    info = m.decode_controller_info(
+        bytes([1, 0xE3]) + mac + bytes([5, 0, 0, 0, 0x80, 0x01])
+    )
+    assert int(info.features) == 0x01_8000_0000
+    empty = m.decode_controller_info(bytes([1, 0xE3]) + mac + bytes([0]))
+    assert empty.features == Feature(0)
+
+
+@pytest.mark.parametrize("length", [3, 7, 10, 12])
+def test_decode_controller_info_cut_short(length: int) -> None:
+    whole = bytes([1, 0xE3]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0x0F, 0x00])
+    with pytest.raises(ProtocolError):
+        m.decode_controller_info(whole[:length])
 
 
 def test_decode_firmware_version() -> None:

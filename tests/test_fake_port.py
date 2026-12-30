@@ -21,6 +21,7 @@ from arena_interface.protocol import (
     Capability,
     DioRole,
     ErrorCode,
+    Feature,
     FirmwareFlag,
     GrayLevel,
     Opcode,
@@ -55,10 +56,15 @@ def ok(link: Transport, req: m.Request) -> bytes:
 # -- identity ---------------------------------------------------------------
 
 
-def test_controller_info_and_version(link: Transport) -> None:
+def test_controller_info_and_version(link: Transport, ctrl: FakeController) -> None:
     info = m.decode_controller_info(ok(link, m.get_controller_info()))
     assert info.capabilities & Capability.HEALTH
     assert info.mac == "04:E9:E5:00:00:01"
+    assert info.features == ctrl.features
+    ctrl.features = Feature.MODES | Feature.PANEL_INVENTORY
+    assert m.decode_controller_info(ok(link, m.get_controller_info())).features == (
+        Feature.MODES | Feature.PANEL_INVENTORY
+    )
     version = m.decode_firmware_version(ok(link, m.get_firmware_version()))
     assert (version.rows, version.cols) == (2, 10)
     assert FirmwareFlag.TELEMETRY in version.flags

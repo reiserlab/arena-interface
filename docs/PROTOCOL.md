@@ -193,7 +193,7 @@ index space**.
 
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
-| C2 | GET_CONTROLLER_INFO | `01 C2` | `version:u8, capability:u8, mac[6]` | `version` = 1. This firmware reports capability `0xA3`. See [capability bits](#capability-and-feature-flags). |
+| C2 | GET_CONTROLLER_INFO | `01 C2` | `version:u8, capability:u8, mac[6], n:u8, features[n]` | `version` = 1. This firmware reports capability `0xE3` and `n` = 4. The MAC and the feature list are additive: older firmware sends 2 or 8 bytes. See [capability bits](#capability-and-feature-flags). |
 | CB | GET_FIRMWARE_VERSION | `01 CB` | 46 B: `ver, rows, cols, flags, sha[8], date[10], branch[24]` | ASCII fields right-padded with spaces. Gated by capability bit 7. |
 | CA | GET_HEALTH | `01 CA` | 114 B (`ver` = 5) | Cumulative counters, previous-boot breadcrumb, watchdog state. Layout in `CommandProcessor.cpp:1078-1128`; offsets never move between versions. Gated by capability bit 7. |
 | CC | GET_CRASHREPORT | `01 CC` | 128 B raw | PJRC `arm_fault_info_struct` (44 B) + PJRC breadcrumbs. Not cleared by reading. Gated by firmware flags bit 3. |
@@ -235,8 +235,40 @@ flags below.
 | 3 | v3_triggered | |
 | 4 | v3_gated | |
 | 5 | io_ext | 0xA3, 0xA4, 0xAC, 0xAD present |
-| 6 | ai_cal | (claimed by a different firmware branch; not set here) |
+| 6 | ai_cal | 0xA5, 0xA6, 0xA7 present |
 | 7 | health | 0xCA and 0xCB present |
+
+The capability byte is full. Newer command families are advertised in the
+**feature list** that follows the MAC address in the same reply
+(`constants.h`, `feature_bit_*`): `n` bytes, little-endian, bit *k* = feature
+*k*. A bit is never reused. The library decodes all `n` bytes and keeps bits
+it does not name (`Feature` in `protocol.py`).
+
+| Bit | Name | Meaning / gates |
+|---|---|---|
+| 0 | panel_inventory | 0xD0, 0xD1 |
+| 1 | qwiic | 0xB0, 0xB1 (boards with the Qwiic jack) |
+| 2 | ai_sampler | 0x90, 0x91 |
+| 3 | panel_reply_check | 0xD4, 0xD5 |
+| 4 | mode4_input | 0x08 parameter 12 (input of a closed-loop trial) |
+| 5 | psram_range | 0x3A takes `index:u16` and a last byte (a range when bit 14 is set) |
+| 6 | panel_diag | 0xD6 |
+| 7 | ai_cal_short_span | 0xA6 commit takes a method byte |
+| 8 | panel_tail | 0xD8; temperature log period in 0xD5 |
+| 9 | dio34_pwm | 0x92, 0x93 |
+| 10 | panel_windows | 0xDC, 0xDD |
+| 11 | panel_identity | 0xDE, 0xD0 action 2, 0xDC pages 1 and 2, 0xD9, 0xDF |
+| 12 | boot_scan_flag | 0xD0 / 0xD1 flags bit 0x20 (start-up scan pending) |
+| 13 | pattern_block_read | 0x8C |
+| 14 | range | Brightness is a range 0-6 (0 = full, each step half), not a duty: the last byte of each panel block of a stream frame and of 0x3A, the optional byte of 0xFF, and (plus one, 0 = the pattern's stored byte) parameter 11 of 0x08. Also: 0x30 turns the outputs off; 0xDF takes a trigger-edge byte |
+| 15 | modes | 0x1D, 0x1E, 0x94, 0x95, 0x97 (builds with the metronome) |
+| 16 | power_input | 0x9A, 0x9B (arena_10-10 v2) |
+| 17 | larger_pattern | A pattern with the build's columns and more rows than the active rows is played |
+| 18 | led_scan | 0xDA, 0xDB (arena_10-10 v2) |
+| 19 | panel_raw | 0xD7 |
+
+Feature lists of the three builds (2026-12-30): `arena-10-10-v2` `0x000FFFFF`,
+`arena-10-14` `0x000AFFFF`, `arena-10-10-v1` `0x0002FFFD`.
 
 `GET_FIRMWARE_VERSION.flags` (`Version.h`):
 
@@ -517,7 +549,7 @@ Firmware and JS disagree in the places below. The library follows the firmware.
 
 | Topic | Firmware | JS | Decision |
 |---|---|---|---|
-| Commands 0xD0/0xD1 (panel inventory), 0xB0/0xB1 (I2C bridge), 0xA5–0xA7 (analog cal), feature bitmap after MAC in 0xC2 | Not present | Encoded/decoded | Omit (they come from a newer firmware). Sending them to this firmware would trigger a CE 01 glyph. |
+| Commands 0xD0/0xD1 (panel inventory), 0xB0/0xB1 (I2C bridge), 0xA5–0xA7 (analog cal) | Present, behind a feature bit | Encoded/decoded | Not in the library yet. They must be gated on their feature bit: a build without one answers with the CE 01 glyph. |
 | SET_AO_LUT (0xA2), SET_PATTERN_ID (0x03), PSRAM (0x3A/0x3B) | Implemented | Not encoded | Implement. |
 | GET_AO_VOLTAGE meaning | DAC hardware readback (quantized) | "last commanded level" | Document as readback. |
 | GET_ANALOG_IN length | 4 bytes | Optional 5th flags byte | Decode 4 bytes; tolerate a longer payload. |
@@ -582,7 +614,7 @@ Behaviour the library adds on top of the wire protocol, as agreed in review.
 - **Unsupported commands are refused locally.** On connect the library reads
   `GET_CONTROLLER_INFO` (0xC2) and, when capability bit 7 is set,
   `GET_FIRMWARE_VERSION` (0xCB). A method whose command is gated by a
-  capability bit or firmware flag that the device does not advertise (see
+  capability bit, feature bit or firmware flag that the device does not advertise (see
   [Capability and feature flags](#capability-and-feature-flags)) raises
   `UnsupportedCommand` without sending anything, so it can never trigger the
   CE 01 glyph. Ungated commands are always sent. Opcodes this firmware does

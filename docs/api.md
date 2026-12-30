@@ -105,6 +105,7 @@ listed here only to group the reference by topic.
         - AoMode
         - AoLutMode
         - Capability
+        - Feature
         - FirmwareFlag
         - ErrorCode
 

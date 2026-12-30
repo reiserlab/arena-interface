@@ -40,12 +40,14 @@ from dataclasses import dataclass, field
 import serial
 
 from ._crc import crc8_autosar, crc16_ccitt_false, crc32
+from .messages import Requirement
 from .protocol import (
     DURATION_TICK_S,
     FRAME_PREFIX_SIZE,
     ArenaState,
     Capability,
     ErrorCode,
+    Feature,
     FirmwareFlag,
     GrayLevel,
     Opcode,
@@ -73,8 +75,13 @@ _DEFAULT_CAPS = (
     | Capability.IO_EXT
     | Capability.HEALTH
 )
+#: Feature bits (GET_CONTROLLER_INFO) of the commands this simulation implements.
+_DEFAULT_FEATURES = Feature(0)
+#: Fewest bytes of the feature list in the GET_CONTROLLER_INFO reply (more are
+#: sent when a higher bit is set).
+_FEATURE_BYTES = 4
 #: Commands the firmware only implements in builds advertising these bits.
-_GATES: dict[int, Capability | FirmwareFlag] = {
+_GATES: dict[int, Requirement] = {
     Opcode.SET_AO_MODE: Capability.IO_EXT,
     Opcode.GET_ANALOG_IN: Capability.IO_EXT,
     Opcode.SET_DIO_ROLE: Capability.IO_EXT,
@@ -192,6 +199,10 @@ class FakeController:
         capabilities: GET_CONTROLLER_INFO capability bits. Commands gated by a
             missing bit behave as unknown commands, like older firmware.
         firmware_flags: GET_FIRMWARE_VERSION flags (gating as above).
+        features: GET_CONTROLLER_INFO feature list (gating as above). The
+            default is the set of features this simulation implements. None
+            simulates firmware older than the feature list: the reply ends
+            after the MAC address.
         mac: Controller MAC address bytes.
         git_sha: Reported firmware commit.
         branch: Reported firmware branch.
@@ -217,6 +228,7 @@ class FakeController:
         sd_card: bool = True,
         capabilities: Capability = _DEFAULT_CAPS,
         firmware_flags: FirmwareFlag = _DEFAULT_FLAGS,
+        features: Feature | None = _DEFAULT_FEATURES,
         mac: bytes = bytes.fromhex("04e9e5000001"),
         git_sha: str = "fake0001",
         branch: str = "simulated",
@@ -226,6 +238,8 @@ class FakeController:
         self.rows, self.cols = rows, cols
         self.capabilities = Capability(capabilities)
         self.firmware_flags = FirmwareFlag(firmware_flags)
+        self.features = Feature(0) if features is None else Feature(features)
+        self._feature_list = features is not None
         self.mac = bytes(mac)
         self.git_sha, self.branch, self.build_date = git_sha, branch, build_date
         self.sd_card = sd_card
@@ -651,6 +665,8 @@ class FakeController:
         gate = _GATES.get(op)
         if isinstance(gate, Capability):
             return gate in self.capabilities
+        if isinstance(gate, Feature):
+            return gate in self.features
         if isinstance(gate, FirmwareFlag):
             return gate in self.firmware_flags
         return True
@@ -1078,9 +1094,12 @@ class FakeController:
     # Identity, health, diagnostics
 
     def _controller_info(self, p: bytes) -> bytes:
-        return _resp(
-            Opcode.GET_CONTROLLER_INFO, 0, bytes([1, self.capabilities]) + self.mac
-        )
+        payload = bytes([1, self.capabilities]) + self.mac
+        if self.mac and self._feature_list:
+            # The list follows the MAC address, so firmware without one has none.
+            size = max(_FEATURE_BYTES, (int(self.features).bit_length() + 7) // 8)
+            payload += bytes([size]) + int(self.features).to_bytes(size, "little")
+        return _resp(Opcode.GET_CONTROLLER_INFO, 0, payload)
 
     def _firmware_version(self, p: bytes) -> bytes:
         payload = (

@@ -16,6 +16,7 @@ __all__ = [
     "Capability",
     "DioRole",
     "ErrorCode",
+    "Feature",
     "FirmwareFlag",
     "GrayLevel",
     "Opcode",
@@ -198,6 +199,70 @@ class Capability(IntFlag):
     AI_CAL = 0x40
     HEALTH = 0x80
     """GET_HEALTH and GET_FIRMWARE_VERSION."""
+
+
+class Feature(IntFlag):
+    """GET_CONTROLLER_INFO feature list (the bytes after the MAC address).
+
+    Bit *k* of the list is feature *k*; a bit is never reused. A command that
+    belongs to a feature must not be sent to a controller whose list lacks the
+    bit: firmware answers an unknown command with an error glyph on the arena
+    and ends the display. Bits this library does not name are kept in the
+    value, so a newer controller's list survives a round trip.
+    """
+
+    PANEL_INVENTORY = 1 << 0
+    """PANEL_INVENTORY_SCAN (0xD0) and GET_PANEL_INVENTORY (0xD1)."""
+    QWIIC = 1 << 1
+    """GET_I2C_SCAN (0xB0) and I2C_TRANSFER (0xB1); boards with the jack."""
+    AI_SAMPLER = 1 << 2
+    """SET/GET_ANALOG_IN_CONFIG (0x90, 0x91)."""
+    PANEL_REPLY_CHECK = 1 << 3
+    """GET_PANEL_REPLY_STATS (0xD4) and SET_PANEL_REPLY_CHECK (0xD5)."""
+    MODE4_INPUT = 1 << 4
+    """TRIAL_PARAMS parameter 12: the input of a closed-loop trial."""
+    PSRAM_RANGE = 1 << 5
+    """DISPLAY_PSRAM_INDEX (0x3A) takes an index and a brightness byte.
+
+    The byte is a range 0-6 when RANGE is also set (a duty before that).
+    """
+    PANEL_DIAG = 1 << 6
+    """GET_PANEL_DIAG (0xD6)."""
+    AI_CAL_SHORT_SPAN = 1 << 7
+    """SET_ANALOG_CAL (0xA6) commit takes a method byte."""
+    PANEL_TAIL = 1 << 8
+    """GET_PANEL_TAIL (0xD8): panel temperatures and status flags."""
+    DIO34_PWM = 1 << 9
+    """SET/GET_DIO34_PWM (0x92, 0x93).
+
+    The build has the commands; the 0x93 reply says whether the board has
+    the two ports.
+    """
+    PANEL_WINDOWS = 1 << 10
+    """GET/SET_PANEL_BANK_WINDOWS (0xDC, 0xDD)."""
+    PANEL_IDENTITY = 1 << 11
+    """GET_PANEL_IDENTITY (0xDE), the identity sweep, 0xD9 and 0xDF."""
+    BOOT_SCAN_FLAG = 1 << 12
+    """The panel inventory reports a start-up scan that is still pending."""
+    PATTERN_BLOCK_READ = 1 << 13
+    """GET_PATTERN_BLOCK (0x8C)."""
+    RANGE = 1 << 14
+    """Brightness is a range 0-6 (0 = full, each step half), not a duty.
+
+    It is the last byte of each panel block of a stream frame and of
+    DISPLAY_PSRAM_INDEX, the optional byte of ALL_ON, and (plus one, 0 = the
+    pattern's stored byte) parameter 11 of TRIAL_PARAMS.
+    """
+    MODES = 1 << 15
+    """Operating modes (0x1D, 0x1E), metronome (0x94, 0x95), samples (0x97)."""
+    POWER_INPUT = 1 << 16
+    """SET/GET_POWER_INPUT (0x9A, 0x9B); boards with the USB-C power input."""
+    LARGER_PATTERN = 1 << 17
+    """A pattern with more panel rows than the controller drives is played."""
+    LED_SCAN = 1 << 18
+    """LED_SCAN (0xDB) and GET_LED_SCAN (0xDA)."""
+    PANEL_RAW = 1 << 19
+    """PANEL_RAW (0xD7)."""
 
 
 class FirmwareFlag(IntFlag):
