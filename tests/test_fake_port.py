@@ -519,6 +519,79 @@ def test_operating_mode_of_a_10_14_build() -> None:
         )
 
 
+def test_stop_turns_the_outputs_off(link: Transport, ctrl: FakeController) -> None:
+    ok(link, m.set_dio_role(1, DioRole.OUT_PROGRAMMABLE))
+    ok(link, m.set_digital_out(1, True))
+    ok(link, m.set_ao_voltage(2500))
+    ok(link, m.all_on())
+    # ALL_OFF blanks the display only.
+    ok(link, m.all_off())
+    assert m.decode_u16(ok(link, m.get_ao_voltage())) > 2400
+    assert ok(link, m.get_digital_out())[0] == 1
+    # Stop: dark, and every output off.
+    ok(link, m.all_on())
+    assert send(link, m.stop_display()).text == "Display has been stopped"
+    assert ctrl.state is ArenaState.ALL_OFF
+    assert m.decode_u16(ok(link, m.get_ao_voltage())) == 0
+    assert ok(link, m.get_digital_out())[0] == 0
+
+
+def test_stop_drops_the_analog_table(link: Transport) -> None:
+    ok(link, m.set_ao_lut([1000, 2000, 3000]))
+    ok(link, m.stop_display())
+    ok(link, m.set_pattern_id(1))
+    ok(link, m.set_frame_position(2))
+    assert m.decode_u16(ok(link, m.get_ao_voltage())) == 0  # no table follows the frame
+
+
+@pytest.mark.parametrize("features", [None, Feature(0), Feature.PSRAM_RANGE])
+def test_stop_on_older_firmware_leaves_the_outputs(features: Feature | None) -> None:
+    # Firmware before the brightness range blanks the display and no more.
+    ctrl = FakeController(features=features)
+    with Transport(FakePort(ctrl)) as link:
+        ok(link, m.set_dio_role(1, DioRole.OUT_PROGRAMMABLE))
+        ok(link, m.set_digital_out(1, True))
+        ok(link, m.set_ao_lut([1000, 2000, 3000]))
+        ok(link, m.all_on())
+        assert send(link, m.stop_display()).text == "Display has been stopped"
+        assert ctrl.state is ArenaState.ALL_OFF
+        assert ok(link, m.get_digital_out())[0] == 1
+        ok(link, m.set_pattern_id(1))
+        ok(link, m.set_frame_position(2))
+        assert m.decode_u16(ok(link, m.get_ao_voltage())) > 2900  # the table lives
+
+
+def test_stop_reports_an_analog_out_that_does_not_answer(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.set_dio_role(1, DioRole.OUT_PROGRAMMABLE))
+    ok(link, m.set_digital_out(1, True))
+    ok(link, m.set_ao_voltage(2500))
+    ok(link, m.all_on())
+    ctrl.analog_out_fault = True
+    reply = send(link, m.stop_display())
+    assert reply.status == 1
+    assert reply.text == "Display stopped; Analog Out did not answer (I2C)"
+    # Dark and the digital output low; the converter keeps its level.
+    assert ctrl.state is ArenaState.ALL_OFF
+    assert ok(link, m.get_digital_out())[0] == 0
+    assert m.decode_u16(ok(link, m.get_ao_voltage())) > 2400
+    assert send(link, m.set_ao_voltage(0)).text == "I2C write failed"
+
+
+def test_the_end_of_a_timed_trial_leaves_the_outputs(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.set_dio_role(1, DioRole.OUT_PROGRAMMABLE))
+    ok(link, m.set_digital_out(1, True))
+    ok(link, m.set_ao_voltage(2500))
+    ok(link, m.trial_params(2, 1, frame_rate=100, duration=0.1))
+    time.sleep(0.25)
+    assert ctrl.state is ArenaState.ALL_OFF
+    assert ok(link, m.get_digital_out())[0] == 1
+    assert m.decode_u16(ok(link, m.get_ao_voltage())) > 2400
+
+
 def test_spi_clock(link: Transport) -> None:
     assert m.decode_u16(ok(link, m.set_spi_clock(12))) == 12
     assert m.decode_u16(ok(link, m.get_spi_clock())) == 12

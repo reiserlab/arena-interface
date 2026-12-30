@@ -331,7 +331,9 @@ class Device:
     def close(self) -> None:
         """Blank the arena (unless disabled) and release the port.
 
-        Safe to call more than once and after the device has disappeared.
+        The outputs stay as they are (Analog Out, digital outputs): call
+        ``stop()`` first to turn them off. Safe to call more than once and
+        after the device has disappeared.
         """
         with self._lock:
             if not self._transport.is_open:
@@ -567,7 +569,25 @@ class Device:
         self._send(m.all_on(brightness_range))
 
     def stop(self) -> None:
-        """Stop the display and blank the arena."""
+        """Stop: the arena goes dark and every output goes off.
+
+        Analog Out goes to 0 V and its lookup table is dropped, and the
+        digital outputs you set go low. ``all_off()``, the end of a timed
+        trial and ``close()`` blank the arena only and leave the outputs as
+        they are.
+
+        Firmware without the brightness range (``Feature.RANGE``) blanks the
+        arena and leaves the outputs: check ``supports(Feature.RANGE)``
+        before you rely on this.
+
+        A background player (``start_frames``, ``start_images``) sends
+        its next frame after this call and so undoes it: stop the player
+        first.
+
+        Raises:
+            CommandError: The arena is dark, but Analog Out did not answer
+                and may still hold its voltage.
+        """
         self._send(m.stop_display())
 
     def start_trial(

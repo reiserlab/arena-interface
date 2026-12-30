@@ -15,7 +15,7 @@ The controller is always in one state (`ArenaState`):
 
 | State | Started by | What the arena shows |
 |---|---|---|
-| `ALL_OFF` | `all_off()`, `stop()`, end of a timed trial, after an error | Dark |
+| `ALL_OFF` | `all_off()`, `stop()`, end of a timed trial, after an error | Dark. `stop()` also turns the outputs off (Analog Out 0 V, digital outputs low); `all_off()`, the end of a trial and closing the device leave them. |
 | `ALL_ON` | `all_on()` | Every pixel lit, at the all-on brightness range |
 | `OPEN_LOOP` | `start_trial(..., TrialMode.OPEN_LOOP)` | A pattern advancing at a frame rate |
 | `SHOW_FRAME` | `show_pattern()`, `show_frame()`, `start_trial(..., TrialMode.SHOW_FRAME)` | The frame you choose |

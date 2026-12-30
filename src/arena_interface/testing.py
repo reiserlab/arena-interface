@@ -47,6 +47,7 @@ from .protocol import (
     RANGE_MAX,
     ArenaState,
     Capability,
+    DioRole,
     ErrorCode,
     Feature,
     FirmwareFlag,
@@ -225,8 +226,9 @@ class FakeController:
             after the MAC address. Without ``Feature.RANGE`` the controller
             reads the last byte of a panel block as a duty, as firmware
             before the brightness range did: any value is taken, ALL_ON has
-            no range, DISPLAY_PSRAM_INDEX takes the index alone and
-            GET_PATTERN_INFO sends 12 bytes.
+            no range, DISPLAY_PSRAM_INDEX takes the index alone,
+            GET_PATTERN_INFO sends 12 bytes, and STOP_DISPLAY blanks the
+            display without turning the outputs off.
         mac: Controller MAC address bytes.
         board_id: Arena board the build is for, as GET_OPERATING_MODE reports
             it (2 = 10-10 v2, 3 = 10-14). The board does not follow from the
@@ -240,6 +242,9 @@ class FakeController:
         analog_loopback: ``(gain, offset_mv)`` to simulate a cable from the
             analog output to Analog In 1 (``ain1 = gain * out + offset``), or
             None.
+        analog_out_fault: When True, the converter of Analog Out does not
+            answer: SET_AO_VOLTAGE is refused, and STOP_DISPLAY stops the
+            display but reports the failure and leaves the voltage.
         dio_inputs: BNC levels seen on Digital IO ports in an input role.
         response_delay: Seconds before each reply becomes readable.
         muted: When True, commands are processed but no reply is sent.
@@ -288,6 +293,7 @@ class FakeController:
         self.firmware_image: bytes | None = None
         self.analog_in: tuple[int, int] = (0, 0)
         self.analog_loopback: tuple[float, float] | None = None
+        self.analog_out_fault = False
         self.dio_inputs: list[bool] = [False, False]
         self.response_delay = 0.0
         self.muted = False
@@ -810,7 +816,25 @@ class FakeController:
         return _resp(Opcode.ALL_ON, 0, "All-On Received")
 
     def _stop(self, p: bytes) -> bytes:
+        # Stop: dark, and (firmware with the brightness range) every output
+        # off. ALL_OFF and the end of a timed trial blank the display only.
+        outputs_ok = True
+        if self._range_rules:
+            self._ao_lut = []
+            if self.analog_out_fault:
+                outputs_ok = False  # the converter keeps its level
+            else:
+                self._ao_mv = 0
+            for i, role in enumerate(self._dio_role):
+                if role == DioRole.OUT_PROGRAMMABLE:
+                    self._dio_out[i] = False
         self._enter_all_off()
+        if not outputs_ok:
+            return _resp(
+                Opcode.STOP_DISPLAY,
+                1,
+                "Display stopped; Analog Out did not answer (I2C)",
+            )
         return _resp(Opcode.STOP_DISPLAY, 0, "Display has been stopped")
 
     def _system_reset(self, p: bytes) -> bytes:
@@ -1169,6 +1193,8 @@ class FakeController:
             return _resp(
                 op, 1, "AO is in frame_number mode - SET_AO_MODE (0xA3) 0 first"
             )
+        if self.analog_out_fault:
+            return _resp(op, 1, "I2C write failed")
         self._ao_mv, self._ao_lut = mv, []
         return _resp(op, 0, p)
 

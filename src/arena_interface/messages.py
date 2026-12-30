@@ -166,7 +166,12 @@ def all_on(brightness_range: int | None = None) -> Request:
 
 
 def stop_display() -> Request:
-    """Stop the display and blank the arena (STOP_DISPLAY)."""
+    """Stop: blank the arena and turn the outputs off (STOP_DISPLAY).
+
+    Firmware with the brightness range (``Feature.RANGE``) also sets Analog
+    Out to 0 V, drops its lookup table and drives the programmable digital
+    outputs low; older firmware blanks the arena only.
+    """
     return _cmd(Opcode.STOP_DISPLAY)
 
 

@@ -286,6 +286,26 @@ def test_settings(dev: Device) -> None:
     dev.stop()
 
 
+def test_stop_turns_the_outputs_off(dev: Device, ctrl: FakeController) -> None:
+    dev.io.analog_out = 2500
+    dev.all_on()
+    dev.stop()
+    assert ctrl.state is ArenaState.ALL_OFF
+    assert dev.io.analog_out == 0
+
+
+def test_stop_raises_when_analog_out_does_not_answer(
+    dev: Device, ctrl: FakeController
+) -> None:
+    dev.io.analog_out = 2500
+    dev.all_on()
+    ctrl.analog_out_fault = True
+    with pytest.raises(CommandError, match="Analog Out did not answer"):
+        dev.stop()
+    assert ctrl.state is ArenaState.ALL_OFF  # dark all the same
+    assert dev.io.analog_out > 2400
+
+
 def test_operating_mode(dev: Device, ctrl: FakeController) -> None:
     assert dev.operating_mode is OperatingMode.STANDARD
     dev.operating_mode = OperatingMode.TWO_PHOTON
