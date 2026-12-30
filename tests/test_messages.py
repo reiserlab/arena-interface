@@ -15,6 +15,7 @@ from arena_interface.protocol import (
     FirmwareFlag,
     GrayLevel,
     Opcode,
+    OperatingMode,
     PanelDisplayMode,
     TrialMode,
     stream_frame_size,
@@ -36,8 +37,8 @@ FRAMES = [
     (m.display_psram_index(7, 3), "04 3a 07 00 03"),
     (m.set_refresh_rate(500), "03 16 f4 01"),
     (m.get_refresh_rate(), "01 17"),
-    (m.set_panel_display_mode(PanelDisplayMode.GATED), "02 1b 03"),
-    (m.get_panel_display_mode(), "01 1c"),
+    (m.set_operating_mode(OperatingMode.TWO_PHOTON), "02 1d 01"),
+    (m.get_operating_mode(), "01 1e"),
     (m.get_frames_sent(), "01 33"),
     (m.reset_frames_sent(), "01 34"),
     (m.get_file_count(), "01 80"),
@@ -206,7 +207,7 @@ BAD_ARGS = [
     (lambda: m.set_frame_position(-1), ValueError),
     (lambda: m.set_frame_position(1.5), TypeError),
     (lambda: m.set_refresh_rate(0), ValueError),
-    (lambda: m.set_panel_display_mode(4), ValueError),
+    (lambda: m.set_operating_mode(2), ValueError),
     (lambda: m.get_pattern_filename(0), ValueError),
     (lambda: m.set_pattern_filename(1, ""), ValueError),
     (lambda: m.set_pattern_filename(1, "x" * 64), ValueError),
@@ -298,6 +299,72 @@ def test_decode_pattern_info_without_flags_byte() -> None:
     assert not new.old_file and new.brightness_range == 6
     with pytest.raises(ProtocolError):
         m.decode_pattern_info(struct.pack("<HBBBBBI", 1, 1, 2, 10, 0, 0, 100))
+
+
+_MODE_RECORD = bytes.fromhex("02 01 01 02 90 01 00 03 40 1f 14 00 0e 02 06 03")
+
+
+def test_decode_operating_mode() -> None:
+    mode = m.decode_operating_mode(_MODE_RECORD)
+    assert mode == m.OperatingModeStatus(
+        mode=OperatingMode.TWO_PHOTON,
+        selected=OperatingMode.TWO_PHOTON,
+        panel_display_mode=PanelDisplayMode.TRIGGERED,
+        refresh_rate=400,
+        tick_source=0,
+        running=True,
+        dark_on_error=True,
+        metronome_hz=8000,
+        ticks_per_frame=20,
+        pairs_per_frame=14,
+        all_on_range=2,
+        range_max=6,
+        board_id=3,
+    )
+
+
+def test_decode_operating_mode_custom() -> None:
+    # 0xFF: the settings no longer match the selected mode.
+    record = bytearray(_MODE_RECORD)
+    record[1] = 0xFF
+    mode = m.decode_operating_mode(bytes(record))
+    assert mode.mode is None and mode.selected is OperatingMode.TWO_PHOTON
+
+
+def test_decode_operating_mode_takes_a_longer_record() -> None:
+    # Bytes a later firmware adds at the end are ignored.
+    assert m.decode_operating_mode(_MODE_RECORD + b"\x01\x02") == (
+        m.decode_operating_mode(_MODE_RECORD)
+    )
+
+
+@pytest.mark.parametrize(
+    ("record", "text"),
+    [
+        (_MODE_RECORD[:15], "operating mode"),  # cut
+        (b"\x01" + _MODE_RECORD[1:], "version 1"),
+        (b"\x03" + _MODE_RECORD[1:], "version 3"),
+        (
+            _MODE_RECORD[:1] + b"\x02" + _MODE_RECORD[2:],
+            "2 is not a valid OperatingMode",
+        ),
+        (
+            _MODE_RECORD[:2] + b"\x07" + _MODE_RECORD[3:],
+            "7 is not a valid OperatingMode",
+        ),
+        (_MODE_RECORD[:3] + b"\x04" + _MODE_RECORD[4:], "PanelDisplayMode"),
+    ],
+)
+def test_decode_operating_mode_refuses_what_it_does_not_know(
+    record: bytes, text: str
+) -> None:
+    with pytest.raises(ProtocolError, match=text):
+        m.decode_operating_mode(record)
+
+
+def test_operating_mode_requests_need_the_feature() -> None:
+    assert m.set_operating_mode(0).requires == Feature.MODES
+    assert m.get_operating_mode().requires == Feature.MODES
 
 
 def test_decode_analog_in_signed() -> None:

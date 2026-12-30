@@ -38,6 +38,7 @@ from .messages import (
     FirmwareVersion,
     FramePosition,
     Health,
+    OperatingModeStatus,
     PatternInfo,
     SdInfo,
 )
@@ -53,6 +54,7 @@ from .protocol import (
     Feature,
     FirmwareFlag,
     GrayLevel,
+    OperatingMode,
     PanelDisplayMode,
     TrialMode,
 )
@@ -104,6 +106,8 @@ __all__ = [
     "GrayLevel",
     "Health",
     "PanelCheck",
+    "OperatingMode",
+    "OperatingModeStatus",
     "PanelDisplayMode",
     "PanelFirmware",
     "PatternEntry",

@@ -23,6 +23,7 @@ from arena_interface import (
     ErrorCode,
     Feature,
     FirmwareFlag,
+    OperatingMode,
     PanelDisplayMode,
     Pattern,
     PortInfo,
@@ -275,15 +276,97 @@ def test_stream_frame_size_checked(dev: Device, ctrl: FakeController) -> None:
 
 
 def test_settings(dev: Device) -> None:
-    dev.refresh_rate = 450
-    assert dev.refresh_rate == 450
-    dev.panel_display_mode = PanelDisplayMode.ONESHOT
-    assert dev.panel_display_mode is PanelDisplayMode.ONESHOT
+    assert dev.refresh_rate == 400  # the Standard mode's rate
+    dev.refresh_rate = 500
+    assert dev.refresh_rate == 500
     dev.all_on()
     time.sleep(0.02)
     assert dev.frames_sent > 0
     dev.reset_frames_sent()
     dev.stop()
+
+
+def test_operating_mode(dev: Device, ctrl: FakeController) -> None:
+    assert dev.operating_mode is OperatingMode.STANDARD
+    dev.operating_mode = OperatingMode.TWO_PHOTON
+    assert dev.operating_mode is OperatingMode.TWO_PHOTON
+    status = dev.operating_mode_status()
+    assert status.dark_on_error and status.refresh_rate == 400
+    assert not status.running
+    dev.operating_mode = OperatingMode.STANDARD
+    assert not dev.operating_mode_status().dark_on_error
+
+
+def test_operating_mode_is_refused_during_a_display(
+    dev: Device, ctrl: FakeController
+) -> None:
+    dev.all_on()
+    with pytest.raises(CommandError, match="stop the display first"):
+        dev.operating_mode = OperatingMode.TWO_PHOTON
+    # Refused in the reply only: the display runs on and no glyph is shown.
+    assert ctrl.state is ArenaState.ALL_ON
+    assert dev.operating_mode is OperatingMode.STANDARD
+    dev.stop()
+    dev.operating_mode = OperatingMode.TWO_PHOTON
+
+
+def test_operating_mode_reads_none_after_a_refresh_rate(dev: Device) -> None:
+    dev.refresh_rate = 800
+    assert dev.operating_mode is None  # custom
+    status = dev.operating_mode_status()
+    assert status.selected is OperatingMode.STANDARD and status.refresh_rate == 800
+    dev.operating_mode = OperatingMode.STANDARD  # restores the mode's rate
+    assert dev.refresh_rate == 400
+
+
+def test_operating_mode_checks_the_reply(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A reply that names another mode than the one asked for is not taken as
+    # done (here: the controller answers as if 2P imaging were not set).
+    standard = dev._send(m.get_operating_mode())
+    monkeypatch.setattr(dev, "_send", lambda req: standard)
+    with pytest.raises(ProtocolError, match="asked for operating mode TWO_PHOTON"):
+        dev.operating_mode = OperatingMode.TWO_PHOTON
+
+
+def test_panel_display_mode_was_removed(dev: Device, ctrl: FakeController) -> None:
+    # A script written for the old setting must not run on as if it had been
+    # applied: reading and setting both raise, and nothing is sent.
+    sent = len(ctrl.received)
+    with pytest.raises(AttributeError, match="operating_mode"):
+        dev.panel_display_mode = 2  # type: ignore[assignment]
+    with pytest.raises(AttributeError, match="operating_mode"):
+        dev.panel_display_mode  # noqa: B018
+    assert len(ctrl.received) == sent
+
+
+def test_operating_mode_rejects_other_values(dev: Device, ctrl: FakeController) -> None:
+    sent = len(ctrl.received)
+    with pytest.raises(ValueError):
+        dev.operating_mode = 2  # type: ignore[assignment]
+    with pytest.raises(ValueError):
+        dev.operating_mode = None  # type: ignore[assignment]
+    # A member of another enumeration: PERSIST is 1, as TWO_PHOTON is.
+    with pytest.raises(ValueError):
+        dev.operating_mode = PanelDisplayMode.PERSIST  # type: ignore[assignment]
+    assert len(ctrl.received) == sent
+
+
+def test_operating_mode_needs_firmware_with_modes() -> None:
+    # Firmware without the modes takes 0x1D / 0x1E as unknown commands (error
+    # glyph, display ended): they must not be sent.
+    ctrl = FakeController(features=Feature.RANGE)
+    with Device.open(simulate=ctrl) as dev:
+        sent = len(ctrl.received)
+        with pytest.raises(UnsupportedCommand, match="MODES"):
+            dev.operating_mode  # noqa: B018
+        with pytest.raises(UnsupportedCommand):
+            dev.operating_mode = OperatingMode.STANDARD
+        with pytest.raises(UnsupportedCommand):
+            dev.operating_mode_status()
+        assert len(ctrl.received) == sent
+        assert ctrl.last_error is None
 
 
 def test_all_on_with_a_range(dev: Device, ctrl: FakeController) -> None:
@@ -442,14 +525,14 @@ def test_panel_memory_frame(dev: Device, ctrl: FakeController) -> None:
 
 
 def test_reset_and_reconnect(dev: Device, ctrl: FakeController) -> None:
-    dev.refresh_rate = 777
+    dev.refresh_rate = 800
     dev.reset()
     assert not dev.is_open
     with pytest.raises(DeviceDisconnected):
         dev.all_on()
     dev.reconnect(timeout=1)
     assert dev.is_open
-    assert dev.refresh_rate == 300  # controller rebooted
+    assert dev.refresh_rate == 400  # controller rebooted
 
 
 def test_reconnect_after_unplug(dev: Device, ctrl: FakeController) -> None:
@@ -796,7 +879,7 @@ def test_device_shared_between_threads(dev: Device) -> None:
 
 @pytest.mark.parametrize(
     ("rows", "cols", "name", "arena_id"),
-    [(2, 10, "G6_2x10", 1), (4, 10, "G6_4x10", 6), (4, 12, "", 0)],
+    [(2, 10, "G6_2x10", 1), (4, 10, "G6_4x10", 6), (1, 10, "", 0)],
 )
 def test_arena_property(rows: int, cols: int, name: str, arena_id: int) -> None:
     with Device.open(simulate=FakeController(rows=rows, cols=cols)) as dev:

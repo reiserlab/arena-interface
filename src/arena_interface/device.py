@@ -25,7 +25,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 from . import messages as m
 from ._crc import crc32
@@ -51,6 +51,7 @@ from .messages import (
     FirmwareVersion,
     FramePosition,
     Health,
+    OperatingModeStatus,
     PatternInfo,
     Request,
     Requirement,
@@ -72,7 +73,7 @@ from .protocol import (
     Feature,
     FirmwareFlag,
     GrayLevel,
-    PanelDisplayMode,
+    OperatingMode,
     TrialMode,
     stream_frame_size,
 )
@@ -93,10 +94,12 @@ __all__ = [
 
 _log = logging.getLogger(__name__)
 
-#: Panels redraw their LEDs at this rate (panel firmware); faster refresh is wasted.
-PANEL_SCAN_HZ = 1000
-#: GS16 refresh rate at which a 2x10 arena's SPI link saturated (measured, 25 MHz).
-GS16_REFRESH_LIMIT_2X10 = 1280
+_PANEL_DISPLAY_MODE_REMOVED = (
+    "Device.panel_display_mode was removed: the operating mode chooses how the "
+    "panels present a frame. Use Device.operating_mode (OperatingMode.STANDARD "
+    "or TWO_PHOTON); operating_mode_status().panel_display_mode reports it."
+)
+
 #: Warn when fps exceeds this fraction of the refresh rate.
 FPS_REFRESH_MARGIN = 0.9
 _T = TypeVar("_T")
@@ -755,32 +758,95 @@ class Device:
     def refresh_rate(self) -> int:
         """Rate (Hz) at which the current frame is re-sent to the panels.
 
-        Once set, it stays in force until the controller restarts.
+        The operating mode sets it (400 Hz). A rate set here stays in force
+        until the controller restarts or an operating mode is set, and the
+        operating mode then reads None (custom). The controller takes only a
+        rate that divides its send clock (8000 Hz) and leaves one clock tick
+        per pair of panels: 400, 500, 800 on a 20-panel arena, not 300 or 450.
+
+        Raises:
+            CommandError: If the controller refuses the rate.
         """
         return m.decode_u16(self._send(m.get_refresh_rate()).payload)
 
     @refresh_rate.setter
     def refresh_rate(self, hz: int) -> None:
-        if hz > PANEL_SCAN_HZ:
-            warnings.warn(
-                f"refresh rate {hz} Hz is above the panels' {PANEL_SCAN_HZ} Hz scan, "
-                "so it brings no visible benefit, and GS16 frames saturate the SPI "
-                f"link near {self._gs16_refresh_limit()} Hz on this arena",
-                PerformanceWarning,
-                stacklevel=2,
-            )
         self._send(m.set_refresh_rate(hz))
 
     @property
-    def panel_display_mode(self) -> PanelDisplayMode:
-        """How panels present frames: oneshot, persist, triggered or gated."""
-        return PanelDisplayMode(
-            m.decode_u8(self._send(m.get_panel_display_mode()).payload)
-        )
+    def operating_mode(self) -> OperatingMode | None:
+        """How the arena runs: ``OperatingMode.STANDARD`` or ``TWO_PHOTON``.
+
+        One mode sets how the panels present a frame, the refresh rate and
+        what an error does, together. Set it while the display is stopped
+        (after ``stop()`` or ``all_off()``); the controller refuses it during
+        a display, so the mode never changes under a run. It stays in force
+        until the controller restarts, which selects ``STANDARD``.
+
+        Reads None when the settings no longer match the selected mode,
+        because [`refresh_rate`][arena_interface.device.Device.refresh_rate]
+        was set to another rate afterwards. Setting a mode again restores its
+        settings. ``STANDARD`` has the value 0: compare with ``is None``, not
+        by truth.
+        [`operating_mode_status`][arena_interface.device.Device.operating_mode_status]
+        gives the details.
+
+        Raises:
+            UnsupportedCommand: If the firmware has no operating modes
+                (``Feature.MODES``).
+            CommandError: If a display is running.
+
+        Example:
+            >>> with Device.open(simulate=True) as dev:
+            ...     dev.operating_mode = OperatingMode.TWO_PHOTON
+            ...     dev.operating_mode.name
+            'TWO_PHOTON'
+        """
+        return self.operating_mode_status().mode
+
+    @operating_mode.setter
+    def operating_mode(self, mode: OperatingMode) -> None:
+        req = m.set_operating_mode(mode)
+        wanted = OperatingMode(mode)
+        status = m.decode_operating_mode(self._send(req).payload)
+        if status.mode is not wanted or status.selected is not wanted:
+            now = "custom" if status.mode is None else status.mode.name
+            raise ProtocolError(
+                f"asked for operating mode {wanted.name}; the controller reports "
+                f"{now} in force and {status.selected.name} selected"
+            )
+
+    @property
+    def panel_display_mode(self) -> NoReturn:
+        """Removed: the operating mode chooses how the panels present a frame.
+
+        Use [`operating_mode`][arena_interface.device.Device.operating_mode];
+        ``operating_mode_status().panel_display_mode`` reports the panel
+        display mode in force. Reading or setting this raises, so that a
+        script written for the old setting does not run on as if it had
+        been applied.
+
+        Raises:
+            AttributeError: Always.
+        """
+        raise AttributeError(_PANEL_DISPLAY_MODE_REMOVED)
 
     @panel_display_mode.setter
-    def panel_display_mode(self, mode: PanelDisplayMode) -> None:
-        self._send(m.set_panel_display_mode(mode))
+    def panel_display_mode(self, mode: object) -> None:
+        raise AttributeError(_PANEL_DISPLAY_MODE_REMOVED)
+
+    def operating_mode_status(self) -> OperatingModeStatus:
+        """Read the operating mode and the settings in force.
+
+        Returns:
+            The mode, the refresh rate, how the panels present a frame, the
+            controller's send clock and more: see
+            [`OperatingModeStatus`][arena_interface.messages.OperatingModeStatus].
+
+        Raises:
+            UnsupportedCommand: If the firmware has no operating modes.
+        """
+        return m.decode_operating_mode(self._send(m.get_operating_mode()).payload)
 
     @property
     def frames_sent(self) -> int:
@@ -965,7 +1031,7 @@ class Device:
         if refresh_rate is not None:
             self.refresh_rate = refresh_rate
         current = self.refresh_rate
-        self._warn_fps(rate_hz, current, None)
+        self._warn_fps(rate_hz, current)
         return Pacer(
             rate_hz, duration=duration, count=count, late=late, refresh_rate=current
         )
@@ -983,6 +1049,8 @@ class Device:
     ]:
         """Validate and prepare frame playback; return (runner, frame count)."""
         Pacer(fps, late=late)  # validates fps and late
+        if refresh_rate is not None:
+            self._check_refresh_rate(refresh_rate)  # before a pattern is shown
         if pattern is not None:
             self.show_pattern(pattern)
         count = self._frame_count
@@ -1001,7 +1069,7 @@ class Device:
         if refresh_rate is not None:
             self.refresh_rate = refresh_rate
         refresh = self.refresh_rate
-        self._warn_fps(fps, refresh, GrayLevel.GS16)
+        self._warn_fps(fps, refresh)
         requests = [m.set_frame_position(i) for i in sequence]
 
         def run(
@@ -1054,6 +1122,8 @@ class Device:
         Pacer(fps, late=late)  # validates fps and late
         # Before the refresh rate is touched: stream frames carry a range.
         self._require(Feature.RANGE, "STREAM_FRAME")
+        if refresh_rate is not None:
+            self._check_refresh_rate(refresh_rate)
         pattern = (
             images
             if isinstance(images, Pattern)
@@ -1089,9 +1159,11 @@ class Device:
                 )
             if refresh_rate is not None:
                 self.refresh_rate = refresh_rate
-            self._send(requests[0])  # sets the refresh rate for this gray level
+            # The first frame, sent here: a refusal is raised now, and not
+            # later in a background thread.
+            self._send(requests[0])
             refresh = self.refresh_rate
-        self._warn_fps(fps, refresh, pattern.gray_level)
+        self._warn_fps(fps, refresh)
 
         def run(
             stop: threading.Event, progress: Callable[[int], None] | None
@@ -1108,26 +1180,35 @@ class Device:
 
         return run, len(requests)
 
-    def _gs16_refresh_limit(self) -> int:
-        """Estimated GS16 refresh rate at which SPI saturates (measured on 2x10)."""
-        panels = self.panel_count or 20
-        return round(GS16_REFRESH_LIMIT_2X10 * 20 / panels)
+    def _check_refresh_rate(self, hz: int) -> None:
+        """Refuse a refresh rate the controller would refuse, before anything is sent.
 
-    def _warn_fps(self, fps: float, refresh: int, gray: GrayLevel | None) -> None:
+        Playback shows a pattern or a frame before it sets the rate; a rate
+        refused only then would leave that on the arena.
+
+        Raises:
+            ValueError: If the rate does not divide the controller's send
+                clock or leaves less than one tick per pair of panels.
+        """
+        m.set_refresh_rate(hz)  # the range of the value
+        if not self.supports(Feature.MODES):
+            return  # firmware without the send clock: it takes any rate
+        status = self.operating_mode_status()
+        ticks, rest = divmod(status.metronome_hz, hz)
+        if rest or ticks < status.pairs_per_frame:
+            raise ValueError(
+                f"refresh rate {hz} Hz: the controller takes only a rate that "
+                f"divides its {status.metronome_hz} Hz send clock and leaves one "
+                f"tick for each of the {status.pairs_per_frame} panel pairs "
+                f"(at most {status.metronome_hz // status.pairs_per_frame} Hz)"
+            )
+
+    def _warn_fps(self, fps: float, refresh: int) -> None:
         if fps > FPS_REFRESH_MARGIN * refresh:
             warnings.warn(
                 f"{fps:g} frames/s is too close to (or above) the controller's refresh "
                 f"rate of {refresh} Hz: frames can be replaced before they are "
                 "displayed. Lower fps or raise refresh_rate.",
-                PerformanceWarning,
-                stacklevel=4,
-            )
-        limit = self._gs16_refresh_limit()
-        if gray == GrayLevel.GS16 and refresh > 0.8 * limit:
-            warnings.warn(
-                f"a {refresh} Hz refresh rate is close to where GS16 frames saturate "
-                f"the SPI link on this arena (about {limit} Hz); command handling "
-                "slows down sharply there",
                 PerformanceWarning,
                 stacklevel=4,
             )

@@ -25,6 +25,8 @@ from arena_interface.protocol import (
     FirmwareFlag,
     GrayLevel,
     Opcode,
+    OperatingMode,
+    PanelDisplayMode,
     stream_frame_size,
 )
 from arena_interface.telemetry import CommandRecord, StateRecord, decode_telemetry_block
@@ -53,6 +55,11 @@ def ok(link: Transport, req: m.Request) -> bytes:
     return m.check(send(link, req)).payload
 
 
+def raw(link: Transport, frame: bytes) -> Response:
+    """Send bytes the library's builders would not make (frame[1] is the opcode)."""
+    return link.request(frame, expect=frame[1])
+
+
 # -- identity ---------------------------------------------------------------
 
 
@@ -71,11 +78,35 @@ def test_controller_info_and_version(link: Transport, ctrl: FakeController) -> N
 
 
 def test_custom_geometry() -> None:
-    with Transport(FakePort(rows=4, cols=12)) as t:
+    with Transport(FakePort(rows=4, cols=10)) as t:
         version = m.decode_firmware_version(ok(t, m.get_firmware_version()))
-        assert version.panel_count == 48
+        assert version.panel_count == 40
         # default demo patterns match the arena, so they open fine
         ok(t, m.set_pattern_id(1))
+
+
+def test_grid_the_send_clock_cannot_serve() -> None:
+    # 48 panels are 24 pairs, more than the 20 clock ticks of a 400 Hz frame:
+    # no firmware with operating modes drives that (the 12-18 board is retired).
+    with pytest.raises(ValueError, match="24 panel pairs"):
+        FakeController(rows=4, cols=12)
+    # A build from before the send clock did.
+    early = FakeController(rows=4, cols=12, features=Feature.RANGE)
+    with Transport(FakePort(early)) as t:
+        assert m.decode_u16(ok(t, m.get_refresh_rate())) == 400  # its GS16 rate
+        ok(t, m.set_pattern_id(2))
+        assert m.decode_u16(ok(t, m.get_refresh_rate())) == 1200  # GS2
+
+
+def test_refresh_rate_of_a_build_without_the_send_clock() -> None:
+    # Without Feature.MODES: a rate by gray level, any rate taken, 0 ignored.
+    with Transport(FakePort(FakeController(features=Feature.RANGE))) as t:
+        assert m.decode_u16(ok(t, m.get_refresh_rate())) == 300
+        ok(t, m.set_pattern_id(2))
+        assert m.decode_u16(ok(t, m.get_refresh_rate())) == 1000
+        assert raw(t, b"\x03\x16\x00\x00").status == 0
+        ok(t, m.set_refresh_rate(777))
+        assert m.decode_u16(ok(t, m.get_refresh_rate())) == 777
 
 
 def test_gated_command_on_older_firmware_shows_glyph() -> None:
@@ -331,15 +362,164 @@ def test_stream_frame_wrong_size(link: Transport, ctrl: FakeController) -> None:
 
 
 def test_refresh_rate_defaults_and_override(link: Transport) -> None:
-    assert m.decode_u16(ok(link, m.get_refresh_rate())) == 300  # 2x10 GS16
+    # The operating mode's rate, for GS2 and GS16 alike.
+    assert m.decode_u16(ok(link, m.get_refresh_rate())) == 400
+    ok(link, m.set_pattern_id(2))  # a GS2 pattern
+    assert m.decode_u16(ok(link, m.get_refresh_rate())) == 400
     ok(link, m.set_refresh_rate(500))
-    ok(link, m.set_pattern_id(2))  # GS2 pattern would normally switch to 1000 Hz
+    ok(link, m.set_pattern_id(1))
     assert m.decode_u16(ok(link, m.get_refresh_rate())) == 500
 
 
-def test_panel_display_mode_and_spi(link: Transport) -> None:
-    assert ok(link, m.set_panel_display_mode(3)) == b"\x03"
-    assert ok(link, m.get_panel_display_mode()) == b"\x03"
+@pytest.mark.parametrize(
+    ("hz", "text"),
+    [
+        (0, "refresh rate must be 1 or more"),
+        (300, "refresh rate must divide the metronome rate"),  # 8000 / 300
+        (1000, "leave one tick per panel pair"),  # 8 ticks, 10 pairs
+    ],
+)
+def test_refresh_rate_the_send_clock_cannot_make_is_refused(
+    link: Transport, ctrl: FakeController, hz: int, text: str
+) -> None:
+    ok(link, m.all_on())
+    reply = raw(link, bytes([3, Opcode.SET_REFRESH_RATE, hz & 0xFF, hz >> 8]))
+    assert reply.status == 1 and text in reply.text
+    # Refused before anything changes: the display runs on, at the old rate.
+    assert ctrl.state is ArenaState.ALL_ON and ctrl.last_error is None
+    assert m.decode_u16(ok(link, m.get_refresh_rate())) == 400
+
+
+def test_refresh_rate_limit_follows_the_panel_count() -> None:
+    # 40 panels are 20 pairs: 400 Hz (20 ticks) is the fastest.
+    with Transport(FakePort(FakeController(rows=4))) as t:
+        ok(t, m.set_refresh_rate(400))
+        assert send(t, m.set_refresh_rate(500)).status == 1
+
+
+# -- operating mode -----------------------------------------------------------
+
+
+def _mode(link: Transport) -> m.OperatingModeStatus:
+    return m.decode_operating_mode(ok(link, m.get_operating_mode()))
+
+
+def test_operating_mode_after_a_start(link: Transport) -> None:
+    reply = ok(link, m.get_operating_mode())
+    # The record of a 20-panel 10-10 v2 build after a start, byte for byte
+    # (the same bytes the simulated controller of the web tools sends).
+    assert reply.hex(" ") == "02 00 00 00 90 01 00 00 40 1f 14 00 0a 02 06 02"
+    mode = m.decode_operating_mode(reply)
+    assert mode.mode is OperatingMode.STANDARD
+    assert mode.selected is OperatingMode.STANDARD
+    assert mode.panel_display_mode is PanelDisplayMode.ONESHOT
+    assert (mode.refresh_rate, mode.metronome_hz, mode.ticks_per_frame) == (
+        400,
+        8000,
+        20,
+    )
+    assert (mode.pairs_per_frame, mode.all_on_range, mode.range_max) == (10, 2, 6)
+    assert (mode.running, mode.dark_on_error, mode.tick_source) == (False, False, 0)
+    assert mode.board_id == 2
+
+
+def test_set_operating_mode_replies_with_the_record(link: Transport) -> None:
+    mode = m.decode_operating_mode(ok(link, m.set_operating_mode(1)))
+    assert mode.mode is OperatingMode.TWO_PHOTON
+    assert mode.panel_display_mode is PanelDisplayMode.TRIGGERED
+    assert mode.dark_on_error and mode.refresh_rate == 400
+    assert _mode(link) == mode
+
+
+def test_operating_mode_only_while_stopped(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.all_on())
+    reply = send(link, m.set_operating_mode(1))
+    assert (reply.status, reply.text) == (1, "stop the display first")
+    assert ctrl.state is ArenaState.ALL_ON and ctrl.last_error is None
+    assert _mode(link).running and _mode(link).mode is OperatingMode.STANDARD
+    ok(link, m.stop_display())
+    ok(link, m.set_operating_mode(1))
+
+
+@pytest.mark.parametrize("frame", [b"\x02\x1d\x02", b"\x01\x1d", b"\x03\x1d\x00\x00"])
+def test_operating_mode_bad_request(
+    link: Transport, ctrl: FakeController, frame: bytes
+) -> None:
+    reply = raw(link, frame)
+    assert reply.status == 1
+    assert reply.text == "Expected [02 1D mode], mode 0 Standard, 1 2P imaging"
+    assert ctrl.last_error is None  # refused in the reply, no glyph
+
+
+def test_refresh_rate_makes_the_mode_custom(link: Transport) -> None:
+    ok(link, m.set_refresh_rate(500))
+    mode = _mode(link)
+    assert mode.mode is None and mode.selected is OperatingMode.STANDARD
+    assert (mode.refresh_rate, mode.ticks_per_frame) == (500, 16)
+    # Setting a mode restores its settings, the refresh rate with them.
+    assert m.decode_operating_mode(ok(link, m.set_operating_mode(0))).mode is (
+        OperatingMode.STANDARD
+    )
+    assert m.decode_u16(ok(link, m.get_refresh_rate())) == 400
+
+
+def test_low_level_panel_display_mode_makes_the_mode_custom(link: Transport) -> None:
+    # The library does not offer 0x1B, but the controller still has it.
+    assert raw(link, b"\x02\x1b\x01").status == 0
+    mode = _mode(link)
+    assert mode.mode is None
+    assert mode.panel_display_mode is PanelDisplayMode.PERSIST
+    assert raw(link, b"\x01\x1c").payload == b"\x01"
+
+
+def test_two_photon_mode_goes_dark_on_an_error(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.set_telemetry(True))
+    ok(link, m.set_operating_mode(OperatingMode.TWO_PHOTON))
+    ok(link, m.all_on())
+    reply = send(link, m.set_pattern_id(99))  # no such pattern
+    assert reply.status == 1
+    # No glyph light on the sample: dark at once. The error is in the reply
+    # and in telemetry (arg 1 = dark, no glyph shown).
+    assert ctrl.state is ArenaState.ALL_OFF
+    assert ctrl.last_error is not None
+    block = decode_telemetry_block(ok(link, m.get_telemetry_block()))
+    glyphs = [r for r in block.records if isinstance(r, StateRecord) and r.kind == 3]
+    assert [(r.code, r.arg) for r in glyphs] == [(int(ctrl.last_error), 1)]
+
+
+def test_standard_mode_shows_the_error_glyph(
+    link: Transport, ctrl: FakeController
+) -> None:
+    send(link, m.set_pattern_id(99))
+    assert ctrl.state is ArenaState.ERROR_DISPLAY
+
+
+def test_operating_mode_needs_the_feature_bit() -> None:
+    ctrl = FakeController(features=Feature.RANGE)
+    with Transport(FakePort(ctrl)) as t:
+        for frame in (b"\x01\x1e", b"\x02\x1d\x00"):
+            reply = raw(t, frame)
+            assert reply.status == 1
+        assert ctrl.last_error is ErrorCode.UNKNOWN_CMD  # the glyph: never send it
+
+
+def test_operating_mode_of_a_10_14_build() -> None:
+    # The 10-14 board is a 4 x 10 build, like the 10-10: the board id tells
+    # them apart, not the grid.
+    with Transport(FakePort(FakeController(rows=4, board_id=3))) as t:
+        mode = m.decode_operating_mode(ok(t, m.get_operating_mode()))
+        assert (mode.board_id, mode.pairs_per_frame, mode.ticks_per_frame) == (
+            3,
+            20,
+            20,
+        )
+
+
+def test_spi_clock(link: Transport) -> None:
     assert m.decode_u16(ok(link, m.set_spi_clock(12))) == 12
     assert m.decode_u16(ok(link, m.get_spi_clock())) == 12
 
@@ -578,20 +758,23 @@ def test_unplug_raises_disconnected(link: Transport, ctrl: FakeController) -> No
 
 def test_reconnect_keeps_controller_state(ctrl: FakeController) -> None:
     with Transport(FakePort(ctrl)) as t:
-        ok(t, m.set_refresh_rate(777))
+        ok(t, m.set_refresh_rate(800))
     ctrl.unplug()
     with Transport(FakePort(ctrl)) as t:
-        assert m.decode_u16(ok(t, m.get_refresh_rate())) == 777
+        assert m.decode_u16(ok(t, m.get_refresh_rate())) == 800
 
 
 def test_system_reset_drops_link_and_resets_state(ctrl: FakeController) -> None:
     with Transport(FakePort(ctrl)) as t:
-        ok(t, m.set_refresh_rate(777))
+        ok(t, m.set_operating_mode(OperatingMode.TWO_PHOTON))
+        ok(t, m.set_refresh_rate(800))  # after the mode, which sets its own rate
         assert send(t, m.system_reset()).text == "rebooting"
         with pytest.raises(DeviceDisconnected):
             send(t, m.get_file_count())
     with Transport(FakePort(ctrl)) as t:
-        assert m.decode_u16(ok(t, m.get_refresh_rate())) == 300
+        assert m.decode_u16(ok(t, m.get_refresh_rate())) == 400
+        mode = m.decode_operating_mode(ok(t, m.get_operating_mode()))
+        assert mode.mode is OperatingMode.STANDARD
         health = m.decode_health(ok(t, m.get_health()))
         assert health.breadcrumb_valid
         assert health.previous_op is m.HealthOp.COMMAND

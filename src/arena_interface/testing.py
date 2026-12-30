@@ -81,10 +81,22 @@ _DEFAULT_CAPS = (
     | Capability.HEALTH
 )
 #: Feature bits (GET_CONTROLLER_INFO) of the commands this simulation implements.
-_DEFAULT_FEATURES = Feature.PSRAM_RANGE | Feature.RANGE
+_DEFAULT_FEATURES = Feature.PSRAM_RANGE | Feature.RANGE | Feature.MODES
 #: Fewest bytes of the feature list in the GET_CONTROLLER_INFO reply (more are
 #: sent when a higher bit is set).
 _FEATURE_BYTES = 4
+#: Rate of the firmware's send clock (constants.h metronome_hz).
+_METRONOME_HZ = 8000
+#: The firmware's operating mode table (OperatingMode.h): panel display mode,
+#: refresh rate in Hz, tick source, dark on error.
+_MODE_TABLE: dict[int, tuple[int, int, int, bool]] = {
+    0: (0, 400, 0, False),  # Standard: one-shot
+    1: (2, 400, 0, True),  # 2P imaging: triggered
+}
+_MODE_CUSTOM = 0xFF
+_REFRESH_REFUSED = (
+    "refresh rate must divide the metronome rate and leave one tick per panel pair"
+)
 #: Commands the firmware only implements in builds advertising these bits.
 _GATES: dict[int, Requirement] = {
     Opcode.SET_AO_MODE: Capability.IO_EXT,
@@ -98,6 +110,8 @@ _GATES: dict[int, Requirement] = {
     Opcode.GET_CRASHREPORT: FirmwareFlag.CRASH_REPORT,
     Opcode.GET_SD_INFO: FirmwareFlag.SD_FAST_PATH,
     Opcode.SET_SD_DIAG: FirmwareFlag.SD_DIAG,
+    Opcode.SET_OPERATING_MODE: Feature.MODES,
+    Opcode.GET_OPERATING_MODE: Feature.MODES,
 }
 
 
@@ -214,6 +228,9 @@ class FakeController:
             no range, DISPLAY_PSRAM_INDEX takes the index alone and
             GET_PATTERN_INFO sends 12 bytes.
         mac: Controller MAC address bytes.
+        board_id: Arena board the build is for, as GET_OPERATING_MODE reports
+            it (2 = 10-10 v2, 3 = 10-14). The board does not follow from the
+            panel grid: both of these are 4 x 10 builds.
         git_sha: Reported firmware commit.
         branch: Reported firmware branch.
         build_date: Reported build date.
@@ -240,6 +257,7 @@ class FakeController:
         firmware_flags: FirmwareFlag = _DEFAULT_FLAGS,
         features: Feature | None = _DEFAULT_FEATURES,
         mac: bytes = bytes.fromhex("04e9e5000001"),
+        board_id: int = 2,
         git_sha: str = "fake0001",
         branch: str = "simulated",
         build_date: str = "2026-01-01",
@@ -251,6 +269,13 @@ class FakeController:
         self.features = Feature(0) if features is None else Feature(features)
         self._feature_list = features is not None
         self.mac = bytes(mac)
+        self.board_id = board_id  # constants.h board_id_*
+        if Feature.MODES in self.features and not self._rate_valid(_MODE_TABLE[0][1]):
+            raise ValueError(
+                f"{rows} x {cols} panels are {self._pairs()} panel pairs, more "
+                f"than the {_METRONOME_HZ // _MODE_TABLE[0][1]} ticks of the send "
+                "clock in a frame: no firmware with operating modes drives that"
+            )
         self.git_sha, self.branch, self.build_date = git_sha, branch, build_date
         self.sd_card = sd_card
         if patterns is None:
@@ -304,7 +329,10 @@ class FakeController:
 
     @property
     def last_error(self) -> ErrorCode | None:
-        """Code of the last error glyph shown since the start, if any."""
+        """Code of the last error since the start that calls for the error glyph.
+
+        In an operating mode that goes dark on an error, no glyph was shown.
+        """
         return ErrorCode(self._last_error) if self._last_error else None
 
     @property
@@ -343,9 +371,10 @@ class FakeController:
         self._last_load_error = 0
         self._last_error = 0
         self._error_until = 0.0
+        self._op_mode = 0  # Standard after a start
+        self._panel_mode = _MODE_TABLE[self._op_mode][0]
         self._refresh_hz = self._default_refresh(GrayLevel.GS16)
         self._refresh_explicit = False
-        self._panel_mode = 1
         self._frames_sent = 0.0
         self._frames_clock = now
         self._spi_mhz = 25
@@ -375,11 +404,33 @@ class FakeController:
         self._upload: _Upload | None = None
         self._record_state(1, 0, 0)  # STATE(boot)
 
+    @property
+    def _metronome_rules(self) -> bool:
+        """The build sends on the 8000 Hz clock and has the operating modes.
+
+        Without ``Feature.MODES`` it is an earlier build: refresh rate by
+        gray level, any rate taken.
+        """
+        return Feature.MODES in self.features
+
     def _default_refresh(self, gray: GrayLevel) -> int:
-        small = (self.rows, self.cols) == (2, 10)
-        if gray == GrayLevel.GS2:
-            return 1000 if small else 1200
-        return 300 if small else 400
+        """The operating mode's rate, the same for every gray level."""
+        if not self._metronome_rules:
+            small = (self.rows, self.cols) == (2, 10)
+            if gray == GrayLevel.GS2:
+                return 1000 if small else 1200
+            return 300 if small else 400
+        return _MODE_TABLE[self._op_mode][1]
+
+    def _pairs(self) -> int:
+        """Panel pairs sent in one frame (panels share a chip select in twos)."""
+        return (self.rows * self.cols + 1) // 2
+
+    def _rate_valid(self, hz: int) -> bool:
+        """A frame period is a whole number of clock ticks, one or more per pair."""
+        return (
+            hz != 0 and _METRONOME_HZ % hz == 0 and _METRONOME_HZ // hz >= self._pairs()
+        )
 
     def _micros(self) -> int:
         return int((time.monotonic() - self._boot_time) * 1e6) & 0xFFFFFFFF
@@ -457,9 +508,15 @@ class FakeController:
         self._end_trial()
 
     def _show_error(self, code: int) -> None:
+        self._last_error = int(code)
+        if self._metronome_rules and _MODE_TABLE[self._op_mode][3]:
+            # A mode that goes dark on an error (2P imaging): no glyph light
+            # on the sample. Telemetry says so with arg 1.
+            self._record_state(3, code, 1)
+            self._enter_all_off()
+            return
         self._end_trial()
         self._state = ArenaState.ERROR_DISPLAY
-        self._last_error = int(code)
         self._error_until = time.monotonic() + _ERROR_HOLD_S
         self._record_state(3, code, 0)
 
@@ -858,8 +915,15 @@ class FakeController:
         if len(p) != 2:
             return _resp(Opcode.SET_REFRESH_RATE, 1, "Expected [03 16 hz_lo hz_hi]")
         hz = struct.unpack("<H", p)[0]
-        if hz > 0:
-            self._refresh_hz, self._refresh_explicit = hz, True
+        if not self._metronome_rules:
+            if hz > 0:  # an earlier build: 0 is acknowledged and changes nothing
+                self._refresh_hz, self._refresh_explicit = hz, True
+            return _resp(Opcode.SET_REFRESH_RATE)
+        if hz == 0:
+            return _resp(Opcode.SET_REFRESH_RATE, 1, "refresh rate must be 1 or more")
+        if not self._rate_valid(hz):
+            return _resp(Opcode.SET_REFRESH_RATE, 1, _REFRESH_REFUSED)
+        self._refresh_hz, self._refresh_explicit = hz, True
         return _resp(Opcode.SET_REFRESH_RATE)
 
     def _get_refresh(self, p: bytes) -> bytes:
@@ -878,6 +942,44 @@ class FakeController:
 
     def _get_panel_mode(self, p: bytes) -> bytes:
         return _resp(Opcode.GET_PANEL_DISPLAY_MODE, 0, bytes([self._panel_mode]))
+
+    def _set_operating_mode(self, p: bytes) -> bytes:
+        op = Opcode.SET_OPERATING_MODE
+        if len(p) != 1 or p[0] not in _MODE_TABLE:
+            return _resp(op, 1, "Expected [02 1D mode], mode 0 Standard, 1 2P imaging")
+        if self._state != ArenaState.ALL_OFF:
+            return _resp(op, 1, "stop the display first")
+        if not self._rate_valid(_MODE_TABLE[p[0]][1]):
+            # More panel pairs than clock ticks in the mode's frame period.
+            return _resp(op, 1, "this build's metronome cannot send that mode")
+        self._op_mode = p[0]
+        self._panel_mode, self._refresh_hz = _MODE_TABLE[p[0]][:2]
+        self._refresh_explicit = False
+        return self._operating_mode_reply(op)
+
+    def _get_operating_mode(self, p: bytes) -> bytes:
+        return self._operating_mode_reply(Opcode.GET_OPERATING_MODE)
+
+    def _operating_mode_reply(self, op: int) -> bytes:
+        panel_mode, refresh_hz, tick_source, dark_on_error = _MODE_TABLE[self._op_mode]
+        in_force = (panel_mode, refresh_hz) == (self._panel_mode, self._refresh_hz)
+        record = struct.pack(
+            "<BBBBHBBHHBBBB",
+            2,  # record version
+            self._op_mode if in_force else _MODE_CUSTOM,
+            self._op_mode,
+            self._panel_mode,
+            self._refresh_hz & 0xFFFF,
+            tick_source,
+            (0x01 if self._display_running() else 0) | (0x02 if dark_on_error else 0),
+            _METRONOME_HZ,
+            _METRONOME_HZ // self._refresh_hz if self._refresh_hz else 0,
+            self._pairs(),
+            self._all_on_range,
+            RANGE_MAX,
+            self.board_id,
+        )
+        return _resp(op, 0, record)
 
     def _frames_sent_get(self, p: bytes) -> bytes:
         return _resp(
@@ -1377,6 +1479,8 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.GET_REFRESH_RATE: FakeController._get_refresh,
     Opcode.SET_PANEL_DISPLAY_MODE: FakeController._set_panel_mode,
     Opcode.GET_PANEL_DISPLAY_MODE: FakeController._get_panel_mode,
+    Opcode.SET_OPERATING_MODE: FakeController._set_operating_mode,
+    Opcode.GET_OPERATING_MODE: FakeController._get_operating_mode,
     Opcode.GET_FRAMES_SENT: FakeController._frames_sent_get,
     Opcode.RESET_FRAMES_SENT: FakeController._frames_sent_reset,
     Opcode.GET_FILE_COUNT: FakeController._file_count,

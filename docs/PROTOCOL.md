@@ -24,14 +24,22 @@ Only one process can hold the port at a time.
 
 ## Arena variants
 
-One firmware image targets exactly one arena geometry, chosen at build time
-(`constants.h:47-59`). The host learns it from `GET_FIRMWARE_VERSION` (rows, cols).
+One firmware image targets exactly one arena board, chosen at build time
+(`constants.h`). The host learns the panel grid from `GET_FIRMWARE_VERSION`
+(rows, cols) and the board from `GET_OPERATING_MODE` (board id).
 
-| Build flag | Rows × cols | Panels | Stream frame GS2 / GS16 (bytes) | Default refresh GS16 / GS2 (Hz) |
+| Build flag | Board id | Rows × cols | Panels | Stream frame GS2 / GS16 (bytes) |
 |---|---|---|---|---|
-| `ARENA_HW_2_10` | 2 × 10 | 20 | 1064 / 4064 | 300 / 1000 |
-| `ARENA_HW_10_10` | 4 × 10 | 40 | 2124 / 8124 | 400 / 1200 |
-| `ARENA_HW_12_18` | 4 × 12 | 48 | 2548 / 9748 | 400 / 1200 |
+| `ARENA_HW_10_10` | 1 (v1.1.7), 2 (v2) | 4 × 10 | 40 | 2124 / 8124 |
+| `ARENA_HW_10_14` | 3 | 4 × 10 | 40 | 2124 / 8124 |
+| `ARENA_HW_2_10` | 5 | 2 × 10 | 20 | 1064 / 4064 |
+
+The refresh rate is the operating mode's, 400 Hz, on every build. The
+`ARENA_HW_12_18` build (4 × 12, board id 4) is retired (10-column arenas
+only since 2026-12); its 24 panel pairs would also not fit the 20 clock ticks
+of a 400 Hz frame. A build can drive fewer rows
+than it was made for (the active rows, a stored setting); the stream frame
+then has that many rows.
 
 Stream frame size = 4 + panels × block, with block = 53 B (GS2) or 203 B (GS16).
 
@@ -145,14 +153,45 @@ success payload; on failure the payload is an ASCII message unless noted.
 | 32 | STREAM_FRAME | `32 len:u16 payload` | empty (echo 0x32) | Payload = 4-byte prefix (`'F','R', frame_index:u16`) + one block per panel, row-major. Size must be exactly the GS2 or GS16 stream size for this arena; otherwise device goes to ALL_OFF and replies status 1 "Bad stream-frame size". The last byte of every block must be a range 0–6: otherwise status 1 with the range text of ALL_ON, the frame is not taken and the display stays as it is. Enters STREAMING_FRAME. |
 | 3A | DISPLAY_PSRAM_INDEX | `04 3A index:u16 range:u8` | empty | Panels show their locally stored PSRAM frame `index` at `range` 0–6 (feature bits 5 and 14). Another length → glyph CE 02 + status 1 "DISPLAY_PSRAM needs index(2) range(1)"; `range` above 6 → glyph CE 03 + the range text of ALL_ON. |
 | 3B | (retired) | | | PSRAM_PLAY until 2026-12. The firmware no longer has it and keeps the number unused; it is answered as an unknown command (glyph CE 01). The library does not send it. |
-| 16 | SET_REFRESH_RATE | `03 16 hz:u16` | empty | Panel re-transmit rate. `hz` 0 is accepted but ignored. Once set, it overrides the per-grayscale defaults until reboot. |
+| 16 | SET_REFRESH_RATE | `03 16 hz:u16` | empty | Frames sent to the panels per second. A frame period must be a whole number of ticks of the 8000 Hz send clock, with one tick or more per panel pair: otherwise status 1 "refresh rate must divide the metronome rate and leave one tick per panel pair", and `hz` 0 → status 1 "refresh rate must be 1 or more". Refused before anything changes (no glyph, a display runs on). Once set, it overrides the operating mode's rate until reboot or SET_OPERATING_MODE, and the mode reads back as custom. |
 | 17 | GET_REFRESH_RATE | `01 17` | `hz:u16` | |
-| 1B | SET_PANEL_DISPLAY_MODE | `02 1B mode` | `mode:u8` (echo) | 0 oneshot, 1 persist (default), 2 triggered, 3 gated. Sticky; applied to the current frame immediately. |
-| 1C | GET_PANEL_DISPLAY_MODE | `01 1C` | `mode:u8` | |
+| 1B | SET_PANEL_DISPLAY_MODE | `02 1B mode` | `mode:u8` (echo) | Low-level; **the library does not send it** (the operating mode chooses the panel display mode). 0 one-shot, 1 persistent, 2 triggered, 3 gated. After it the mode reads back as custom. |
+| 1C | GET_PANEL_DISPLAY_MODE | `01 1C` | `mode:u8` | Low-level; not sent by the library (GET_OPERATING_MODE reports it). |
+| 1D | SET_OPERATING_MODE | `02 1D mode` | the GET_OPERATING_MODE record | Feature bit 15. `mode` 0 Standard, 1 2P imaging: sets the panel display mode, the refresh rate and the tick source together (table below). Only while the display is stopped (state ALL_OFF): otherwise status 1 "stop the display first". Another length or mode → status 1 "Expected [02 1D mode], mode 0 Standard, 1 2P imaging". No glyph in either case. |
+| 1E | GET_OPERATING_MODE | `01 1E` | 16 bytes, below | Feature bit 15. |
 | 33 | GET_FRAMES_SENT | `01 33` | `count:u32` | Frames pushed to panels since boot or reset. |
 | 34 | RESET_FRAMES_SENT | `01 34` | empty | |
 | C5 | SET_SPI_CLOCK | `03 C5 mhz:u16` | `applied_mhz:u16` | Firmware clamps to 1–30 MHz and echoes the applied value. |
 | C6 | GET_SPI_CLOCK | `01 C6` | `mhz:u16` | |
+
+**Operating modes** (`OperatingMode.h`). One mode is one row:
+
+| Mode | Panel display mode | Refresh rate | Tick source | On an error |
+|---|---|---|---|---|
+| 0 Standard (after boot) | 0 one-shot | 400 Hz | 0 controller clock | error glyph |
+| 1 2P imaging | 2 triggered | 400 Hz | 0 controller clock | dark, no glyph |
+
+**GET_OPERATING_MODE record** (16 bytes, little-endian; also the reply of
+SET_OPERATING_MODE):
+
+| Offset | Field | Meaning |
+|---|---|---|
+| 0 | `version:u8` | 2. The library refuses another version. |
+| 1 | `mode_now:u8` | The mode in force: 0, 1, or `0xFF` custom (the panel display mode or the refresh rate is not the selected mode's, after SET_REFRESH_RATE or SET_PANEL_DISPLAY_MODE). |
+| 2 | `mode_selected:u8` | The mode chosen last. |
+| 3 | `panel_display_mode:u8` | 0 one-shot, 1 persistent, 2 triggered, 3 gated. |
+| 4 | `refresh_hz:u16` | |
+| 6 | `tick_source:u8` | 0 = the controller's own clock. |
+| 7 | `flags:u8` | bit 0: a display is running (state is not ALL_OFF); bit 1: dark on error. |
+| 8 | `metronome_hz:u16` | The send clock, 8000. |
+| 10 | `ticks_per_frame:u16` | `metronome_hz / refresh_hz`. |
+| 12 | `pairs_per_frame:u8` | Panel pairs sent in one frame. |
+| 13 | `all_on_range:u8` | The range ALL_ON uses when none is named. |
+| 14 | `range_max:u8` | 6. |
+| 15 | `board_id:u8` | The board the build is for: 1 = 10-10 v1.1.7, 2 = 10-10 v2, 3 = 10-14. Never 0. |
+
+After a start of a 20-panel 10-10 v2 build:
+`02 00 00 00 90 01 00 00 40 1F 14 00 0A 02 06 02`.
 
 ### SD card / pattern library
 
@@ -337,7 +376,8 @@ A **stream frame** payload (0x32) is exactly one frame without its trailer.
 - **Parity:** bit 7 of byte 0 is chosen so the number of 1 bits in
   {byte 0 bits 6–0, all following bytes} is even (`G6PanelProtocol.h:stamp_header_parity`).
 - **Opcode:** the low 2 bits (display mode) are rewritten by the firmware at
-  display time from SET_PANEL_DISPLAY_MODE, so the file value does not matter.
+  display time from the panel display mode in force (the operating mode's),
+  so the file value does not matter.
 - **Range:** the last byte is a brightness range, 0 (full) to 6 (1/64); the
   controller never sends a larger value to a panel. A trial's `range`
   parameter (0x08) replaces it at display time. Files written before the
@@ -442,6 +482,11 @@ below); DISPLAY_PSRAM_INDEX with another length (CE 02) or a range above 6
 and **no** glyph: the display stays as it is. The library should validate
 arguments locally so that these are not triggered by host bugs.
 
+In an operating mode with **dark on error** (2P imaging), none of these shows
+a glyph: the arena goes to `ALL_OFF` at once, so no glyph light reaches the
+sample. The reply carries the same status and text, and the telemetry record
+of the error has argument 1 (dark, no glyph shown) instead of 0.
+
 `CE 12` (`CE_OLD_PATTERN`): a frame holds a block whose last byte is above the
 largest range, so the file was written for the retired duty byte. The check
 is made on each frame as it is loaded, so a duty in a later frame ends a
@@ -484,17 +529,21 @@ receive buffer (the JS host does this) before sending the next request.
 ### Refresh rate and measured performance
 
 The **refresh rate** is how often the controller re-sends the current frame
-to all panels over SPI (a timer in the controller firmware). A new frame
-reaches the panels at the next refresh tick. Defaults (`constants.h`): 2x10
-builds 300 Hz for GS16 content and 1000 Hz for GS2; other builds 400 / 1200 Hz.
-The controller switches between the GS2 and GS16 defaults automatically,
-until the host sets a rate with SET_REFRESH_RATE: that rate then applies to
-all content until the controller reboots. Separately, each panel scans its
-LEDs at a fixed 1 kHz (`reference/panel/display.cpp`), which is not
-adjustable from the host; frame rates above 1 kHz bring no visible benefit.
+to all panels over SPI. A new frame reaches the panels at the next frame
+start. The rate is the operating mode's (400 Hz in both modes, for GS2 and
+GS16 content alike) until the host sets one with SET_REFRESH_RATE: that rate
+then applies to all content until the controller reboots or an operating mode
+is set. The controller sends the panel pairs of a frame on the ticks of an
+8000 Hz clock (the metronome), spread evenly over the frame period, so a rate
+must divide 8000 and leave one tick or more per pair; the largest rate is
+800 Hz with 20 panels and 400 Hz with 40.
 
-Measured on a 2x10 controller (firmware `12bba7e9`, debug build, 25 MHz SPI,
-Linux host in a VM, 2026-11-05). No panel errors were seen at any rate.
+**The measurements below are of an earlier firmware** (`12bba7e9`, 2026-11-05,
+before the metronome: per-grayscale default rates of 300 / 1000 Hz, rates up
+to 3000 Hz accepted). They are kept for the host-side numbers (commands per
+second, USB round trips) and have not been repeated on current firmware.
+Debug build, 2x10 controller, 25 MHz SPI, Linux host in a VM. No panel errors
+were seen at any rate.
 
 | Refresh (set) | GS16 transfers achieved | GS2 transfers achieved |
 |---|---|---|

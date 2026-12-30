@@ -21,6 +21,7 @@ __all__ = [
     "FirmwareFlag",
     "GrayLevel",
     "Opcode",
+    "OperatingMode",
     "PanelDisplayMode",
     "TrialMode",
     "panel_block_size",
@@ -55,8 +56,11 @@ class Opcode(IntEnum):
     TRIAL_PARAMS = 0x08
     SET_REFRESH_RATE = 0x16
     GET_REFRESH_RATE = 0x17
+    #: Low-level: the library offers the operating mode instead (0x1D).
     SET_PANEL_DISPLAY_MODE = 0x1B
     GET_PANEL_DISPLAY_MODE = 0x1C
+    SET_OPERATING_MODE = 0x1D
+    GET_OPERATING_MODE = 0x1E
     STOP_DISPLAY = 0x30
     STREAM_FRAME = 0x32
     GET_FRAMES_SENT = 0x33
@@ -150,8 +154,25 @@ class TrialMode(IntEnum):
     """Frame rate follows Analog In 1 times the gain."""
 
 
+class OperatingMode(IntEnum):
+    """How the arena runs (SET_OPERATING_MODE).
+
+    One mode sets the panel display mode, the refresh rate and the tick
+    source together. The controller starts in ``STANDARD``.
+    """
+
+    STANDARD = 0
+    """Panels show each frame once (one-shot), 400 frames per second."""
+    TWO_PHOTON = 1
+    """2P imaging: panels light on a trigger, 400 frames per second, and an
+    error makes the arena dark instead of showing the error glyph."""
+
+
 class PanelDisplayMode(IntEnum):
-    """How panels present each frame (SET_PANEL_DISPLAY_MODE)."""
+    """How panels present each frame, as the operating mode status reports it.
+
+    The operating mode chooses it; the library has no command to set it.
+    """
 
     ONESHOT = 0
     PERSIST = 1

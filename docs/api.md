@@ -81,6 +81,7 @@ listed here only to group the reference by topic.
         - FirmwareVersion
         - FramePosition
         - PatternInfo
+        - OperatingModeStatus
         - AnalogInputs
         - DioPort
         - Health
@@ -98,6 +99,7 @@ listed here only to group the reference by topic.
       show_root_heading: false
       members:
         - TrialMode
+        - OperatingMode
         - PanelDisplayMode
         - GrayLevel
         - ArenaState

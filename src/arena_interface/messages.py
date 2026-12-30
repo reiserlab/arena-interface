@@ -35,6 +35,7 @@ from .protocol import (
     FirmwareFlag,
     GrayLevel,
     Opcode,
+    OperatingMode,
     PanelDisplayMode,
     TrialMode,
 )
@@ -126,10 +127,13 @@ def _cmd(
 
 
 def _enum(cls: type[IntEnum], value: int, name: str) -> IntEnum:
+    choices = ", ".join(f"{m.name}={m.value}" for m in cls)
+    if isinstance(value, Enum) and not isinstance(value, cls):
+        # A member of another enumeration has a number too, but not this meaning.
+        raise ValueError(f"{name} must be one of {choices}; got {value!r}")
     try:
         return cls(value)
     except ValueError:
-        choices = ", ".join(f"{m.name}={m.value}" for m in cls)
         raise ValueError(f"{name} must be one of {choices}; got {value!r}") from None
 
 
@@ -268,15 +272,19 @@ def get_refresh_rate() -> Request:
     return _cmd(Opcode.GET_REFRESH_RATE)
 
 
-def set_panel_display_mode(mode: PanelDisplayMode | int) -> Request:
-    """Choose oneshot / persist / triggered / gated (SET_PANEL_DISPLAY_MODE)."""
-    mode = _enum(PanelDisplayMode, mode, "mode")
-    return _cmd(Opcode.SET_PANEL_DISPLAY_MODE, bytes([mode]))
+def set_operating_mode(mode: OperatingMode | int) -> Request:
+    """Choose Standard or 2P imaging (SET_OPERATING_MODE).
+
+    The controller takes it only while the display is stopped. The reply is
+    the record of [`get_operating_mode`][arena_interface.messages.get_operating_mode].
+    """
+    mode = _enum(OperatingMode, mode, "mode")
+    return _cmd(Opcode.SET_OPERATING_MODE, bytes([mode]), requires=Feature.MODES)
 
 
-def get_panel_display_mode() -> Request:
-    """Read the panel display mode (GET_PANEL_DISPLAY_MODE)."""
-    return _cmd(Opcode.GET_PANEL_DISPLAY_MODE)
+def get_operating_mode() -> Request:
+    """Read the operating mode and what it sets (GET_OPERATING_MODE)."""
+    return _cmd(Opcode.GET_OPERATING_MODE, requires=Feature.MODES)
 
 
 def get_frames_sent() -> Request:
@@ -783,6 +791,90 @@ def decode_pattern_info(payload: bytes) -> PatternInfo:
         stored_byte=stored,
         old_file=old_file,
     )
+
+
+#: Version of the GET_OPERATING_MODE record this library reads.
+OPERATING_MODE_RECORD_VERSION = 2
+_MODE_CUSTOM = 0xFF
+
+
+@dataclass(frozen=True)
+class OperatingModeStatus:
+    """The operating mode and the settings in force (GET_OPERATING_MODE).
+
+    Attributes:
+        mode: The mode in force, or None when the settings no longer match
+            the selected mode (the firmware calls this "custom"): the refresh
+            rate or the panel display mode was changed after the mode was set.
+        selected: The mode chosen last (``STANDARD`` after a start).
+        panel_display_mode: How the panels present each frame.
+        refresh_rate: Frames sent to the panels per second.
+        tick_source: What starts a frame: 0 is the controller's own clock.
+        running: A display is running (the mode can only be set while it is not).
+        dark_on_error: An error makes the arena dark instead of showing the
+            error glyph.
+        metronome_hz: Rate of the controller's send clock in Hz. A refresh
+            rate must divide it.
+        ticks_per_frame: Clock ticks in one frame period.
+        pairs_per_frame: Panel pairs sent in one frame. A frame period must
+            have at least this many ticks.
+        all_on_range: Brightness range ALL_ON uses when none is named.
+        range_max: Largest brightness range of this firmware.
+        board_id: Arena board the firmware was built for (1 = 10-10 v1.1.7,
+            2 = 10-10 v2, 3 = 10-14).
+    """
+
+    mode: OperatingMode | None
+    selected: OperatingMode
+    panel_display_mode: PanelDisplayMode
+    refresh_rate: int
+    tick_source: int
+    running: bool
+    dark_on_error: bool
+    metronome_hz: int
+    ticks_per_frame: int
+    pairs_per_frame: int
+    all_on_range: int
+    range_max: int
+    board_id: int
+
+
+def decode_operating_mode(payload: bytes) -> OperatingModeStatus:
+    """Decode a GET_OPERATING_MODE or SET_OPERATING_MODE reply.
+
+    Raises:
+        ProtocolError: If the record is cut, has another version, or names a
+            mode or a panel display mode this library does not know.
+    """
+    c = _Cursor(payload, "operating mode")
+    version = c.u8()
+    if version != OPERATING_MODE_RECORD_VERSION:
+        raise ProtocolError(
+            f"operating mode record is version {version}; this library reads "
+            f"version {OPERATING_MODE_RECORD_VERSION}"
+        )
+    now, selected, panel = c.u8(), c.u8(), c.u8()
+    refresh, tick_source, flags = c.u16(), c.u8(), c.u8()
+    metronome_hz, ticks, pairs = c.u16(), c.u16(), c.u8()
+    all_on_range, range_max, board_id = c.u8(), c.u8(), c.u8()
+    try:
+        return OperatingModeStatus(
+            mode=None if now == _MODE_CUSTOM else OperatingMode(now),
+            selected=OperatingMode(selected),
+            panel_display_mode=PanelDisplayMode(panel),
+            refresh_rate=refresh,
+            tick_source=tick_source,
+            running=bool(flags & 0x01),
+            dark_on_error=bool(flags & 0x02),
+            metronome_hz=metronome_hz,
+            ticks_per_frame=ticks,
+            pairs_per_frame=pairs,
+            all_on_range=all_on_range,
+            range_max=range_max,
+            board_id=board_id,
+        )
+    except ValueError as exc:
+        raise ProtocolError(f"operating mode record: {exc}") from None
 
 
 @dataclass(frozen=True)

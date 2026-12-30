@@ -308,11 +308,12 @@ possibly late, so the sequence runs long. Either way:
 
 A frame is displayed only if it stays in place for at least one refresh of
 the controller (`dev.refresh_rate`), so keep `fps` below the refresh rate; a
-`PerformanceWarning` is issued if it is too close. On a 2x10 arena the
-refresh rate defaults to 300 Hz for GS16 content and 1000 Hz for GS2. Pass
-`refresh_rate=` to the playback functions to raise it first, but note that a
+`PerformanceWarning` is issued if it is too close. The refresh rate is the
+operating mode's: 400 Hz, for GS2 and GS16 content alike. Pass
+`refresh_rate=` to the playback functions to change it first, but note that a
 refresh rate set from the computer stays in force (for all content) until the
-controller restarts, and that the panels themselves redraw at 1 kHz.
+controller restarts or an operating mode is set, and that the controller
+takes only some rates (see [Display settings](#display-settings)).
 
 Frames of an SD pattern also wait for the controller to read them from the
 card. That usually takes under 2 ms but occasionally stalls, so close to the
@@ -377,12 +378,68 @@ raise `UnsupportedCommand` and nothing is sent.
 
 ## Display settings
 
+### Operating mode
+
+The operating mode says how the arena runs. One mode sets how the panels
+present a frame, the refresh rate and what an error does, together.
+
+| Mode | Panels | Refresh rate | On an error |
+|---|---|---|---|
+| `OperatingMode.STANDARD` (after a start) | show each frame once | 400 Hz | error glyph, then dark |
+| `OperatingMode.TWO_PHOTON` (2P imaging) | light on a trigger | 400 Hz | dark, no glyph |
+
+```python
+dev.operating_mode                           # OperatingMode.STANDARD
+dev.stop()                                   # a mode is set while the display is stopped
+dev.operating_mode = OperatingMode.TWO_PHOTON
+status = dev.operating_mode_status()         # OperatingModeStatus
+status.refresh_rate, status.dark_on_error    # (400, True)
+```
+
+- The controller takes a mode only while the display is stopped (after
+  `stop()` or `all_off()`). During a display it refuses, with `CommandError`
+  "stop the display first", and the display runs on. So the mode never
+  changes under a run. (The refresh rate can still be set during a display.)
+- The mode stays in force until the controller restarts, which selects
+  `STANDARD`.
+- In `TWO_PHOTON` an error that would show the error glyph (an unknown
+  command, a pattern that cannot be loaded, a frame that does not exist)
+  makes the arena dark instead, so no glyph light reaches the sample. The
+  error is still raised here (`CommandError`) and is in the telemetry. A
+  command the controller only refuses (a refresh rate it cannot make, a
+  brightness range above 6) changes nothing in either mode: the display runs
+  on.
+- `OperatingMode.STANDARD` has the value 0. Test `dev.operating_mode is None`
+  for custom settings, not its truth.
+- `dev.panel_display_mode` of earlier versions was removed. Reading or
+  setting it raises `AttributeError`.
+- `operating_mode_status()` also reports the controller's send clock
+  (`metronome_hz`), the panel pairs sent per frame, the brightness range of
+  `all_on()` and the board the firmware was built for.
+- The firmware must advertise `Feature.MODES` (`dev.supports(Feature.MODES)`);
+  otherwise these raise `UnsupportedCommand` and nothing is sent.
+
+### Refresh rate
+
 ```python
 dev.refresh_rate                 # Hz at which the frame is re-sent to the panels
-dev.refresh_rate = 500           # stays in force until the controller restarts
-dev.panel_display_mode           # PanelDisplayMode: ONESHOT, PERSIST, TRIGGERED, GATED
+dev.refresh_rate = 500           # until the controller restarts or a mode is set
 dev.frames_sent                  # frames pushed to the panels; reset_frames_sent()
 ```
+
+The operating mode sets the refresh rate, and most work needs no other. The
+controller sends the panels of a frame on the ticks of an 8000 Hz clock, so it
+takes only a rate that divides 8000 and leaves one tick for each pair of
+panels: on a 20-panel arena 400, 500 or 800 Hz, but not 300 (does not divide)
+or 1000 (8 ticks for 10 pairs). It refuses any other rate with `CommandError`
+and changes nothing; the playback functions check their `refresh_rate=`
+before they show anything and raise `ValueError`. After another rate than the
+mode's is set, `dev.operating_mode` reads `None` (the settings are no longer
+the mode's); setting a mode restores its rate.
+
+The library has no command for the panels' own display mode (one-shot,
+persistent, triggered, gated): the operating mode chooses it, and
+`operating_mode_status().panel_display_mode` reports it.
 
 ## Analog and digital I/O
 

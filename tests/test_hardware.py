@@ -34,7 +34,6 @@ from arena_interface import (
     Feature,
     FirmwareFlag,
     GrayLevel,
-    PanelDisplayMode,
     Pattern,
     PlaybackReport,
     StateRecord,
@@ -97,7 +96,7 @@ def test_identity(dev: Device) -> None:
     assert dev.info.mac is not None and len(dev.info.mac) == 17
     assert dev.firmware is not None
     rows, cols = dev.arena_shape  # type: ignore[misc]
-    assert rows * cols in (20, 40, 48)
+    assert rows * cols in (10, 20, 30, 40)  # the active rows of a 10-column build
     assert len(dev.firmware.build_date) == 10
 
 
@@ -123,10 +122,14 @@ def test_diagnostics_read(dev: Device) -> None:
 
 def test_settings_read(dev: Device) -> None:
     assert dev.refresh_rate > 0
-    mode = dev.panel_display_mode
-    dev.panel_display_mode = PanelDisplayMode.PERSIST
-    assert dev.panel_display_mode is PanelDisplayMode.PERSIST
-    dev.panel_display_mode = mode
+    if dev.supports(Feature.MODES):
+        status = dev.operating_mode_status()
+        assert status.refresh_rate == dev.refresh_rate
+        assert status.metronome_hz % status.refresh_rate == 0
+        # Set it to what it is, which changes nothing; only while dark.
+        if status.mode is not None and not status.running:
+            dev.operating_mode = status.mode
+            assert dev.operating_mode is status.mode
 
 
 def test_all_on_sends_frames(dev: Device) -> None:
@@ -317,7 +320,7 @@ def test_reset_and_reconnect(dev: Device) -> None:
 
 # -- host-paced playback -----------------------------------------------------
 
-PLAYBACK_FPS = 200  # below the 300 Hz default GS16 refresh of a 2x10
+PLAYBACK_FPS = 200  # below the operating mode's 400 Hz refresh rate
 
 
 def _assert_timing(report: PlaybackReport, lateness: list[float] | None = None) -> None:
