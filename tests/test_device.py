@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Iterator
 
+import numpy as np
 import pytest
 
 from arena_interface import (
@@ -283,6 +284,149 @@ def test_settings(dev: Device) -> None:
     assert dev.frames_sent > 0
     dev.reset_frames_sent()
     dev.stop()
+
+
+def test_all_on_with_a_range(dev: Device, ctrl: FakeController) -> None:
+    dev.all_on()
+    assert ctrl.all_on_range == 2
+    dev.all_on(6)
+    assert (ctrl.state, ctrl.all_on_range) == (ArenaState.ALL_ON, 6)
+    with pytest.raises(ValueError, match="0..6"):
+        dev.all_on(7)
+    assert ctrl.all_on_range == 6
+
+
+def test_trial_with_a_range(dev: Device, ctrl: FakeController) -> None:
+    dev.start_trial(1, TrialMode.SHOW_FRAME)
+    assert ctrl.trial_range is None
+    dev.start_trial(1, TrialMode.SHOW_FRAME, brightness_range=0)
+    assert ctrl.trial_range == 0
+    dev.start_trial(1, frame_rate=10, brightness_range=5)
+    assert ctrl.trial_range == 5
+
+
+def test_stream_image_range(dev: Device, ctrl: FakeController) -> None:
+    image = np.full((40, 200), 15, dtype=np.uint8)
+    dev.stream_image(image)
+    block = ctrl.received[-1][3 + 4 :][:203]
+    assert block[-1] == 2  # the default range
+    dev.stream_image(image, brightness_range=6)
+    assert ctrl.received[-1][-1] == 6
+    with pytest.raises(ValueError, match="0..6"):
+        dev.stream_image(image, brightness_range=128)
+
+
+def test_old_pattern_file_is_not_uploaded(dev: Device, ctrl: FakeController) -> None:
+    old = make_test_pattern(2, 10, 3, brightness_range=128)  # stores a duty
+    before = dict(ctrl.files)
+    sent = len(ctrl.received)
+    with pytest.raises(ValueError, match="stores a duty"):
+        dev.patterns.upload("old.pat", old)
+    with pytest.raises(ValueError, match="stores a duty"):
+        dev.patterns.upload("demo_gs16.pat", old, overwrite=True)
+    assert ctrl.files == before and len(ctrl.received) == sent
+    # Read with a range, the same file uploads and plays.
+    new = Pattern.from_bytes(old, brightness_range=3)
+    pid = dev.patterns.upload("new.pat", new)
+    info = dev.patterns.info(pid)
+    assert (info.brightness_range, info.old_file) == (3, False)
+    dev.start_trial(pid, TrialMode.SHOW_FRAME)
+
+
+def test_old_pattern_file_with_extra_bytes_is_not_uploaded(
+    dev: Device, ctrl: FakeController
+) -> None:
+    old = make_test_pattern(2, 10, 3, brightness_range=128) + b"\0"
+    before = dict(ctrl.files)
+    with pytest.raises(ValueError, match="stores a duty"):
+        dev.patterns.upload("demo_gs16.pat", old, overwrite=True)
+    assert ctrl.files == before
+
+
+def test_cut_pattern_file_is_not_uploaded(dev: Device, ctrl: FakeController) -> None:
+    cut = make_test_pattern(2, 10, 3)[:-40]
+    before = dict(ctrl.files)
+    with pytest.raises(ValueError, match="truncated"):
+        dev.patterns.upload("demo_gs16.pat", cut, overwrite=True)
+    assert ctrl.files == before
+
+
+def test_patterns_are_not_uploaded_to_firmware_without_the_range() -> None:
+    # Firmware that reads the byte as a duty would show range 0 (full) as dark.
+    ctrl = FakeController(features=None)
+    pattern = Pattern.from_frames([np.zeros((40, 200), dtype=np.uint8)])
+    with Device.open(simulate=ctrl) as dev:
+        before = dict(ctrl.files)
+        sent = len(ctrl.received)
+        with pytest.raises(UnsupportedCommand, match="RANGE"):
+            dev.patterns.upload("new.pat", pattern)
+        with pytest.raises(UnsupportedCommand, match="RANGE"):
+            dev.patterns.upload("demo_gs16.pat", pattern.to_bytes(), overwrite=True)
+        assert ctrl.files == before and len(ctrl.received) == sent
+
+
+def test_refused_playback_leaves_the_refresh_rate() -> None:
+    ctrl = FakeController(features=None)
+    image = np.zeros((40, 200), dtype=np.uint8)
+    with Device.open(simulate=ctrl) as dev:
+        rate = dev.refresh_rate
+        with pytest.raises(UnsupportedCommand):
+            dev.play_images([image], fps=10, refresh_rate=rate + 100)
+        with pytest.raises(UnsupportedCommand):
+            dev.start_images([image], fps=10, refresh_rate=rate + 100)
+        assert dev.refresh_rate == rate
+
+
+def test_refused_trial_keeps_the_loaded_pattern_checks() -> None:
+    ctrl = FakeController(features=None)
+    with Device.open(simulate=ctrl) as dev:
+        dev.show_pattern("demo_gs16")
+        sent = len(ctrl.received)
+        with pytest.raises(UnsupportedCommand):
+            dev.start_trial("demo_gs2", brightness_range=1)
+        assert len(ctrl.received) == sent
+        # The frame count of the pattern still loaded is still checked locally:
+        # an index beyond it would stop the display with an error glyph.
+        with pytest.raises(ValueError, match="frame index"):
+            dev.show_frame(1000)
+        assert ctrl.state is ArenaState.SHOW_FRAME
+
+
+def test_trial_by_name_with_a_range(dev: Device, ctrl: FakeController) -> None:
+    dev.start_trial("demo_gs2", TrialMode.OPEN_LOOP, frame_rate=5, brightness_range=4)
+    assert (ctrl.state, ctrl.trial_range) == (ArenaState.OPEN_LOOP, 4)
+
+
+def test_old_pattern_on_the_card_needs_a_range() -> None:
+    old = make_test_pattern(2, 10, 3, brightness_range=200)
+    ctrl = FakeController(patterns={"old.pat": old})
+    with Device.open(simulate=ctrl) as dev:
+        info = dev.patterns.info(1)
+        assert info.old_file and info.brightness_range is None
+        with pytest.raises(CommandError, match="stores a duty"):
+            dev.start_trial(1)
+        dev.start_trial(1, brightness_range=2)
+        assert ctrl.state is ArenaState.OPEN_LOOP
+
+
+def test_display_commands_are_not_sent_to_firmware_without_the_range() -> None:
+    ctrl = FakeController(features=None)  # firmware that still reads a duty
+    image = np.zeros((40, 200), dtype=np.uint8)
+    with Device.open(simulate=ctrl) as dev:
+        sent = len(ctrl.received)
+        with pytest.raises(UnsupportedCommand, match="RANGE"):
+            dev.stream_image(image)
+        with pytest.raises(UnsupportedCommand, match="RANGE"):
+            dev.all_on(2)
+        with pytest.raises(UnsupportedCommand, match="RANGE"):
+            dev.start_trial(1, brightness_range=2)
+        with pytest.raises(UnsupportedCommand, match="RANGE"):
+            dev.show_panel_frame(0)
+        with pytest.raises(UnsupportedCommand, match="RANGE"):
+            dev.play_images([image], fps=10)
+        assert len(ctrl.received) == sent
+        dev.all_on()  # no range named: sent as before
+        assert ctrl.state is ArenaState.ALL_ON
 
 
 def test_panel_memory_playback(dev: Device, ctrl: FakeController) -> None:

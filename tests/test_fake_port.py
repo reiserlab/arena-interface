@@ -170,6 +170,145 @@ def test_stream_frame(link: Transport, ctrl: FakeController, gray: GrayLevel) ->
     assert ctrl.state is ArenaState.STREAMING_FRAME
 
 
+RANGE_REFUSED = "range must be 0 to 6 (0 = full, each step half): not sent"
+
+
+def test_all_on_range(link: Transport, ctrl: FakeController) -> None:
+    assert ctrl.all_on_range == 2  # after the controller starts
+    ok(link, m.all_on())
+    assert ctrl.all_on_range == 2
+    ok(link, m.all_on(5))
+    assert ctrl.all_on_range == 5
+    ok(link, m.all_off())
+    ok(link, m.all_on())  # the range is kept
+    assert (ctrl.state, ctrl.all_on_range) == (ArenaState.ALL_ON, 5)
+
+
+def test_all_on_refuses_a_range_above_six(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.all_on(1))
+    reply = link.request(b"\x02\xff\x07", expect=0xFF)
+    assert (reply.status, reply.text) == (1, RANGE_REFUSED)
+    # Nothing is sent: the display and the range stay, and no glyph shows.
+    assert (ctrl.state, ctrl.all_on_range) == (ArenaState.ALL_ON, 1)
+    reply = link.request(b"\x03\xff\x01\x01", expect=0xFF)
+    assert (reply.status, reply.text) == (1, "Expected [01 FF] or [02 FF range]")
+    assert ctrl.state is ArenaState.ALL_ON
+
+
+def test_trial_range(link: Transport, ctrl: FakeController) -> None:
+    ok(link, m.trial_params(3, 1))
+    assert ctrl.trial_range is None  # the ranges stored in the pattern
+    ok(link, m.trial_params(3, 1, brightness_range=0))
+    assert ctrl.trial_range == 0
+    ok(link, m.trial_params(3, 1, brightness_range=6))
+    assert ctrl.trial_range == 6
+    ok(link, m.set_pattern_id(1))  # declares no range
+    assert ctrl.trial_range is None
+
+
+def test_trial_range_parameter_above_seven(
+    link: Transport, ctrl: FakeController
+) -> None:
+    frame = bytes([0x0D, 0x08, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8])
+    reply = link.request(frame, expect=0x08)
+    assert reply.status == 1
+    assert reply.text == "TRIAL_PARAMS: range must be 0 (stored) or 1-7 (range 0-6)"
+    assert ctrl.state is ArenaState.ERROR_DISPLAY
+    assert ctrl.last_error is ErrorCode.BAD_PARAM
+
+
+def test_old_pattern_plays_only_with_a_range() -> None:
+    old = make_test_pattern(2, 10, 4, brightness_range=128)  # stores a duty
+    ctrl = FakeController(patterns={"old.pat": old})
+    with Transport(FakePort(ctrl)) as link:
+        info = m.decode_pattern_info(ok(link, m.get_pattern_info(1)))
+        assert (info.stored_byte, info.old_file) == (128, True)
+        reply = send(link, m.trial_params(3, 1))
+        assert reply.status == 1
+        assert reply.text == (
+            "TRIAL_PARAMS: the pattern stores a duty, not a range (old file): "
+            "rewrite it or name a range"
+        )
+        assert ctrl.last_error is ErrorCode.OLD_PATTERN
+        assert send(link, m.set_pattern_id(1)).text == "SET_PATTERN_ID: load failed"
+        ok(link, m.trial_params(3, 1, brightness_range=3))
+        assert (ctrl.state, ctrl.trial_range) == (ArenaState.SHOW_FRAME, 3)
+        ok(link, m.set_frame_position(2))
+
+
+def test_load_error_of_an_old_pattern_does_not_stick() -> None:
+    old = make_test_pattern(2, 10, 4, brightness_range=128)
+    ctrl = FakeController(patterns={"old.pat": old})
+    with Transport(FakePort(ctrl)) as link:
+        assert "stores a duty" in send(link, m.trial_params(3, 1)).text
+        reply = send(link, m.trial_params(3, 99))  # no such pattern
+        assert reply.text == "TRIAL_PARAMS: load failed"
+        assert ctrl.last_error is ErrorCode.BAD_PARAM
+
+
+def test_another_display_ends_the_trial(link: Transport, ctrl: FakeController) -> None:
+    # A trial owns its end time and its range; all-on is not that trial.
+    ok(link, m.trial_params(2, 1, frame_rate=10, duration=0.05, brightness_range=5))
+    assert ctrl.trial_range == 5
+    ok(link, m.all_on())
+    assert ctrl.trial_range is None
+    time.sleep(0.08)  # past the old trial's end
+    assert ctrl.state is ArenaState.ALL_ON
+    ok(link, m.trial_params(3, 1, brightness_range=1))
+    ok(link, m.stream_frame(bytes(stream_frame_size(20, GrayLevel.GS2))))
+    assert ctrl.trial_range is None
+    ok(link, m.trial_params(3, 1, brightness_range=1))
+    ok(link, m.display_psram_index(0, 0))
+    assert ctrl.trial_range is None
+
+
+def test_firmware_without_the_range_reads_a_duty() -> None:
+    old = make_test_pattern(2, 10, 4, brightness_range=128)
+    ctrl = FakeController(patterns={"old.pat": old}, features=None)
+    with Transport(FakePort(ctrl)) as link:
+        info_payload = ok(link, m.get_pattern_info(1))
+        assert len(info_payload) == 12  # no flags byte
+        info = m.decode_pattern_info(info_payload)
+        assert (info.stored_byte, info.old_file) == (128, True)
+        ok(link, m.trial_params(3, 1))  # the duty plays
+        assert ctrl.state is ArenaState.SHOW_FRAME
+        frame = bytearray(stream_frame_size(20, GrayLevel.GS2))
+        frame[-1] = 200
+        ok(link, m.stream_frame(bytes(frame)))
+        assert link.request(b"\x03\x3a\x04\x00", expect=0x3A).ok
+
+
+def test_panel_memory_frame_takes_a_range(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.display_psram_index(4, 6))
+    assert ctrl.state is ArenaState.PSRAM_PLAY
+    ok(link, m.all_off())
+    reply = link.request(b"\x03\x3a\x04\x00", expect=0x3A)  # the retired form
+    assert reply.text == "DISPLAY_PSRAM needs index(2) range(1)"
+    assert ctrl.last_error is ErrorCode.BAD_PAYLOAD_LEN
+    reply = link.request(b"\x04\x3a\x04\x00\x07", expect=0x3A)
+    assert reply.text == RANGE_REFUSED
+    assert ctrl.last_error is ErrorCode.BAD_PARAM
+
+
+@pytest.mark.parametrize("gray", [GrayLevel.GS2, GrayLevel.GS16])
+def test_stream_frame_with_a_duty_is_not_taken(
+    link: Transport, ctrl: FakeController, gray: GrayLevel
+) -> None:
+    ok(link, m.all_on())
+    payload = bytearray(stream_frame_size(20, gray))
+    payload[-1] = 7  # the last byte of the last panel block
+    reply = send(link, m.stream_frame(bytes(payload)))
+    assert (reply.status, reply.text) == (1, RANGE_REFUSED)
+    assert ctrl.state is ArenaState.ALL_ON  # the display stays as it was
+    payload[-1] = 6
+    ok(link, m.stream_frame(bytes(payload)))
+    assert ctrl.state is ArenaState.STREAMING_FRAME
+
+
 def test_stream_frame_wrong_size(link: Transport, ctrl: FakeController) -> None:
     ok(link, m.all_on())
     reply = send(link, m.stream_frame(bytes(100)))
@@ -216,7 +355,7 @@ def test_list_and_info(link: Transport) -> None:
         2,
         10,
     )
-    assert info.duty_cycle == 0x80
+    assert (info.stored_byte, info.old_file, info.brightness_range) == (2, False, 2)
 
 
 def test_download_requires_all_off(link: Transport) -> None:

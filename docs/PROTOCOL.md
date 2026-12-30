@@ -135,15 +135,15 @@ success payload; on failure the payload is an ASCII message unless noted.
 
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
-| 00 | ALL_OFF | `01 00` | "All-Off Received" | Always accepted. Clears per-trial duty. |
-| FF | ALL_ON | `01 FF` | "All-On Received" | Refused during SD transfer. GS16, all pixels max. |
+| 00 | ALL_OFF | `01 00` | "All-Off Received" | Always accepted. Clears the per-trial range. |
+| FF | ALL_ON | `01 FF` or `02 FF range:u8` | "All-On Received" | Refused during SD transfer. GS16, all pixels max, at the all-on range (2 after a start). `range` 0–6 sets that range first (feature bit 14); above 6 → status 1 "range must be 0 to 6 (0 = full, each step half): not sent", nothing is sent, the display stays, no glyph. Another length → status 1 "Expected [01 FF] or [02 FF range]". |
 | 30 | STOP_DISPLAY | `01 30` | "Display has been stopped" | Same effect as ALL_OFF. |
-| 08 | TRIAL_PARAMS | `0C 08 mode pat:u16 rate:i16 init:u16 gain:i16 dur:u16` (+ `duty:u8` → `0D`) | empty | Start mode 2/3/4 with 1-based SD pattern. `rate` Hz (mode 2; negative = reverse). `init` 0-based start frame (taken modulo frame count). `gain` = 10× fps/V (mode 4). `dur` in 10 ms ticks, 0 = run until stopped. `duty` 0 = pattern's stored duty, 1–255 = override for this trial. Errors: < 11 params, mode ∉ {2,3,4}, or pattern load failure → **error glyph** + status 1. Refused during SD transfer. |
-| 03 | SET_PATTERN_ID | `03 03 id:u16` | `id:u16` (echo) | Open pattern in SHOW_FRAME at frame 0, no auto-advance, stored duty. Load failure → error glyph + status 1. |
+| 08 | TRIAL_PARAMS | `0C 08 mode pat:u16 rate:i16 init:u16 gain:i16 dur:u16` (+ `range:u8` → `0D`) | empty | Start mode 2/3/4 with 1-based SD pattern. `rate` Hz (mode 2; negative = reverse). `init` 0-based start frame (taken modulo frame count). `gain` = 10× fps/V (mode 4). `dur` in 10 ms ticks, 0 = run until stopped. `range` (parameter 11, feature bit 14) 0 or absent = the ranges stored in the pattern, 1–7 = range 0–6 for this trial; above 7 → glyph CE 03 + status 1 "TRIAL_PARAMS: range must be 0 (stored) or 1-7 (range 0-6)". A pattern that stores a duty (an old file, a block byte above 6) plays only with a range: otherwise glyph CE 12 + status 1 "TRIAL_PARAMS: the pattern stores a duty, not a range (old file): rewrite it or name a range". Errors: < 11 params, mode ∉ {2,3,4}, or pattern load failure → **error glyph** + status 1. Refused during SD transfer. |
+| 03 | SET_PATTERN_ID | `03 03 id:u16` | `id:u16` (echo) | Open pattern in SHOW_FRAME at frame 0, no auto-advance, stored ranges (an old file that stores a duty fails to load, CE 12). Load failure → error glyph + status 1. |
 | 70 | SET_FRAME_POSITION | `03 70 index:u16` | empty | Show 0-based frame of the open pattern; switches state to SHOW_FRAME. Errors (no pattern open, index ≥ frame count, SD read failure) → **error glyph** + status 1. |
 | 72 | GET_FRAME_POSITION | `01 72` | `index:u16, frame_count:u16` | 0/0 when no pattern is open. |
-| 32 | STREAM_FRAME | `32 len:u16 payload` | empty (echo 0x32) | Payload = 4-byte prefix (`'F','R', frame_index:u16`) + one block per panel, row-major. Size must be exactly the GS2 or GS16 stream size for this arena; otherwise device goes to ALL_OFF and replies status 1 "Bad stream-frame size". Enters STREAMING_FRAME. |
-| 3A | DISPLAY_PSRAM_INDEX | `03 3A index:u16` | empty | Panels show their locally stored PSRAM frame `index`. Too short → error glyph. |
+| 32 | STREAM_FRAME | `32 len:u16 payload` | empty (echo 0x32) | Payload = 4-byte prefix (`'F','R', frame_index:u16`) + one block per panel, row-major. Size must be exactly the GS2 or GS16 stream size for this arena; otherwise device goes to ALL_OFF and replies status 1 "Bad stream-frame size". The last byte of every block must be a range 0–6: otherwise status 1 with the range text of ALL_ON, the frame is not taken and the display stays as it is. Enters STREAMING_FRAME. |
+| 3A | DISPLAY_PSRAM_INDEX | `04 3A index:u16 range:u8` | empty | Panels show their locally stored PSRAM frame `index` at `range` 0–6 (feature bits 5 and 14). Another length → glyph CE 02 + status 1 "DISPLAY_PSRAM needs index(2) range(1)"; `range` above 6 → glyph CE 03 + the range text of ALL_ON. |
 | 3B | PSRAM_PLAY | `07 3B start:u16 count:u16 fps:u16` | empty | Auto-advance PSRAM frames `[start, start+count)` at `fps`. `count` 0 is treated as 1. |
 | 16 | SET_REFRESH_RATE | `03 16 hz:u16` | empty | Panel re-transmit rate. `hz` 0 is accepted but ignored. Once set, it overrides the per-grayscale defaults until reboot. |
 | 17 | GET_REFRESH_RATE | `01 17` | `hz:u16` | |
@@ -165,7 +165,7 @@ index space**.
 |---|---|---|---|---|
 | 80 | GET_FILE_COUNT | `01 80` | `count:u16` | |
 | 82 | GET_PATTERN_FILENAME | `03 82 idx:u16` | `name_len:u8, name` | Status 1 "Index out of range". |
-| 88 | GET_PATTERN_INFO | `03 88 idx:u16` | `frame_count:u16, gs:u8, rows:u8, cols:u8, arena_id:u8, observer_id:u8, file_size:u32, duty_cycle:u8` (12 B) | `gs` 1 = GS2, 2 = GS16. `duty_cycle` = frame 0 / panel 0. Allowed while displaying. Failure status = CE code. |
+| 88 | GET_PATTERN_INFO | `03 88 idx:u16` | `frame_count:u16, gs:u8, rows:u8, cols:u8, arena_id:u8, observer_id:u8, file_size:u32, stored:u8, flags:u8` (13 B) | `gs` 1 = GS2, 2 = GS16. `stored` = last byte of frame 0 / panel 0: the brightness range of the file. `flags` bit 0 = old file (`stored` is above 6, a duty). Firmware without feature bit 14 sends 12 bytes (no `flags`). Allowed while displaying. Failure status = CE code. |
 | 83 | SET_PATTERN_FILENAME | `83 idx:u16 name_len:u8 name` | `new_idx:u16` | Rename; idx 0 promotes `pattern.temp`. `name_len` 1–63. Refused during SD transfer. Failure status = CE code. |
 | 84 | GET_PATTERN_FILE | `03 84 idx:u16` | `size:u64`, then `size` raw bytes | Requires ALL_OFF. See [bulk data](#device-host-bulk-data). |
 | 85 | SET_PATTERN_FILE | `85 idx:u16 size:u64 data` | empty, sent **after** all data is received | idx 0 writes `pattern.temp`, idx ≥ 1 overwrites that pattern. Requires ALL_OFF. `size` 0 → immediate status 1. On any other rejection the device still **reads and discards all `size` bytes** before replying. Idle timeout 30 s. |
@@ -288,7 +288,7 @@ Patterns on the SD card (and uploaded with 0x85) use the G6 v2 format. The
 layout below is what the firmware validates (`SdManager.cpp:validateHeader`,
 `readFrame`) and what `reference/js/pat-encoder.js` / `pat-parser.js` write and
 read. The firmware passes panel blocks to the panels unchanged, apart from the
-display-mode bits and an optional per-trial duty override.
+display-mode bits and an optional per-trial range.
 
 ### Header (18 bytes)
 
@@ -332,14 +332,19 @@ A **stream frame** payload (0x32) is exactly one frame without its trailer.
 | 0 | header: bits 6–0 = protocol version 1, bit 7 = even parity | same |
 | 1 | display opcode `0x10` (written as oneshot) | `0x30` |
 | 2… | 50 bytes, 1 bit/pixel, MSB first | 200 bytes, 4 bits/pixel, even pixel in high nibble |
-| last | `duty_cycle` (brightness 0–255; 0 = off) | same |
+| last | brightness range 0–6 (0 = full, each step halves it) | same |
 
 - **Parity:** bit 7 of byte 0 is chosen so the number of 1 bits in
   {byte 0 bits 6–0, all following bytes} is even (`G6PanelProtocol.h:stamp_header_parity`).
 - **Opcode:** the low 2 bits (display mode) are rewritten by the firmware at
   display time from SET_PANEL_DISPLAY_MODE, so the file value does not matter.
-- **Duty:** the JS encoder writes 128 by default. A trial's `duty` parameter
-  (0x08) overrides it at display time.
+- **Range:** the last byte is a brightness range, 0 (full) to 6 (1/64); the
+  controller never sends a larger value to a panel. A trial's `range`
+  parameter (0x08) replaces it at display time. Files written before the
+  range store a duty (1–255) there; the controller refuses them (CE 12)
+  unless the trial names a range. The JS encoder in
+  `webDisplayTools` (`js/pat-encoder.js`, branch `claude/bringup-lab391`,
+  2026-12-30) still writes 128 by default, which makes an old file.
 - **Pixel order:** row-major, **starting at the top row of the panel**:
   `pixel = row_from_top × 20 + col`, col 0 = left. This is what the panel
   firmware does (`reference/panel/message.cpp:to_pattern_gray_2/16` unpacks
@@ -415,6 +420,7 @@ changes) with no gaps.
 | 9 | `CE_MANIFEST_WRITE_ERROR` | Manifest update failed |
 | 10 | `CE_DISPLAY_ACTIVE` | Command needs ALL_OFF |
 | 11 | `CE_SD_FORMAT_ERROR` | Purge (format) failed |
+| 12 | `CE_OLD_PATTERN` | (glyph code; the reply is status 1) A frame of a pattern file holds a duty, not a brightness range |
 
 Codes 2–11 appear as reply statuses only from the SD handlers (0x83, 0x86,
 0x88, 0x8F) and from `CE_DISPLAY_ACTIVE` guards. Display-start failures
@@ -428,9 +434,18 @@ These failures put the arena into `ERROR_DISPLAY` ("CE NN" on every panel)
 for 750 ms, then `ALL_OFF`, **stopping whatever was being displayed**:
 unknown opcodes; TRIAL_PARAMS too short / bad mode / load failure;
 SET_PATTERN_ID load failure; SET_FRAME_POSITION with no pattern, index out of
-range, or read failure; DISPLAY_PSRAM_INDEX / PSRAM_PLAY too short. The
-library should validate arguments locally so that these are not triggered by
-host bugs.
+range, or read failure; DISPLAY_PSRAM_INDEX / PSRAM_PLAY too short. With
+the range (feature bit 14) also: TRIAL_PARAMS parameter 11 above 7 (CE 03); a
+frame of an old pattern file loaded without a per-trial range (CE 12, see
+below); DISPLAY_PSRAM_INDEX with another length (CE 02) or a range above 6
+(CE 03). A range above 6 in ALL_ON or STREAM_FRAME is refused with status 1
+and **no** glyph: the display stays as it is. The library should validate
+arguments locally so that these are not triggered by host bugs.
+
+`CE 12` (`CE_OLD_PATTERN`): a frame holds a block whose last byte is above the
+largest range, so the file was written for the retired duty byte. The check
+is made on each frame as it is loaded, so a duty in a later frame ends a
+running trial at that frame.
 
 ### Malformed input
 
@@ -553,7 +568,7 @@ Firmware and JS disagree in the places below. The library follows the firmware.
 | SET_AO_LUT (0xA2), SET_PATTERN_ID (0x03), PSRAM (0x3A/0x3B) | Implemented | Not encoded | Implement. |
 | GET_AO_VOLTAGE meaning | DAC hardware readback (quantized) | "last commanded level" | Document as readback. |
 | GET_ANALOG_IN length | 4 bytes | Optional 5th flags byte | Decode 4 bytes; tolerate a longer payload. |
-| GET_PATTERN_INFO byte 11 | `duty_cycle` | `stretch` | Name it `duty_cycle`. |
+| GET_PATTERN_INFO byte 11 | The stored brightness range (a duty in an old file) | `stretch` / `dutyCycle` | Name it `stored_byte`; `brightness_range` is None for an old file. |
 | GET_HEALTH size/version | ver 5, 114 bytes (code); header comment still says ver 1 / 66 B | Decodes 55 B base + tails up to v5 | Decode by length like the JS, documenting v5. |
 | GET_CRASHREPORT gate | flags bit 3 | One comment says bit 2, another bit 3 | Bit 3. |
 | SET_SD_DIAG gate | flags bit 6 | Comment says bit 5 | Bit 6. |

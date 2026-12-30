@@ -25,6 +25,7 @@ from .protocol import (
     MAX_AO_MV,
     MAX_PATTERN_NAME,
     MAX_TELEMETRY_BYTES,
+    RANGE_MAX,
     AoLutMode,
     AoMode,
     ArenaState,
@@ -140,9 +141,24 @@ def all_off() -> Request:
     return _cmd(Opcode.ALL_OFF)
 
 
-def all_on() -> Request:
-    """Light every pixel at full brightness (ALL_ON)."""
-    return _cmd(Opcode.ALL_ON)
+def _range(value: int, name: str = "brightness_range") -> int:
+    return _int(value, name, 0, RANGE_MAX)
+
+
+def all_on(brightness_range: int | None = None) -> Request:
+    """Light every pixel (ALL_ON).
+
+    Args:
+        brightness_range: Brightness range 0-6 (0 = full brightness, each step
+            halves it). The controller keeps it as its all-on range. None
+            leaves that range as it is (2, one quarter, after the controller
+            starts).
+    """
+    if brightness_range is None:
+        return _cmd(Opcode.ALL_ON)
+    return _cmd(
+        Opcode.ALL_ON, bytes([_range(brightness_range)]), requires=Feature.RANGE
+    )
 
 
 def stop_display() -> Request:
@@ -163,7 +179,7 @@ def trial_params(
     initial_frame: int = 0,
     gain: int = 0,
     duration: float = 0.0,
-    duty_cycle: int | None = None,
+    brightness_range: int | None = None,
 ) -> Request:
     """Start a trial from an SD-card pattern (TRIAL_PARAMS).
 
@@ -175,8 +191,10 @@ def trial_params(
         gain: Closed-loop gain, in tenths of frames per second per volt.
         duration: Seconds until the controller stops the trial by itself
             (0 = run until stopped). Resolution 10 ms, maximum 655.35 s.
-        duty_cycle: Brightness 1-255 for every frame of this trial, or None
-            to use the brightness stored in the pattern.
+        brightness_range: Brightness range 0-6 (0 = full brightness, each
+            step halves it) for every frame of this trial, or None to use the
+            ranges stored in the pattern. On the wire, parameter 11 is the
+            range plus one (0 = the stored ranges).
 
     Returns:
         The request.
@@ -193,9 +211,10 @@ def trial_params(
         + _i16(gain, "gain")
         + _u16(ticks, "duration (in 10 ms ticks)")
     )
-    if duty_cycle is not None:
-        params += _u8(duty_cycle, "duty_cycle", 1)
-    return _cmd(Opcode.TRIAL_PARAMS, params)
+    if brightness_range is None:
+        return _cmd(Opcode.TRIAL_PARAMS, params)
+    params += bytes([_range(brightness_range) + 1])
+    return _cmd(Opcode.TRIAL_PARAMS, params, requires=Feature.RANGE)
 
 
 def set_pattern_id(pattern_id: int) -> Request:
@@ -216,14 +235,27 @@ def get_frame_position() -> Request:
 def stream_frame(payload: bytes) -> Request:
     """Display a host-supplied frame payload (STREAM_FRAME).
 
-    The payload size must match the arena; the caller checks it.
+    The payload size must match the arena; the caller checks it. The last
+    byte of every panel block is a brightness range, which only firmware with
+    the RANGE feature reads as one.
     """
-    return Request(Opcode.STREAM_FRAME, encode_stream(payload))
+    return Request(Opcode.STREAM_FRAME, encode_stream(payload), requires=Feature.RANGE)
 
 
-def display_psram_index(index: int) -> Request:
-    """Show a frame stored in the panels' own memory (DISPLAY_PSRAM_INDEX)."""
-    return _cmd(Opcode.DISPLAY_PSRAM_INDEX, _u16(index, "index"))
+def display_psram_index(index: int, brightness_range: int) -> Request:
+    """Show a frame stored in the panels' own memory (DISPLAY_PSRAM_INDEX).
+
+    Args:
+        index: Frame number in the panels' memory.
+        brightness_range: Brightness range 0-6 (0 = full brightness, each step
+            halves it).
+    """
+    params = _u16(index, "index") + bytes([_range(brightness_range)])
+    return _cmd(
+        Opcode.DISPLAY_PSRAM_INDEX,
+        params,
+        requires=Feature.PSRAM_RANGE | Feature.RANGE,
+    )
 
 
 def psram_play(start: int, count: int, fps: int) -> Request:
@@ -328,7 +360,9 @@ def set_pattern_file(pattern_id: int, data: bytes) -> Request:
 
     Args:
         pattern_id: Pattern to overwrite (1-based), or 0 for ``pattern.temp``.
-        data: Complete ``.pat`` file contents.
+        data: Complete ``.pat`` file contents. The file stores brightness
+            ranges, which firmware without the RANGE feature would play as
+            duties, so the upload needs that feature.
     """
     data = bytes(data)
     if not 0 < len(data) < 2**32:
@@ -344,6 +378,7 @@ def set_pattern_file(pattern_id: int, data: bytes) -> Request:
         timeout=SD_TIMEOUT,
         exchange=Exchange.BULK_WRITE,
         data=data,
+        requires=Feature.RANGE,
     )
 
 
@@ -709,7 +744,11 @@ class PatternInfo:
         arena_id: Arena id stored in the header (host metadata).
         observer_id: Observer id stored in the header (host metadata).
         file_size: File size in bytes.
-        duty_cycle: Brightness byte of frame 0, panel 0.
+        stored_byte: Last byte of frame 0, panel 0: the brightness range the
+            file stores, or a duty in an old file.
+        old_file: The file was written before the brightness range: it stores
+            a duty (a byte above 6). The controller plays it only in a trial
+            that names a range.
     """
 
     frame_count: int
@@ -719,22 +758,36 @@ class PatternInfo:
     arena_id: int
     observer_id: int
     file_size: int
-    duty_cycle: int
+    stored_byte: int
+    old_file: bool
+
+    @property
+    def brightness_range(self) -> int | None:
+        """Brightness range (0-6) stored in the file, or None for an old file."""
+        return None if self.old_file else self.stored_byte
 
 
 def decode_pattern_info(payload: bytes) -> PatternInfo:
-    """Decode a GET_PATTERN_INFO reply."""
+    """Decode a GET_PATTERN_INFO reply.
+
+    The reply ends with a flags byte (bit 0: old file). Without it the stored
+    byte decides: above the largest range it is a duty.
+    """
     c = _Cursor(payload, "pattern info")
     frame_count, gs = c.u16(), c.u8()
+    rows, cols, arena_id, observer_id = c.u8(), c.u8(), c.u8(), c.u8()
+    file_size, stored = c.u32(), c.u8()
+    old_file = bool(c.u8() & 0x01) if c.remaining else stored > RANGE_MAX
     return PatternInfo(
         frame_count=frame_count,
         gray_level=GrayLevel.GS16 if gs == 2 else GrayLevel.GS2,
-        rows=c.u8(),
-        cols=c.u8(),
-        arena_id=c.u8(),
-        observer_id=c.u8(),
-        file_size=c.u32(),
-        duty_cycle=c.u8(),
+        rows=rows,
+        cols=cols,
+        arena_id=arena_id,
+        observer_id=observer_id,
+        file_size=file_size,
+        stored_byte=stored,
+        old_file=old_file,
     )
 
 

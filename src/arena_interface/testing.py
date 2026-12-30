@@ -44,6 +44,7 @@ from .messages import Requirement
 from .protocol import (
     DURATION_TICK_S,
     FRAME_PREFIX_SIZE,
+    RANGE_MAX,
     ArenaState,
     Capability,
     ErrorCode,
@@ -58,6 +59,10 @@ from .protocol import (
 __all__ = ["FakeController", "FakePort", "make_test_pattern"]
 
 _HEADER_SIZE = 18
+#: All-on range after the controller starts (constants.h all_on_range_default).
+_ALL_ON_RANGE_AT_BOOT = 2
+#: Reply text when a range is above the largest one (kRangeRefusedText).
+_RANGE_REFUSED = "range must be 0 to 6 (0 = full, each step half): not sent"
 _FOOTER_SIZE = 32
 _MAX_PATTERNS = 256
 _ERROR_HOLD_S = 0.750
@@ -76,7 +81,7 @@ _DEFAULT_CAPS = (
     | Capability.HEALTH
 )
 #: Feature bits (GET_CONTROLLER_INFO) of the commands this simulation implements.
-_DEFAULT_FEATURES = Feature(0)
+_DEFAULT_FEATURES = Feature.PSRAM_RANGE | Feature.RANGE
 #: Fewest bytes of the feature list in the GET_CONTROLLER_INFO reply (more are
 #: sent when a higher bit is set).
 _FEATURE_BYTES = 4
@@ -99,7 +104,7 @@ _GATES: dict[int, Requirement] = {
 # -- test pattern builder ----------------------------------------------------
 
 
-def _panel_block(gray_level: GrayLevel, value: int, duty_cycle: int) -> bytes:
+def _panel_block(gray_level: GrayLevel, value: int, last_byte: int) -> bytes:
     """One panel block with every pixel at ``value`` and a valid parity bit."""
     if gray_level == GrayLevel.GS16:
         pixels = bytes([(value & 0x0F) * 0x11]) * 200
@@ -107,7 +112,7 @@ def _panel_block(gray_level: GrayLevel, value: int, duty_cycle: int) -> bytes:
     else:
         pixels = (b"\xff" if value else b"\x00") * 50
         opcode = 0x10
-    body = bytes([opcode]) + pixels + bytes([duty_cycle])
+    body = bytes([opcode]) + pixels + bytes([last_byte])
     ones = 1 + sum(bin(b).count("1") for b in body)  # version bits 0x01
     return bytes([0x01 | ((ones & 1) << 7)]) + body
 
@@ -118,7 +123,7 @@ def make_test_pattern(
     frame_count: int = 4,
     gray_level: GrayLevel = GrayLevel.GS16,
     *,
-    duty_cycle: int = 0x80,
+    brightness_range: int = 2,
     arena_id: int = 0,
 ) -> bytes:
     """Build a valid ``.pat`` file whose panels light up uniformly.
@@ -131,7 +136,8 @@ def make_test_pattern(
         cols: Panel columns.
         frame_count: Number of frames (at least 1).
         gray_level: GS2 or GS16.
-        duty_cycle: Brightness byte of every panel block.
+        brightness_range: Last byte of every panel block: a brightness range
+            0-6. A larger value makes an old file, one that stores a duty.
         arena_id: 6-bit arena id for the header.
 
     Returns:
@@ -155,7 +161,7 @@ def make_test_pattern(
     for f in range(frame_count):
         frame = bytearray(b"FR" + struct.pack("<H", f))
         for p in range(panels):
-            frame += _panel_block(gray_level, (f + p) % levels, duty_cycle)
+            frame += _panel_block(gray_level, (f + p) % levels, brightness_range)
         out += frame + struct.pack("<H", crc16_ccitt_false(bytes(frame)))
     return bytes(out)
 
@@ -202,7 +208,11 @@ class FakeController:
         features: GET_CONTROLLER_INFO feature list (gating as above). The
             default is the set of features this simulation implements. None
             simulates firmware older than the feature list: the reply ends
-            after the MAC address.
+            after the MAC address. Without ``Feature.RANGE`` the controller
+            reads the last byte of a panel block as a duty, as firmware
+            before the brightness range did: any value is taken, ALL_ON has
+            no range, DISPLAY_PSRAM_INDEX takes the index alone and
+            GET_PATTERN_INFO sends 12 bytes.
         mac: Controller MAC address bytes.
         git_sha: Reported firmware commit.
         branch: Reported firmware branch.
@@ -278,6 +288,26 @@ class FakeController:
             return self._state
 
     @property
+    def all_on_range(self) -> int:
+        """Brightness range ALL_ON uses (2 after a start, then the last one set)."""
+        return self._all_on_range
+
+    @property
+    def trial_range(self) -> int | None:
+        """Brightness range of the running trial; None = the pattern's own."""
+        return self._trial_range - 1 if self._trial_range else None
+
+    @property
+    def _range_rules(self) -> bool:
+        """The build reads a brightness byte as a range 0-6 (else as a duty)."""
+        return Feature.RANGE in self.features
+
+    @property
+    def last_error(self) -> ErrorCode | None:
+        """Code of the last error glyph shown since the start, if any."""
+        return ErrorCode(self._last_error) if self._last_error else None
+
+    @property
     def pattern_names(self) -> list[str]:
         """Pattern file names in index order (index = position + 1)."""
         return sorted(n for n in self.files if n.lower().endswith(".pat"))
@@ -308,7 +338,10 @@ class FakeController:
         self._trial_start = now
         self._trial_start_frame = 0
         self._trial_end: float | None = None
-        self._trial_duty = 0
+        self._trial_range = 0  # TRIAL_PARAMS parameter 11: 0 = stored, 1-7
+        self._all_on_range = _ALL_ON_RANGE_AT_BOOT
+        self._last_load_error = 0
+        self._last_error = 0
         self._error_until = 0.0
         self._refresh_hz = self._default_refresh(GrayLevel.GS16)
         self._refresh_explicit = False
@@ -409,15 +442,25 @@ class FakeController:
             self._state = state
             self._record_state(2, int(state), arg)
 
-    def _enter_all_off(self) -> None:
-        self._set_state(ArenaState.ALL_OFF, self._pattern_id)
-        self._trial_duty = 0
+    def _end_trial(self) -> None:
+        """Drop what a trial owns: its end time and its per-trial range.
+
+        Every display that is not that trial ends it (all-off, Stop, all-on,
+        a streamed frame, a PSRAM frame, the error glyph), as the firmware's
+        endTrial() does.
+        """
+        self._trial_range = 0
         self._trial_end = None
 
+    def _enter_all_off(self) -> None:
+        self._set_state(ArenaState.ALL_OFF, self._pattern_id)
+        self._end_trial()
+
     def _show_error(self, code: int) -> None:
+        self._end_trial()
         self._state = ArenaState.ERROR_DISPLAY
+        self._last_error = int(code)
         self._error_until = time.monotonic() + _ERROR_HOLD_S
-        self._trial_end = None
         self._record_state(3, code, 0)
 
     def _validate_header(self, data: bytes, *, for_arena: bool) -> int:
@@ -479,6 +522,14 @@ class FakeController:
             or crc16_ccitt_false(frame[:-2]) != struct.unpack("<H", frame[-2:])[0]
         ):
             err = ErrorCode.FRAME_CRC
+        if not err and self._range_rules and not self._trial_range:
+            # Without a per-trial range the stored bytes are sent: a byte above
+            # the largest range is a duty, from a file older than the range.
+            block = self._open.block_size
+            last_bytes = frame[FRAME_PREFIX_SIZE + block - 1 : -2 : block]
+            if max(last_bytes) > RANGE_MAX:
+                err = ErrorCode.OLD_PATTERN
+        self._last_load_error = err
         if err:
             self._show_error(err)
             return False
@@ -503,6 +554,7 @@ class FakeController:
         self, state: ArenaState, pattern_id: int, rate: int, init: int, ticks: int
     ) -> bool:
         err = self._open_pattern(pattern_id)
+        self._last_load_error = err
         self._record_state(7, err, pattern_id)
         if err:
             self._show_error(err)
@@ -628,6 +680,12 @@ class FakeController:
         if gray is None:
             self._enter_all_off()
             return _resp(Opcode.STREAM_FRAME, 1, "Bad stream-frame size")
+        block = panel_block_size(gray)
+        last_bytes = payload[FRAME_PREFIX_SIZE + block - 1 :: block]
+        if self._range_rules and max(last_bytes) > RANGE_MAX:
+            # The frame is not taken and the display stays as it is.
+            return _resp(Opcode.STREAM_FRAME, 1, _RANGE_REFUSED)
+        self._end_trial()
         if not self._refresh_explicit:
             self._refresh_hz = self._default_refresh(gray)
         self._set_state(ArenaState.STREAMING_FRAME)
@@ -681,6 +739,14 @@ class FakeController:
         return _resp(Opcode.ALL_OFF, 0, "All-Off Received")
 
     def _all_on(self, p: bytes) -> bytes:
+        if self._range_rules:
+            if len(p) > 1:
+                return _resp(Opcode.ALL_ON, 1, "Expected [01 FF] or [02 FF range]")
+            if p:
+                if p[0] > RANGE_MAX:
+                    return _resp(Opcode.ALL_ON, 1, _RANGE_REFUSED)
+                self._all_on_range = p[0]
+        self._end_trial()
         if not self._refresh_explicit:
             self._refresh_hz = self._default_refresh(GrayLevel.GS16)
         self._set_state(ArenaState.ALL_ON)
@@ -714,10 +780,23 @@ class FakeController:
         if mode not in states:
             self._show_error(ErrorCode.BAD_PARAM)
             return _resp(op, 1, "TRIAL_PARAMS: mode must be 2/3/4")
-        self._trial_duty = p[11] if len(p) >= 12 else 0
+        range_param = p[11] if len(p) >= 12 else 0
+        if self._range_rules and range_param > RANGE_MAX + 1:
+            self._show_error(ErrorCode.BAD_PARAM)
+            return _resp(
+                op, 1, "TRIAL_PARAMS: range must be 0 (stored) or 1-7 (range 0-6)"
+            )
+        self._trial_range = range_param
         if self._enter_pattern_mode(states[mode], pattern_id, rate, init, ticks):
             return _resp(op)
-        self._trial_duty = 0
+        self._trial_range = 0
+        if self._last_load_error == ErrorCode.OLD_PATTERN:
+            return _resp(
+                op,
+                1,
+                "TRIAL_PARAMS: the pattern stores a duty, not a range (old file): "
+                "rewrite it or name a range",
+            )
         return _resp(op, 1, "TRIAL_PARAMS: load failed")
 
     def _set_pattern_id(self, p: bytes) -> bytes:
@@ -725,7 +804,7 @@ class FakeController:
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 03 id_lo id_hi]")
         pattern_id = struct.unpack("<H", p)[0]
-        self._trial_duty = 0
+        self._trial_range = 0
         if not self._enter_pattern_mode(ArenaState.SHOW_FRAME, pattern_id, 0, 0, 0):
             return _resp(op, 1, "SET_PATTERN_ID: load failed")
         return _resp(op, 0, p)
@@ -759,9 +838,19 @@ class FakeController:
         )
 
     def _psram_index(self, p: bytes) -> bytes:
-        if len(p) < 2:
+        if not self._range_rules:
+            if len(p) < 2:
+                self._show_error(ErrorCode.BAD_PAYLOAD_LEN)
+                return _resp(Opcode.DISPLAY_PSRAM_INDEX, 1, "DISPLAY_PSRAM too short")
+        elif len(p) != 3:
             self._show_error(ErrorCode.BAD_PAYLOAD_LEN)
-            return _resp(Opcode.DISPLAY_PSRAM_INDEX, 1, "DISPLAY_PSRAM too short")
+            return _resp(
+                Opcode.DISPLAY_PSRAM_INDEX, 1, "DISPLAY_PSRAM needs index(2) range(1)"
+            )
+        elif p[2] > RANGE_MAX:
+            self._show_error(ErrorCode.BAD_PARAM)
+            return _resp(Opcode.DISPLAY_PSRAM_INDEX, 1, _RANGE_REFUSED)
+        self._end_trial()
         self._set_state(ArenaState.PSRAM_PLAY)
         return _resp(Opcode.DISPLAY_PSRAM_INDEX)
 
@@ -838,14 +927,15 @@ class FakeController:
         data = self.files[names[idx - 1]]
         err = self._validate_header(data, for_arena=False)
         gray = GrayLevel.GS16 if len(data) > 10 and data[10] == 2 else GrayLevel.GS2
-        duty_offset = _HEADER_SIZE + FRAME_PREFIX_SIZE + panel_block_size(gray) - 1
-        if not err and len(data) <= duty_offset:
+        stored_offset = _HEADER_SIZE + FRAME_PREFIX_SIZE + panel_block_size(gray) - 1
+        if not err and len(data) <= stored_offset:
             err = ErrorCode.SD_FILE_ERROR
         if err:
             return _resp(op, err, "pattern info read failed")
         arena_id = ((data[4] & 0x0F) << 2) | (data[5] >> 6)
+        stored = data[stored_offset]
         payload = struct.pack(
-            "<HBBBBBIB",
+            "<HBBBBBIBB",
             struct.unpack_from("<H", data, 6)[0],
             data[10],
             data[8],
@@ -853,8 +943,11 @@ class FakeController:
             arena_id,
             data[5] & 0x3F,
             len(data),
-            data[duty_offset],
+            stored,
+            1 if stored > RANGE_MAX else 0,  # flags, bit 0: an old file (a duty)
         )
+        if not self._range_rules:
+            payload = payload[:-1]  # firmware before the range: no flags byte
         return _resp(op, 0, payload)
 
     def _rename(self, p: bytes) -> bytes:

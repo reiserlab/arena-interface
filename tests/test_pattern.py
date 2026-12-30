@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -15,8 +16,10 @@ from arena_interface import (
     Pattern,
     ProtocolError,
 )
-from arena_interface.protocol import ArenaState
-from arena_interface.testing import FakeController
+from arena_interface._crc import crc16_ccitt_false
+from arena_interface.pattern import stored_brightness_bytes
+from arena_interface.protocol import ArenaState, panel_block_size
+from arena_interface.testing import FakeController, make_test_pattern
 
 DATA = Path(__file__).parent / "data"
 
@@ -38,7 +41,7 @@ def test_matches_js_gs16() -> None:
         frames,
         arena=Arena.preset("G6_2x10"),
         origin="lower",
-        duty_cycle=[128, 200, 50],
+        brightness_range=[2, 6, 0],
     )
     assert p.to_bytes() == (DATA / "js_gs16_2x10.pat").read_bytes()
 
@@ -51,7 +54,7 @@ def test_matches_js_gs2() -> None:
         gray_level=GrayLevel.GS2,
         arena=Arena.preset("G6_2x10"),
         origin="lower",
-        duty_cycle=[255, 1],
+        brightness_range=[0, 6],
     )
     assert p.to_bytes() == (DATA / "js_gs2_2x10.pat").read_bytes()
 
@@ -75,7 +78,7 @@ def test_from_bytes_recovers_pixels_and_metadata() -> None:
     p = Pattern.from_bytes((DATA / "js_gs16_2x10.pat").read_bytes())
     assert p.frame_count == 3
     assert p.arena.name == "G6_2x10"
-    assert p.duty_cycles == (128, 200, 50)
+    assert p.brightness_ranges == (2, 6, 0)
     bottom_left = p.frame(1, origin="lower")[0][0]
     assert bottom_left == (0 * 7 + 0 * 3 + 1) % 16
 
@@ -206,8 +209,10 @@ def _blank(h: int = 40, w: int = 200) -> list[list[int]]:
         ({"arena": (2, 10)}, [_blank(40, 180)], "180 pixels"),
         ({"gray_level": GrayLevel.GS2}, [[[2] * 200] * 40], "0..1"),
         ({}, [[[16] * 200] * 40], "0..15"),
-        ({"duty_cycle": 0}, [_blank()], "1..255"),
-        ({"duty_cycle": [128, 128]}, [_blank()], "2 duty cycles"),
+        ({"brightness_range": 7}, [_blank()], "0..6"),
+        ({"brightness_range": -1}, [_blank()], "0..6"),
+        ({"brightness_range": [2, 2]}, [_blank()], "2 brightness ranges"),
+        ({"brightness_range": [128]}, [_blank()], "0..6"),
         ({"origin": "top"}, [_blank()], "origin"),
         ({"observer_id": 64}, [_blank()], "observer_id"),
     ],
@@ -245,6 +250,99 @@ def test_corrupt_files(mutate, match: str) -> None:
     mutate(data)
     with pytest.raises(ProtocolError, match=match):
         Pattern.from_bytes(bytes(data))
+
+
+# -- brightness range --------------------------------------------------------
+
+
+def test_default_brightness_range_is_the_all_on_range_at_start() -> None:
+    p = Pattern.from_frames([_blank(), _blank()])
+    assert p.brightness_ranges == (2, 2)
+
+
+@pytest.mark.parametrize("gray", [GrayLevel.GS2, GrayLevel.GS16])
+def test_range_is_the_last_byte_of_every_block(gray: GrayLevel) -> None:
+    p = Pattern.from_frames([_blank()], gray_level=gray, brightness_range=5)
+    payload = p.stream_payload(0)
+    block = panel_block_size(gray)
+    assert set(payload[4 + block - 1 :: block]) == {5}
+    assert len(payload[4 + block - 1 :: block]) == 20
+
+
+def test_range_must_be_an_int() -> None:
+    with pytest.raises(TypeError, match="brightness_range"):
+        Pattern.from_frames([_blank()], brightness_range=True)
+    with pytest.raises(TypeError, match="brightness_range"):
+        Pattern.from_frames([_blank()], brightness_range=[2.0])
+
+
+def test_old_file_with_a_duty_is_refused() -> None:
+    old = make_test_pattern(2, 10, 3, brightness_range=128)  # a duty of 50 %
+    with pytest.raises(ProtocolError, match="stores a duty"):
+        Pattern.from_bytes(old)
+
+
+def test_old_file_read_with_a_range_can_be_written_again() -> None:
+    old = make_test_pattern(2, 10, 3, brightness_range=128)
+    p = Pattern.from_bytes(old, brightness_range=4)
+    assert p.brightness_ranges == (4, 4, 4)
+    new = p.to_bytes()
+    assert len(new) == len(old)
+    assert Pattern.from_bytes(new) == p
+
+
+def test_a_duty_in_any_panel_makes_an_old_file() -> None:
+    data = bytearray(make_test_pattern(2, 10, 1, brightness_range=2))
+    block = panel_block_size(GrayLevel.GS16)
+    frame = slice(18, len(data) - 2)
+    last_of_panel_7 = 18 + 4 + 8 * block - 1
+    data[last_of_panel_7] = 200
+    data[-2:] = struct.pack("<H", crc16_ccitt_false(bytes(data[frame])))
+    with pytest.raises(ProtocolError, match="stores a duty"):
+        Pattern.from_bytes(bytes(data))
+
+
+def _set_panel_byte(data: bytearray, panel: int, value: int) -> None:
+    """Set the last byte of one panel block of frame 0 (GS16) and fix the CRC."""
+    block = panel_block_size(GrayLevel.GS16)
+    data[18 + 4 + (panel + 1) * block - 1] = value
+    first = 18 + 4 + panel * block
+    body = data[first + 1 : first + block]
+    ones = 1 + sum(bin(b).count("1") for b in body)
+    data[first] = 0x01 | ((ones & 1) << 7)
+    frame_end = 18 + 4 + 20 * block
+    data[frame_end : frame_end + 2] = struct.pack(
+        "<H", crc16_ccitt_false(bytes(data[18:frame_end]))
+    )
+
+
+def test_different_ranges_within_a_frame_are_not_merged() -> None:
+    # Valid for the controller, but a Pattern has one range per frame: reading
+    # must not turn 19 panels at range 0 into range 6.
+    data = bytearray(make_test_pattern(2, 10, 1, brightness_range=0))
+    _set_panel_byte(data, 1, 6)
+    assert stored_brightness_bytes(bytes(data)) == (0, 6)
+    with pytest.raises(ProtocolError, match="different brightness ranges"):
+        Pattern.from_bytes(bytes(data))
+    assert Pattern.from_bytes(bytes(data), brightness_range=3).brightness_ranges == (3,)
+
+
+def test_stored_brightness_bytes() -> None:
+    new = Pattern.from_frames([_blank()] * 3, brightness_range=[1, 5, 2]).to_bytes()
+    assert stored_brightness_bytes(new) == (1, 5)
+    assert stored_brightness_bytes(new + b"\0") == (1, 5)  # extra bytes are ignored
+    old = make_test_pattern(2, 10, 2, brightness_range=128)
+    assert stored_brightness_bytes(old) == (128, 128)
+    with pytest.raises(ProtocolError, match="truncated"):
+        stored_brightness_bytes(new[:-1])
+    with pytest.raises(ProtocolError, match="G6PT"):
+        stored_brightness_bytes(b"not a pattern file at all")
+
+
+def test_from_bytes_range_override_is_checked() -> None:
+    data = make_test_pattern(2, 10, 1)
+    with pytest.raises(ValueError, match="0..6"):
+        Pattern.from_bytes(data, brightness_range=7)
 
 
 # -- fitting a rig onto the firmware grid ------------------------------------

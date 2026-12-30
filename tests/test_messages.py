@@ -26,12 +26,14 @@ from arena_interface.protocol import (
 FRAMES = [
     (m.all_off(), "01 00"),
     (m.all_on(), "01 ff"),
+    (m.all_on(0), "02 ff 00"),
+    (m.all_on(6), "02 ff 06"),
     (m.stop_display(), "01 30"),
     (m.system_reset(), "01 01"),
     (m.set_pattern_id(258), "03 03 02 01"),
     (m.set_frame_position(1), "03 70 01 00"),
     (m.get_frame_position(), "01 72"),
-    (m.display_psram_index(7), "03 3a 07 00"),
+    (m.display_psram_index(7, 3), "04 3a 07 00 03"),
     (m.psram_play(10, 5, 30), "07 3b 0a 00 05 00 1e 00"),
     (m.set_refresh_rate(500), "03 16 f4 01"),
     (m.get_refresh_rate(), "01 17"),
@@ -86,7 +88,7 @@ def test_request_frames(request_: m.Request, expected: str) -> None:
     assert request_.opcode == request_.frame[1]
 
 
-def test_trial_params_without_duty() -> None:
+def test_trial_params_without_range() -> None:
     req = m.trial_params(
         TrialMode.OPEN_LOOP,
         pattern_id=4,
@@ -99,9 +101,22 @@ def test_trial_params_without_duty() -> None:
     assert req.frame.hex(" ") == "0c 08 02 04 00 e2 ff 07 00 ec ff fa 00"
 
 
-def test_trial_params_with_duty() -> None:
-    req = m.trial_params(3, 1, duty_cycle=200)
-    assert req.frame.hex(" ") == "0d 08 03 01 00 00 00 00 00 00 00 00 00 c8"
+def test_trial_params_with_range() -> None:
+    # Parameter 11 is the range plus one: 0 stands for the pattern's own bytes.
+    req = m.trial_params(3, 1, brightness_range=0)
+    assert req.frame.hex(" ") == "0d 08 03 01 00 00 00 00 00 00 00 00 00 01"
+    req = m.trial_params(3, 1, brightness_range=6)
+    assert req.frame.hex(" ") == "0d 08 03 01 00 00 00 00 00 00 00 00 00 07"
+
+
+def test_commands_with_a_range_need_the_range_feature() -> None:
+    assert m.all_on().requires is None
+    assert m.all_on(2).requires == Feature.RANGE
+    assert m.trial_params(2, 1).requires is None
+    assert m.trial_params(2, 1, brightness_range=2).requires == Feature.RANGE
+    assert m.stream_frame(bytes(1064)).requires == Feature.RANGE
+    psram = m.display_psram_index(0, 0).requires
+    assert psram == Feature.PSRAM_RANGE | Feature.RANGE
 
 
 def test_set_pattern_filename_is_opcode_first() -> None:
@@ -179,7 +194,13 @@ BAD_ARGS = [
     (lambda: m.trial_params(5, 1), ValueError),  # mode 5 is streaming, not selectable
     (lambda: m.trial_params(2, 0), ValueError),  # patterns are 1-based
     (lambda: m.trial_params(2, 1, frame_rate=40000), ValueError),
-    (lambda: m.trial_params(2, 1, duty_cycle=0), ValueError),
+    (lambda: m.trial_params(2, 1, brightness_range=7), ValueError),
+    (lambda: m.trial_params(2, 1, brightness_range=-1), ValueError),
+    (lambda: m.trial_params(2, 1, brightness_range=True), TypeError),
+    (lambda: m.all_on(7), ValueError),
+    (lambda: m.all_on(128), ValueError),
+    (lambda: m.display_psram_index(0, 7), ValueError),
+    (lambda: m.display_psram_index(-1, 0), ValueError),
     (lambda: m.trial_params(2, 1, duration=700), ValueError),
     (lambda: m.trial_params(2, 1, duration=-1), ValueError),
     (lambda: m.set_pattern_id(0), ValueError),
@@ -258,9 +279,27 @@ def test_decode_frame_position() -> None:
 
 
 def test_decode_pattern_info() -> None:
-    payload = struct.pack("<HBBBBBIB", 96, 2, 2, 10, 3, 7, 390_000, 128)
+    payload = struct.pack("<HBBBBBIBB", 96, 2, 2, 10, 3, 7, 390_000, 4, 0)
     info = m.decode_pattern_info(payload)
-    assert info == m.PatternInfo(96, GrayLevel.GS16, 2, 10, 3, 7, 390_000, 128)
+    assert info == m.PatternInfo(96, GrayLevel.GS16, 2, 10, 3, 7, 390_000, 4, False)
+    assert info.brightness_range == 4
+
+
+def test_decode_pattern_info_old_file() -> None:
+    # A file written before the brightness range stores a duty (here 128).
+    payload = struct.pack("<HBBBBBIBB", 96, 2, 2, 10, 3, 7, 390_000, 128, 1)
+    info = m.decode_pattern_info(payload)
+    assert info.stored_byte == 128 and info.old_file
+    assert info.brightness_range is None
+
+
+def test_decode_pattern_info_without_flags_byte() -> None:
+    old = m.decode_pattern_info(struct.pack("<HBBBBBIB", 1, 1, 2, 10, 0, 0, 100, 7))
+    assert old.old_file and old.brightness_range is None
+    new = m.decode_pattern_info(struct.pack("<HBBBBBIB", 1, 1, 2, 10, 0, 0, 100, 6))
+    assert not new.old_file and new.brightness_range == 6
+    with pytest.raises(ProtocolError):
+        m.decode_pattern_info(struct.pack("<HBBBBBI", 1, 1, 2, 10, 0, 0, 100))
 
 
 def test_decode_analog_in_signed() -> None:

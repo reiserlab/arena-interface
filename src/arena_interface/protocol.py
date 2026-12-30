@@ -10,6 +10,7 @@ from enum import IntEnum, IntFlag
 
 __all__ = [
     "PANEL_SIZE",
+    "RANGE_MAX",
     "AoLutMode",
     "AoMode",
     "ArenaState",
@@ -28,6 +29,9 @@ __all__ = [
 
 #: Pixels along each side of a G6 panel.
 PANEL_SIZE = 20
+#: Largest brightness range. A range is 0-6: 0 is full brightness and each
+#: step halves it (range 6 is 1/64). It replaced the duty byte (1-255).
+RANGE_MAX = 6
 #: Bytes in the "FR" + frame-index prefix of every frame.
 FRAME_PREFIX_SIZE = 4
 #: Unit of the TRIAL_PARAMS duration field, in seconds.
@@ -117,6 +121,8 @@ class ErrorCode(IntEnum):
     MANIFEST_WRITE_ERROR = 9
     DISPLAY_ACTIVE = 10
     SD_FORMAT_ERROR = 11
+    OLD_PATTERN = 12
+    """A pattern file stores a duty (a byte above 6), not a brightness range."""
 
 
 class ArenaState(IntEnum):
@@ -281,7 +287,7 @@ class FirmwareFlag(IntFlag):
     """SET_SD_DIAG."""
 
 
-#: Panel-block size in bytes for each gray level (header, opcode, pixels, duty).
+#: Panel-block size in bytes for each gray level (header, opcode, pixels, range).
 _BLOCK_SIZE = {GrayLevel.GS2: 53, GrayLevel.GS16: 203}
 
 

@@ -56,9 +56,15 @@ from .messages import (
     Requirement,
     SdInfo,
 )
-from .pattern import DEFAULT_DUTY_CYCLE, Origin, Pattern
+from .pattern import (
+    DEFAULT_BRIGHTNESS_RANGE,
+    Origin,
+    Pattern,
+    stored_brightness_bytes,
+)
 from .playback import LatePolicy, Pacer, Playback, PlaybackReport, run_sequence
 from .protocol import (
+    RANGE_MAX,
     AoLutMode,
     AoMode,
     Capability,
@@ -486,9 +492,20 @@ class Device:
         """Blank the arena and stop any display."""
         self._send(m.all_off())
 
-    def all_on(self) -> None:
-        """Light every pixel at full brightness."""
-        self._send(m.all_on())
+    def all_on(self, brightness_range: int | None = None) -> None:
+        """Light every pixel.
+
+        Args:
+            brightness_range: Brightness range 0-6 (0 = full brightness, each
+                step halves it). The controller keeps it as its all-on range.
+                None leaves that range as it is: 2 (one quarter) after the
+                controller starts.
+
+        Example:
+            >>> with Device.open(simulate=True) as dev:
+            ...     dev.all_on(6)  # the dimmest
+        """
+        self._send(m.all_on(brightness_range))
 
     def stop(self) -> None:
         """Stop the display and blank the arena."""
@@ -503,7 +520,7 @@ class Device:
         initial_frame: int = 0,
         gain: int = 0,
         duration: float = 0.0,
-        duty_cycle: int | None = None,
+        brightness_range: int | None = None,
     ) -> None:
         """Start displaying an SD-card pattern.
 
@@ -519,19 +536,34 @@ class Device:
             initial_frame: Frame to start on (the first frame is 0).
             gain: Closed-loop gain in tenths of frames per second per volt.
             duration: Seconds until the controller stops by itself; 0 = never.
-            duty_cycle: Brightness 1-255 for this trial, or None for the
-                pattern's own.
+            brightness_range: Brightness range 0-6 (0 = full brightness, each
+                step halves it) for this trial, or None for the ranges stored
+                in the pattern.
 
         Raises:
             KeyError: If no pattern has that name.
             CommandError: If the pattern cannot be loaded (the arena shows an
-                error code briefly and goes dark).
+                error code briefly and goes dark). A pattern file written
+                before the brightness range stores a duty: it is refused
+                unless the trial names a range.
 
         Example:
             >>> with Device.open(simulate=True) as dev:
             ...     dev.start_trial("demo_gs2", frame_rate=30)  # demo_gs2.pat
             ...     dev.start_trial(1, frame_rate=30)  # the first pattern
         """
+        # Checks the arguments and the firmware before anything is sent.
+        self._gate(
+            m.trial_params(
+                mode,
+                1,
+                frame_rate=frame_rate,
+                initial_frame=initial_frame,
+                gain=gain,
+                duration=duration,
+                brightness_range=brightness_range,
+            )
+        )
         with self._lock:
             pattern_id = self._pattern_id(pattern)
             self._frame_count = None
@@ -543,7 +575,7 @@ class Device:
                     initial_frame=initial_frame,
                     gain=gain,
                     duration=duration,
-                    duty_cycle=duty_cycle,
+                    brightness_range=brightness_range,
                 )
             )
             self._frame_count = self.frame_position.frame_count
@@ -591,7 +623,8 @@ class Device:
 
         Args:
             payload: One frame: ``"FR"``, a frame index (u16) and one panel
-                block per panel. Its size selects GS2 or GS16.
+                block per panel. Its size selects GS2 or GS16. The last byte
+                of every block is its brightness range (0-6).
 
         Raises:
             ValueError: If the size does not match the arena.
@@ -612,7 +645,7 @@ class Device:
         *,
         gray_level: GrayLevel = GrayLevel.GS16,
         origin: Origin = "upper",
-        duty_cycle: int = DEFAULT_DUTY_CYCLE,
+        brightness_range: int = DEFAULT_BRIGHTNESS_RANGE,
         arena: Arena | None = None,
     ) -> None:
         """Display one image sent from the host.
@@ -623,7 +656,8 @@ class Device:
             gray_level: GS2 or GS16.
             origin: ``"upper"`` if row 0 is the top of the arena, ``"lower"``
                 if it is the bottom.
-            duty_cycle: Brightness 1-255.
+            brightness_range: Brightness range 0-6 (0 = full brightness, each
+                step halves it).
             arena: The rig's arena, if it differs from the controller's grid;
                 the image is then fitted to the grid. If omitted, the image
                 size gives the arena.
@@ -636,7 +670,7 @@ class Device:
             gray_level=gray_level,
             arena=arena,
             origin=origin,
-            duty_cycle=duty_cycle,
+            brightness_range=brightness_range,
         )
         shape = self.arena_shape
         if shape is not None:
@@ -648,9 +682,17 @@ class Device:
             )
         self._send(m.stream_frame(frame.stream_payload(0)))
 
-    def show_panel_frame(self, index: int) -> None:
-        """Show a frame stored in the panels' own memory (PSRAM)."""
-        self._send(m.display_psram_index(index))
+    def show_panel_frame(
+        self, index: int, brightness_range: int = DEFAULT_BRIGHTNESS_RANGE
+    ) -> None:
+        """Show a frame stored in the panels' own memory (PSRAM).
+
+        Args:
+            index: Frame number in the panels' memory.
+            brightness_range: Brightness range 0-6 (0 = full brightness, each
+                step halves it).
+        """
+        self._send(m.display_psram_index(index, brightness_range))
 
     def play_panel_frames(self, start: int, count: int, fps: int) -> None:
         """Play frames ``start .. start+count-1`` from the panels' own memory."""
@@ -768,7 +810,7 @@ class Device:
         gray_level: GrayLevel = GrayLevel.GS16,
         origin: Origin = "upper",
         arena: Arena | None = None,
-        duty_cycle: int = DEFAULT_DUTY_CYCLE,
+        brightness_range: int = DEFAULT_BRIGHTNESS_RANGE,
         late: LatePolicy = "skip",
         refresh_rate: int | None = None,
     ) -> PlaybackReport:
@@ -786,7 +828,8 @@ class Device:
             origin: ``"upper"`` or ``"lower"`` (ignored for a ``Pattern``).
             arena: The rig's arena, if the images are drawn for a rig other
                 than the controller's grid (ignored for a ``Pattern``).
-            duty_cycle: Brightness 1-255 (ignored for a ``Pattern``).
+            brightness_range: Brightness range 0-6 (0 = full brightness, each
+                step halves it; ignored for a ``Pattern``).
             late: ``"skip"`` or ``"send"``, as for ``play_frames``.
             refresh_rate: Set the controller's refresh rate first.
 
@@ -795,7 +838,14 @@ class Device:
             [`PlaybackReport`][arena_interface.playback.PlaybackReport].
         """
         job = self._images_job(
-            images, fps, gray_level, origin, arena, duty_cycle, late, refresh_rate
+            images,
+            fps,
+            gray_level,
+            origin,
+            arena,
+            brightness_range,
+            late,
+            refresh_rate,
         )
         return job[0](threading.Event(), None)
 
@@ -807,7 +857,7 @@ class Device:
         gray_level: GrayLevel = GrayLevel.GS16,
         origin: Origin = "upper",
         arena: Arena | None = None,
-        duty_cycle: int = DEFAULT_DUTY_CYCLE,
+        brightness_range: int = DEFAULT_BRIGHTNESS_RANGE,
         late: LatePolicy = "skip",
         refresh_rate: int | None = None,
     ) -> Playback:
@@ -817,7 +867,14 @@ class Device:
             A running [`Playback`][arena_interface.playback.Playback].
         """
         run, total = self._images_job(
-            images, fps, gray_level, origin, arena, duty_cycle, late, refresh_rate
+            images,
+            fps,
+            gray_level,
+            origin,
+            arena,
+            brightness_range,
+            late,
+            refresh_rate,
         )
         return Playback(run, total)
 
@@ -934,7 +991,7 @@ class Device:
         gray_level: GrayLevel,
         origin: Origin,
         arena: Arena | None,
-        duty_cycle: int,
+        brightness_range: int,
         late: LatePolicy,
         refresh_rate: int | None,
     ) -> tuple[
@@ -942,6 +999,8 @@ class Device:
     ]:
         """Validate, encode and prepare image playback; return (runner, frame count)."""
         Pacer(fps, late=late)  # validates fps and late
+        # Before the refresh rate is touched: stream frames carry a range.
+        self._require(Feature.RANGE, "STREAM_FRAME")
         pattern = (
             images
             if isinstance(images, Pattern)
@@ -950,7 +1009,7 @@ class Device:
                 gray_level=gray_level,
                 arena=arena,
                 origin=origin,
-                duty_cycle=duty_cycle,
+                brightness_range=brightness_range,
             )
         )
         shape = self.arena_shape
@@ -1044,9 +1103,19 @@ class Device:
     # -- plumbing ---------------------------------------------------------
 
     def _gate(self, req: Request) -> None:
-        if req.requires is not None and not self.supports(req.requires):
+        """Refuse a request the firmware does not advertise, before any effect.
+
+        ``_send`` checks every request. A method with several steps calls this
+        first with the request that needs the most, so that a refusal leaves
+        the controller and this object as they were.
+        """
+        if req.requires is not None:
+            self._require(req.requires, req.opcode.name)
+
+    def _require(self, requirement: Requirement, command: str) -> None:
+        if not self.supports(requirement):
             raise UnsupportedCommand(
-                f"{req.opcode.name} needs {_describe(req.requires)}, which this "
+                f"{command} needs {_describe(requirement)}, which this "
                 f"firmware ({self.firmware_version}) does not advertise"
             )
 
@@ -1324,15 +1393,20 @@ class PatternLibrary:
 
         Raises:
             FileExistsError: If the name exists and ``overwrite`` is False.
-            ValueError: If the name is invalid or the pattern does not match
-                (or fit) the controller's panel grid.
+            ValueError: If the name is invalid, the pattern does not match
+                (or fit) the controller's panel grid, the file is shorter
+                than its header says, or the file stores a duty in place of a
+                brightness range (an old file).
+            UnsupportedCommand: If the firmware does not have the brightness
+                range (it would play the stored ranges as duties).
         """
         if not name.lower().endswith(".pat"):
             raise ValueError(f"pattern file names must end in .pat, got {name!r}")
         if isinstance(data, Pattern):
             shape = self._dev.arena_shape
             data = (data.fit_to(*shape) if shape else data).to_bytes()
-        self._check_geometry(data)
+        self._dev._gate(m.set_pattern_file(0, data))
+        self._check_file(data)
         with self._dev._lock:
             existing = self.find(name)
             if existing is not None:
@@ -1398,9 +1472,23 @@ class PatternLibrary:
         """The SD card contents as a ZIP file."""
         return self._dev._bulk_read(m.get_sd_archive())
 
-    def _check_geometry(self, data: bytes) -> None:
+    def _check_file(self, data: bytes) -> None:
+        """Refuse a pattern file the controller would store but not play."""
+        if len(data) < 10 or data[:4] != b"G6PT":
+            return  # not a pattern file at all: the controller judges it
+        try:
+            _lo, largest = stored_brightness_bytes(data)
+        except ProtocolError as exc:
+            raise ValueError(f"the pattern file is not usable: {exc}") from None
+        if largest > RANGE_MAX:
+            raise ValueError(
+                f"the pattern file stores a duty ({largest}), not a brightness "
+                "range (it was written before the range), so the controller "
+                "would refuse to play it. Read it with Pattern.from_bytes(data, "
+                "brightness_range=...) and upload that"
+            )
         shape = self._dev.arena_shape
-        if shape is None or len(data) < 10 or data[:4] != b"G6PT":
+        if shape is None:
             return
         if (data[8], data[9]) != shape:
             raise ValueError(

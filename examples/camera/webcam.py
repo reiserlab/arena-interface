@@ -45,7 +45,9 @@ def hide_native_warnings() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    # No abbreviations: the retired --brightness (a duty) must not be taken
+    # for --brightness-range.
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--port", help="serial port (default: auto-detect)")
     parser.add_argument(
         "--simulate", action="store_true", help="fake device and test picture"
@@ -65,7 +67,10 @@ def main() -> None:
         "--rotate", type=float, default=0.0, help="shift around the arena, 0-360 deg"
     )
     parser.add_argument(
-        "--brightness", type=int, default=128, help="panel duty cycle 1-255"
+        "--brightness-range",
+        type=int,
+        default=2,
+        help="panel brightness range 0-6 (0 = full, each step halves it)",
     )
     parser.add_argument("--no-gui", action="store_true", help="no windows")
     args = parser.parse_args()
@@ -84,7 +89,7 @@ def main() -> None:
             gs2=args.gs2,
             mirror=args.mirror,
             rotate=args.rotate,
-            brightness=args.brightness,
+            brightness_range=args.brightness_range,
         )
         start, sent = time.monotonic(), 0
         try:
@@ -102,7 +107,7 @@ def main() -> None:
                 dev.stream_image(
                     roi.update(frame),
                     gray_level=roi.gray_level,
-                    duty_cycle=roi.brightness,
+                    brightness_range=roi.brightness_range,
                 )
                 sent += 1
         except KeyboardInterrupt:

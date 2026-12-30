@@ -16,7 +16,7 @@ The controller is always in one state (`ArenaState`):
 | State | Started by | What the arena shows |
 |---|---|---|
 | `ALL_OFF` | `all_off()`, `stop()`, end of a timed trial, after an error | Dark |
-| `ALL_ON` | `all_on()` | Every pixel at full brightness |
+| `ALL_ON` | `all_on()` | Every pixel lit, at the all-on brightness range |
 | `OPEN_LOOP` | `start_trial(..., TrialMode.OPEN_LOOP)` | A pattern advancing at a frame rate |
 | `SHOW_FRAME` | `show_pattern()`, `show_frame()`, `start_trial(..., TrialMode.SHOW_FRAME)` | The frame you choose |
 | `CLOSED_LOOP` | `start_trial(..., TrialMode.CLOSED_LOOP)` | A pattern whose speed follows Analog In 1 |
@@ -81,7 +81,7 @@ dev.start_trial("grating", TrialMode.OPEN_LOOP, frame_rate=60)   # forwards
 dev.start_trial("grating", TrialMode.OPEN_LOOP, frame_rate=-60)  # backwards
 dev.start_trial("grating", TrialMode.CLOSED_LOOP, gain=20)       # 2 fps per volt
 dev.start_trial("grating", frame_rate=60, duration=5.0)          # stops by itself
-dev.start_trial("grating", frame_rate=60, duty_cycle=64)         # dimmer, this trial only
+dev.start_trial("grating", frame_rate=60, brightness_range=4)    # dimmer, this trial only
 dev.start_trial(3, frame_rate=60)                                # by id
 ```
 
@@ -109,8 +109,8 @@ card and `dev.reconnect()` re-read them as well. Listing the patterns
 An unknown name raises `KeyError`, listing the patterns on the card.
 
 `duration` is timed by the controller (10 ms resolution, up to 655 s), so the
-trial ends on time even if the computer is busy. `duty_cycle` overrides the
-brightness stored in the pattern for this trial only.
+trial ends on time even if the computer is busy. `brightness_range` replaces
+the ranges stored in the pattern for this trial only.
 
 To choose each frame yourself:
 
@@ -146,8 +146,8 @@ dev.start_trial(pattern_id, frame_rate=40)
 - **Orientation**: row 0 is the **top** of the arena (`origin="upper"`, as in
   numpy and matplotlib). Data whose row 0 is the bottom, as in the MATLAB and
   JavaScript tools, needs `origin="lower"`. Columns run left to right.
-- **Brightness**: `duty_cycle` (1-255, default 128) for all frames or one per
-  frame.
+- **Brightness**: `brightness_range` (0-6, default 2) for all frames or one
+  per frame. See [Brightness](#brightness).
 - **Arrays**: frames can be 2-D numpy arrays, nested lists, or one 3-D array
   `(frames, height, width)`, with any integer or boolean dtype.
   `pattern.frame(i)` returns one frame as a `(height, width)` uint8 array and
@@ -318,6 +318,61 @@ card. That usually takes under 2 ms but occasionally stalls, so close to the
 refresh rate a frame can now and then be replaced unseen; `verify=True` shows
 it. Measured limits are in the
 [protocol reference](PROTOCOL.md#refresh-rate-and-measured-performance).
+
+## Brightness
+
+Brightness is a **range** from 0 to 6. Range 0 is full brightness and each
+step halves it: range 1 is 1/2, range 2 is 1/4, and range 6 (the dimmest) is
+1/64.
+
+| What | How |
+|---|---|
+| All pixels on | `dev.all_on(3)`. The controller keeps the range for later `dev.all_on()` calls; after it starts, the range is 2. |
+| A pattern you build | `Pattern.from_frames(frames, brightness_range=1)`: one range for all frames, or one per frame. The default is 2. |
+| A trial from the SD card | The ranges stored in the pattern, or `dev.start_trial(..., brightness_range=4)` for this trial only. |
+| Streamed images | `dev.stream_image(image, brightness_range=0)`, `dev.play_images(...)`. |
+| Frames in the panels' memory | `dev.show_panel_frame(index, brightness_range=2)`. |
+
+```python
+dev.all_on(6)                                   # the dimmest
+dev.start_trial("grating", frame_rate=60)       # at the pattern's own ranges
+dev.start_trial("grating", frame_rate=60, brightness_range=0)   # full brightness
+```
+
+The steps are nominal. What a panel emits at a range depends on the panel
+firmware and the panel display mode (the dimmest ranges need panel firmware
+that supports them); measure it if the light level matters.
+
+**Old pattern files.** Files written before the range store a duty (1-255) in
+its place. The controller refuses to play one (error `CE 12`) unless the trial
+names a range, and `dev.patterns.upload()` refuses to put one on the card. To
+convert a file, read it with a range and save the result under a **new name**,
+so that the original stays:
+
+```python
+old_bytes = Path("grating.pat").read_bytes()
+pattern = Pattern.from_bytes(old_bytes, brightness_range=2)
+Path("grating_range2.pat").write_bytes(pattern.to_bytes())
+dev.patterns.upload("grating_range2.pat", pattern)
+```
+
+Reading with `brightness_range=` gives every frame that one range; the bytes
+the file stored are not kept. Limits of what can be detected:
+
+- A duty of 6 or less looks like a range. Such an old file is not refused by
+  anything: it plays, at the range its duty happens to name.
+- `dev.patterns.info(name).old_file` looks at one byte (frame 0, panel 0). A
+  duty elsewhere in the file shows only when that frame is loaded.
+  `Pattern.from_bytes()` and `dev.patterns.upload()` look at every panel of
+  every frame.
+- A file whose panels differ in range within a frame is valid for the
+  controller, but `Pattern` keeps one range per frame: `Pattern.from_bytes()`
+  refuses it unless you name a range.
+
+**Firmware.** The range needs firmware that advertises `Feature.RANGE`
+(`dev.supports(Feature.RANGE)`). On older firmware, which reads the same byte
+as a duty, the display commands that carry a range and `patterns.upload()`
+raise `UnsupportedCommand` and nothing is sent.
 
 ## Display settings
 

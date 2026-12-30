@@ -31,6 +31,7 @@ from arena_interface import (
     CommandRecord,
     Device,
     ErrorCode,
+    Feature,
     FirmwareFlag,
     GrayLevel,
     PanelDisplayMode,
@@ -167,13 +168,14 @@ def test_pattern_round_trip(dev: Device) -> None:
     frames = [
         [[(x // 20 + f) % 16 for x in range(w)] for _ in range(h)] for f in range(6)
     ]
-    pattern = Pattern.from_frames(frames, duty_cycle=100)
+    assert dev.supports(Feature.RANGE)  # else the stored byte would be a duty
+    pattern = Pattern.from_frames(frames, brightness_range=4)
     dev.stop()
     pid = dev.patterns.upload(TEMP_NAME, pattern, overwrite=True)
     try:
         info = dev.patterns.info(pid)
         assert (info.frame_count, info.rows, info.cols) == (6, rows, cols)
-        assert info.duty_cycle == 100
+        assert (info.brightness_range, info.old_file) == (4, False)
         assert Pattern.from_bytes(dev.patterns.download(pid)) == pattern
         dev.show_pattern(pid)
         for i in range(6):

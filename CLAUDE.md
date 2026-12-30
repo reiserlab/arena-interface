@@ -25,7 +25,7 @@ Progress is tracked in docs/PLAN.md.
 - `reference/js/`: JavaScript host implementation. Use it to understand intended
   host behavior, but do NOT mirror its structure or naming.
 - `reference/panel/`: G6 panel firmware. **Source of truth for how panel-block
-  bytes are displayed** (pixel order, grayscale packing, duty cycle). Within a
+  bytes are displayed** (pixel order, grayscale packing, brightness range). Within a
   block the first 20 pixels are the panel's top row (confirmed on hardware).
 
 ## Code conventions

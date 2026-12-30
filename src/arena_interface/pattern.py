@@ -16,6 +16,11 @@ pattern = Pattern.from_frames(stripes, gray_level=GrayLevel.GS16)
 data = pattern.to_bytes()               # a .pat file
 ```
 
+Brightness is a **range** 0-6 stored in every frame: 0 is full brightness and
+each step halves it (see ``RANGE_MAX``). Files written before the range (they
+store a duty 1-255) are refused by current firmware; read one with
+``Pattern.from_bytes(data, brightness_range=...)`` and write it again.
+
 Orientation: by default row 0 of an image is the **top** of the arena
 (``origin="upper"``, as in numpy and matplotlib's ``imshow``). Pass
 ``origin="lower"`` for row 0 at the bottom, the convention of the MATLAB and
@@ -38,9 +43,15 @@ import numpy.typing as npt
 from ._crc import crc8_autosar, crc16_ccitt_false
 from .arena import Arena
 from .errors import ProtocolError
-from .protocol import FRAME_PREFIX_SIZE, PANEL_SIZE, GrayLevel, panel_block_size
+from .protocol import (
+    FRAME_PREFIX_SIZE,
+    PANEL_SIZE,
+    RANGE_MAX,
+    GrayLevel,
+    panel_block_size,
+)
 
-__all__ = ["Origin", "Pattern"]
+__all__ = ["DEFAULT_BRIGHTNESS_RANGE", "Origin", "Pattern", "stored_brightness_bytes"]
 
 Origin = Literal["upper", "lower"]
 #: A frame or stack of frames: uint8 pixel values, row 0 at the top.
@@ -48,8 +59,9 @@ Frames = npt.NDArray[np.uint8]
 
 #: Panels a pattern file can describe (48-bit panel mask).
 MAX_PATTERN_PANELS = 48
-#: Default brightness byte of generated panel blocks (128 = 50 %).
-DEFAULT_DUTY_CYCLE = 0x80
+#: Default brightness range of generated panel blocks: 2 (one quarter), the
+#: range the controller uses for all-on after it starts.
+DEFAULT_BRIGHTNESS_RANGE = 2
 
 _HEADER_SIZE = 18
 _PIXELS = PANEL_SIZE * PANEL_SIZE
@@ -87,6 +99,18 @@ def _as_frames(frames: Any) -> npt.NDArray[Any]:
     return arr
 
 
+def check_brightness_range(value: Any, name: str = "brightness_range") -> int:
+    """Return a brightness range after checking that it is an int 0..6."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if not 0 <= value <= RANGE_MAX:
+        raise ValueError(
+            f"{name} must be 0..{RANGE_MAX} (0 = full brightness, each step "
+            f"halves it), got {value}"
+        )
+    return value
+
+
 def _validate(arr: npt.NDArray[Any], height: int, width: int, max_value: int) -> Frames:
     """Check shape, type and range; return a uint8 copy."""
     h, w = arr.shape[1:]
@@ -107,7 +131,7 @@ def _validate(arr: npt.NDArray[Any], height: int, width: int, max_value: int) ->
 
 
 def _encode_blocks(
-    image: Frames, rows: int, cols: int, gray: GrayLevel, duty: int
+    image: Frames, rows: int, cols: int, gray: GrayLevel, brightness_range: int
 ) -> bytes:
     """Pack one top-origin image into panel blocks in wire order."""
     panels = (
@@ -123,7 +147,7 @@ def _encode_blocks(
     body = np.empty((rows * cols, data.shape[1] + 2), dtype=np.uint8)
     body[:, 0] = _OPCODE[gray]
     body[:, 1:-1] = data
-    body[:, -1] = duty
+    body[:, -1] = brightness_range
     ones = 1 + np.unpackbits(body, axis=1).sum(axis=1)  # version bits = 0x01
     header = (0x01 | ((ones & 1) << 7)).astype(np.uint8)
     return np.concatenate([header[:, None], body], axis=1).tobytes()
@@ -131,8 +155,11 @@ def _encode_blocks(
 
 def _decode_blocks(
     blocks: bytes, rows: int, cols: int, gray: GrayLevel
-) -> tuple[Frames, int]:
-    """Return the top-origin image and the duty byte of the first block."""
+) -> tuple[Frames, bytes]:
+    """Return the top-origin image and the last byte of every block.
+
+    The last byte of a block is its brightness range (a duty in an old file).
+    """
     size = panel_block_size(gray)
     raw = np.frombuffer(blocks, dtype=np.uint8, count=rows * cols * size)
     data = raw.reshape(rows * cols, size)[:, 2:-1]
@@ -147,7 +174,41 @@ def _decode_blocks(
         .transpose(0, 2, 1, 3)
         .reshape(rows * PANEL_SIZE, cols * PANEL_SIZE)
     )
-    return image, int(raw[size - 1])
+    return image, blocks[size - 1 : rows * cols * size : size]
+
+
+def stored_brightness_bytes(data: bytes) -> tuple[int, int]:
+    """Smallest and largest brightness byte stored in a ``.pat`` file.
+
+    The brightness byte is the last byte of each panel block: a range 0-6, or
+    a duty (1-255) in a file written before the range. Every block of every
+    frame the header declares is looked at; checksums are not checked, and
+    bytes after the last frame are ignored (as the controller ignores them).
+    A largest byte above ``RANGE_MAX`` means the controller refuses to play
+    the file. The reverse does not hold: a duty of 6 or less cannot be told
+    from a range.
+
+    Raises:
+        ProtocolError: If the data is not a G6 pattern file or is shorter
+            than its header says.
+    """
+    data = bytes(data)
+    if len(data) < _HEADER_SIZE or data[:4] != b"G6PT":
+        raise ProtocolError("not a G6 pattern file (missing G6PT header)")
+    frame_count = struct.unpack_from("<H", data, 6)[0]
+    panels, gs = data[8] * data[9], data[10]
+    if gs not in (1, 2) or frame_count == 0 or panels == 0:
+        raise ProtocolError("invalid pattern header")
+    block = panel_block_size(GrayLevel.GS16 if gs == 2 else GrayLevel.GS2)
+    frame_size = FRAME_PREFIX_SIZE + panels * block + 2
+    if len(data) < _HEADER_SIZE + frame_count * frame_size:
+        raise ProtocolError("pattern file is truncated")
+    lo, hi = 255, 0
+    for f in range(frame_count):
+        first = _HEADER_SIZE + f * frame_size + FRAME_PREFIX_SIZE + block - 1
+        last_bytes = data[first : first + panels * block : block]
+        lo, hi = min(lo, min(last_bytes)), max(hi, max(last_bytes))
+    return lo, hi
 
 
 # -- Pattern -----------------------------------------------------------------
@@ -167,7 +228,7 @@ class Pattern:
         *,
         arena: Arena,
         gray_level: GrayLevel,
-        duty_cycles: Sequence[int],
+        brightness_ranges: Sequence[int],
         observer_id: int = 0,
     ) -> None:
         """Create from validated internal frames; use the class methods instead."""
@@ -177,8 +238,8 @@ class Pattern:
         """Arena the images are drawn for."""
         self.gray_level = GrayLevel(gray_level)
         """GS2 (on/off) or GS16 (16 levels)."""
-        self.duty_cycles = tuple(duty_cycles)
-        """Brightness byte (1-255) of each frame."""
+        self.brightness_ranges = tuple(brightness_ranges)
+        """Brightness range (0-6, 0 = full, each step half) of each frame."""
         self.observer_id = observer_id
         """Observer id stored in the file header (0-63, host metadata)."""
 
@@ -192,7 +253,7 @@ class Pattern:
         gray_level: GrayLevel = GrayLevel.GS16,
         arena: Arena | tuple[int, int] | None = None,
         origin: Origin = "upper",
-        duty_cycle: int | Sequence[int] = DEFAULT_DUTY_CYCLE,
+        brightness_range: int | Sequence[int] = DEFAULT_BRIGHTNESS_RANGE,
         observer_id: int = 0,
     ) -> Pattern:
         """Build a pattern from one image per frame.
@@ -208,7 +269,8 @@ class Pattern:
                 None to infer a full arena from the image size.
             origin: ``"upper"`` if row 0 is the top of the arena,
                 ``"lower"`` if it is the bottom.
-            duty_cycle: Brightness 1-255, for all frames or one per frame.
+            brightness_range: Brightness range 0-6 (0 = full brightness, each
+                step halves it), for all frames or one per frame.
             observer_id: Observer id for the file header (0-63).
 
         Returns:
@@ -233,31 +295,57 @@ class Pattern:
         images = _validate(arr, height, width, _MAX_VALUE[gray])
         if origin == "lower":
             images = np.ascontiguousarray(images[:, ::-1])
-        duties = (
-            [duty_cycle] * len(images)
-            if isinstance(duty_cycle, int)
-            else list(duty_cycle)
+        ranges = (
+            [brightness_range] * len(images)
+            if isinstance(brightness_range, int)
+            else list(brightness_range)
         )
-        if len(duties) != len(images):
-            raise ValueError(f"{len(duties)} duty cycles for {len(images)} frames")
-        for d in duties:
-            if not isinstance(d, int) or not 1 <= d <= 255:
-                raise ValueError(f"duty cycles must be 1..255, got {d!r}")
+        if len(ranges) != len(images):
+            raise ValueError(
+                f"{len(ranges)} brightness ranges for {len(images)} frames"
+            )
+        for r in ranges:
+            check_brightness_range(r)
         return cls(
             images,
             arena=resolved,
             gray_level=gray,
-            duty_cycles=duties,
+            brightness_ranges=ranges,
             observer_id=observer_id,
         )
 
     @classmethod
-    def from_bytes(cls, data: bytes) -> Pattern:
+    def from_bytes(cls, data: bytes, *, brightness_range: int | None = None) -> Pattern:
         """Read a ``.pat`` file (G6, header version 2).
 
+        Args:
+            data: The file contents.
+            brightness_range: Use this range (0-6) for every frame in place of
+                the bytes the file stores. Needed for a file written before
+                the brightness range (it stores a duty, 1-255, which current
+                firmware refuses to play) and for a file whose panels differ
+                in range within a frame (a pattern here has one range per
+                frame). The stored bytes are then lost in the result: keep the
+                original file.
+
         Raises:
-            ProtocolError: If the file is malformed or a checksum is wrong.
+            ProtocolError: If the file is malformed, a checksum is wrong, or
+                no ``brightness_range`` is given and the file stores a duty
+                or stores different ranges for the panels of one frame.
+
+        Note:
+            A duty of 6 or less cannot be told from a range: such an old file
+            reads without an error, with the duty taken as the range.
+
+        Example:
+            >>> data = Pattern.from_frames(np.zeros((1, 40, 200), dtype=int)).to_bytes()
+            >>> Pattern.from_bytes(data).brightness_ranges
+            (2,)
+            >>> Pattern.from_bytes(data, brightness_range=4).brightness_ranges
+            (4,)
         """
+        if brightness_range is not None:
+            check_brightness_range(brightness_range)
         data = bytes(data)
         if len(data) < _HEADER_SIZE or data[:4] != b"G6PT":
             raise ProtocolError("not a G6 pattern file (missing G6PT header)")
@@ -282,7 +370,7 @@ class Pattern:
         if len(data) < _HEADER_SIZE + frame_count * frame_size:
             raise ProtocolError("pattern file is truncated")
         images: list[Frames] = []
-        duties: list[int] = []
+        ranges: list[int] = []
         for f in range(frame_count):
             start = _HEADER_SIZE + f * frame_size
             frame = data[start : start + frame_size]
@@ -290,14 +378,32 @@ class Pattern:
                 raise ProtocolError(f"frame {f}: missing FR marker")
             if crc16_ccitt_false(frame[:-2]) != struct.unpack("<H", frame[-2:])[0]:
                 raise ProtocolError(f"frame {f}: checksum mismatch")
-            image, duty = _decode_blocks(frame[FRAME_PREFIX_SIZE:-2], rows, cols, gray)
+            image, last_bytes = _decode_blocks(
+                frame[FRAME_PREFIX_SIZE:-2], rows, cols, gray
+            )
+            lo, hi = min(last_bytes), max(last_bytes)
+            if brightness_range is not None:
+                lo = hi = brightness_range
+            elif hi > RANGE_MAX:
+                raise ProtocolError(
+                    f"frame {f} stores a duty ({hi}), not a brightness range: "
+                    "the file was written before the range. Pass "
+                    "brightness_range= (0-6) to read it, and save the result "
+                    "as a new file"
+                )
+            elif lo != hi:
+                raise ProtocolError(
+                    f"frame {f} stores different brightness ranges for its "
+                    f"panels ({lo} to {hi}); a Pattern has one range per frame. "
+                    "Pass brightness_range= (0-6) to read it with one range"
+                )
             images.append(image)
-            duties.append(duty)
+            ranges.append(hi)
         return cls(
             np.stack(images),
             arena=arena,
             gray_level=gray,
-            duty_cycles=duties,
+            brightness_ranges=ranges,
             observer_id=data[5] & 0x3F,
         )
 
@@ -316,7 +422,7 @@ class Pattern:
             and (self.arena.rows, self.arena.cols)
             == (other.arena.rows, other.arena.cols)
             and self.gray_level == other.gray_level
-            and self.duty_cycles == other.duty_cycles
+            and self.brightness_ranges == other.brightness_ranges
         )
 
     __hash__ = None  # type: ignore[assignment]
@@ -389,7 +495,7 @@ class Pattern:
             fitted,
             arena=target,
             gray_level=self.gray_level,
-            duty_cycles=self.duty_cycles,
+            brightness_ranges=self.brightness_ranges,
             observer_id=self.observer_id,
         )
 
@@ -401,7 +507,7 @@ class Pattern:
             arena.rows,
             arena.cols,
             self.gray_level,
-            self.duty_cycles[index],
+            self.brightness_ranges[index],
         )
         return b"FR" + struct.pack("<H", index & 0xFFFF) + blocks
 
