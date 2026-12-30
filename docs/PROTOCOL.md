@@ -220,14 +220,21 @@ index space**.
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
 | A0 | SET_AO_VOLTAGE | `03 A0 mv:u16` | `mv:u16` | 0–5000 mV on the analog-out BNC. Stops LUT playback. Refused in AO mode 1. |
-| A1 | GET_AO_VOLTAGE | `01 A1` | `mv:u16` | **Read back from the DAC** (12-bit quantized), not the commanded value. |
+| A1 | GET_AO_VOLTAGE | `01 A1` | 6 B: `mv:u16, boot_status, default_mv:u16, power_down` | **Read back from the DAC** (12-bit quantized), not the commanded value. `boot_status`: the converter's status at the controller's start. `default_mv`: the level it starts with at power-on. `power_down`: bits 1:0 now, bits 5:4 as stored for the next power-on; 0 = the output is on. A converter that does not answer: status 1 "I2C read failed (boot status 0x..)". |
 | A2 | SET_AO_LUT | `len A2 mode step_hz:u16 count:u16 mv:u16×count` | `count:u16` | mode 0 = frame-locked, 1 = time-based at `step_hz` (≤ 1000). Each mv 0–5000. **`count` ≤ 21** (binary framing limit, see [Quirks](#quirks)). Refused in AO mode 1. |
 | A3 | SET_AO_MODE | `02 A3 mode` | empty | 0 programmable, 1 frame_number (DAC tracks frame index, 0–5 V across the pattern). |
-| A4 | GET_ANALOG_IN | `01 A4` | `ain1_mv:i16, ain2_mv:i16` | ±10 V inputs, 10-bit ADC, uncalibrated. |
-| AA | SET_DIGITAL_OUT | `03 AA channel state` | empty | channel 1/2; state 0/non-zero. A port in role `off` is auto-promoted to `out_programmable`; a port in `in_trigger` or `out_debug_framescan` is refused (status 1). |
+| A4 | GET_ANALOG_IN | `01 A4` | `ain1_mv:i16, ain2_mv:i16, flags` | ±10 V inputs. `flags`: bit 0 Analog In 1 is calibrated, bit 1 Analog In 2 is calibrated (else nominal values), bit 2 12-bit conversion, bit 3 Analog In 1 at an end of the converter's range, bit 4 the same for Analog In 2. |
+| A7 | GET_ANALOG_CAL | `01 A7` | 34 B: `ver` = 2, `adc_bits`, `source` (0 = nothing stored, 1 = EEPROM), `flags`, then for each input 15 B: `method` (0 = none stored), `raw_a:u16` (counts × 16), `mv_a:i16`, `raw_b:u16`, `mv_b:i16`, `deadband_mv:u16`, `unix_time:u32` | The stored two-point calibration of the analog inputs. `flags`: bit 0 the SD copy is written, bits 2:1 points A and B of Analog In 1 taken and not stored, bits 4:3 the same for Analog In 2, bit 5 only one stored copy is good, bit 6 repeat the calibration of Analog In 2. Capability bit 6. The commands that take a calibration (0xA5, 0xA6) are not in the library. |
+| 97 | GET_ANALOG_SAMPLES | `06 97 first:u32 max` | 11 B + `7 × count`: `ver` = 1, `flags`, `next:u32`, `first:u32`, `count`, then `count` × (`ain1_mv:i16`, `ain2_mv:i16`, `supply_ma:u16`, `flags`) | The stored 1 ms samples, as calibrated millivolts and milliamperes. The controller keeps the last 4096. `first` = 0xFFFFFFFF asks for the latest `max` (1–26; 0 or more = 26); a `first` that is no longer kept is moved up to the oldest, one that is not yet taken down to `next` (no samples). `next`: the number the next sample gets. A successful read gets no CMD record in the telemetry. The numbers wrap after 49.7 days, which the firmware does not handle. Reply `flags`: bit 0/1 Analog In 1/2 calibrated, bit 2 the board measures its supply current. Sample `flags`: bit 0/1 Analog In 1/2 held (repeats the sample before), bit 2 supply held, bit 3/4 Analog In 1/2 at an end of the range. Feature bit 15. |
+| AA | SET_DIGITAL_OUT | `03 AA channel state` | empty | channel 1–4; state 0/non-zero. Channel 1/2: a port in role `off` is auto-promoted to `out_programmable`; a port in `in_trigger` or `out_debug_framescan` is refused (status 1). Channel 3/4 (firmware flags bit 7): only while the pair is in output mode (0xAE mode 1), else refused; the level is the same as a PWM duty of 0 or 1000 and is not subject to the PWM host timeout. |
 | AB | GET_DIGITAL_OUT | `01 AB` | `level1:u8, level2:u8` | Live pin reads. |
 | AC | SET_DIO_ROLE | `03 AC port role` | empty | port 1/2; role 0 off, 1 in_trigger, 2 out_programmable, 3 out_debug_framescan. Boot defaults: port 1 = out_programmable (LOW), port 2 = in_trigger. |
 | AD | GET_DIO_ROLE | `01 AD` | `role1, level1, role2, level2` | |
+| AE | SET_DIO34 | `03 AE mode edges` | empty | Digital IO 3 and 4 share one direction: mode 0 = both inputs (after a start), 1 = both outputs (they start low). `edges` (mode 0 only): which edges go to the telemetry, bits 1:0 port 3, bits 3:2 port 4 (0 off, 1 rising, 2 falling, 3 both); bits 7:4 must be 0. Status 1 "this board has no Digital IO 3/4" on a board without them. Firmware flags bit 7. |
+| AF | GET_DIO34 | `01 AF` | 7 B: `flags, mode, edges, level3, level4, overflow_episodes:u16` | `flags`: bit 0 the build drives the ports (a build for two board revisions cannot tell whether the connectors exist), bit 1 edges are being recorded (telemetry events are on; STATE kind 15). All 0 in a build without the ports. Firmware flags bit 7. |
+| 92 | SET_DIO34_PWM | `04 92 channel duty:u16`, `05 92 period_us:u32`, `08 92 channel duty:u16 period_us:u32` or `02 92 timeout_s` | as 0x93 | PWM on Digital IO 3/4 in output mode. `duty` in thousandths, 0–1000 (0 = low, 1000 = high); one `period_us` for both ports, 100–1000000 (1000 after a start). Everything is checked, then applied in one step. `timeout_s` (10 after a start, 0 = off): a duty above 0 set with this command drops to 0 when no command arrived from any host for that long. Any command, streamed frame or moving transfer from any host renews the timeout; a drop writes STATE kind 23. Stop (0x30) and mode 0 set both duties to 0. Feature bit 9; the library also asks for bit 14, because firmware before the brightness range had the two opcodes the other way round under the same bit and left the outputs on at Stop. |
+| 93 | GET_DIO34_PWM | `01 93` | 16 B: `ver` = 1, `flags`, `duty3:u16`, `duty4:u16`, `period_us:u32`, `periods:u32`, `timeout_s`, `timeouts` | `flags`: bit 0 the build drives the ports, bit 1 output mode, bit 2 the timer runs, bit 3 a duty was dropped by the host timeout and none was set since. `timeouts` stops at 255. Feature bit 9. |
+| B0 | GET_I2C_SCAN | `01 B0` | `count, address × count` | The 7-bit addresses (0x08–0x77) that answer on the board's I2C jack. The reply comes when the scan ends (about 12 ms on an empty bus, at most 0.5 s). Status 1 "No Qwiic jack on this hardware variant"; status 4 "I2C bus busy" or "I2C bus error/timeout during scan". Feature bit 1. 0xB1 (a transfer) is not in the library. |
 
 ### Identity, health and diagnostics
 
@@ -237,6 +244,7 @@ index space**.
 | CB | GET_FIRMWARE_VERSION | `01 CB` | 46 B: `ver, rows, cols, flags, sha[8], date[10], branch[24]` | ASCII fields right-padded with spaces. `rows` is the number of rows the controller drives (see 0xD2). `ver` 2 and later: 0xD2 and 0xD3 exist. Gated by capability bit 7. |
 | CA | GET_HEALTH | `01 CA` | 140 B (`ver` = 6) | Cumulative counters, previous-boot breadcrumb, watchdog state and, from `ver` 6, a processor load estimate at offset 114 (u16 permille: busy, busy max, interrupts, then input, commands, display, background, output; `loops_per_s:u32`; u16 `window_ms`, `windows`, `windows_dropped`). Offsets never move between versions; the library reads the watchdog section of version 2 and the load, and keeps the whole payload in `Health.raw`. Gated by capability bit 7. |
 | D2 | GET_ACTIVE_ROWS | `01 D2` | `rows, build_rows, cols, source` | Panel rows the controller drives, rows the build can drive, columns, and where the number comes from (0 = default: all rows, 1 = stored setting, 2 = damaged record: all rows). Gate: 0xCB `ver` ≥ 2. |
+| 94 | SET_METRONOME | `02 94 flags` | as 0x95 | `flags` bit 0: clear the counters (all but `ticks` and `samples`). Other bits are refused. Feature bit 15. |
 | 95 | GET_METRONOME | `01 95` | 52 B: `ver` = 1, `flags`, `hz:u16`, `ticks_per_frame:u16`, `pairs`, `lost_ticks:u8`, then u32 `ticks`, `frames`, `late_slots`, `skipped_slots`, `skipped_frames`, `conversions`, `conv_skipped`, `conv_missed`, `samples`, `samples_held`, then u16 `tick_isr_max_us`, `frame_send_us` | Counters of the send clock. `flags`: bit 0 sending, bit 1 supply current sampled, bit 2 analog sampling paused. Feature bit 15. |
 | 9B | GET_POWER_INPUT | `01 9B` | 24 B + `4 × n`: `ver` = 1, `flags`, `pd_state`, `cc`, `type_c_current`, `chip_id`, u16 `imon_x16`, `supply_ma`, `contract_mv`, `contract_ma`, `requested_position`, `n`, `rx_messages:u16`, `tx_failed`, `hard_resets`, `i2c_errors:u16`, `pg_drops`, `last_rx`, then `n` × u32 source power data objects | USB-C power input. `flags`: bit 0 chip answered, 1 power good, 2 current fresh, 3 VBUS present, 4 contract, 5 PD on, 6 source offers received. `pd_state` 0 default power, 1 waiting for the source, 2 requested, 3 accepted, 4 contract, 5 no answer, 6 rejected, 7 bus error. `02 9B 01..03` are bench queries the library does not send. A build that has the command on a board without the input answers status 1 "No power-input hardware on this variant". Feature bit 16. |
 | CC | GET_CRASHREPORT | `01 CC` | 128 B raw | PJRC `arm_fault_info_struct` (44 B) + PJRC breadcrumbs. Not cleared by reading. Gated by firmware flags bit 3. |
@@ -443,8 +451,13 @@ Records follow back to back (`Telemetry.h`):
 - **CMD** (13–21 B): `cmd:u8, status:u8, plen:u8, request_bytes[plen ≤ 8]`.
 - **FRAME** (26 B): `idx:u16, pattern:u16, sd_load_us:u32, spi_us:u16,
   req_age_us:u32, superseded:u8, flags:u8`.
-- **STATE** (14 B): `kind:u8, code:u8, arg:u16`; kinds 1–14 as listed in
-  `Telemetry.h:118-145`.
+- **STATE** (14 B): `kind:u8, code:u8, arg:u16`; kinds as listed in
+  `Telemetry.h`. The library names kinds 1–14, 15 (an edge on Digital IO 3
+  or 4: `t_us` is the time of the edge, `code` bits 2:0 the port, bit 7 the
+  level after it, bit 6 an overflow marker, `arg` the port's count of
+  recorded edges) and 23 (the host timeout dropped a PWM duty: `code` bit 0
+  port 3, bit 1 port 4, `arg` the timeout in seconds); other kinds come as
+  their number.
 
 The intended drain loop: send `ack_seq = 0xFFFFFFFF` first, then
 `ack_seq = first_seq + n_records - 1` of the last block received, repeating
@@ -635,10 +648,10 @@ Firmware and JS disagree in the places below. The library follows the firmware.
 
 | Topic | Firmware | JS | Decision |
 |---|---|---|---|
-| Commands 0xB0/0xB1 (I2C bridge), 0xA5–0xA7 (analog cal) | Present, behind a feature bit | Encoded/decoded | Not in the library yet. They must be gated on their feature bit: a build without one answers with the CE 01 glyph. |
+| Commands 0xB1 (I2C transfer), 0xA5, 0xA6 (taking an analog calibration) | Present, behind a feature bit | Encoded/decoded | Not in the library yet (0xB0 and 0xA7, the reads, are). They must be gated on their feature bit: a build without one answers with the CE 01 glyph. |
 | SET_AO_LUT (0xA2), SET_PATTERN_ID (0x03), PSRAM (0x3A) | Implemented | Not encoded | Implement. |
 | GET_AO_VOLTAGE meaning | DAC hardware readback (quantized) | "last commanded level" | Document as readback. |
-| GET_ANALOG_IN length | 4 bytes | Optional 5th flags byte | Decode 4 bytes; tolerate a longer payload. |
+| GET_ANALOG_IN length | 5 bytes (4 before the flags byte) | Optional 5th flags byte | Decode the flags; a 4-byte reply has none set. |
 | GET_PATTERN_INFO byte 11 | The stored brightness range (a duty in an old file) | `stretch` / `dutyCycle` | Name it `stored_byte`; `brightness_range` is None for an old file. |
 | GET_HEALTH size/version | ver 5, 114 bytes (code); header comment still says ver 1 / 66 B | Decodes 55 B base + tails up to v5 | Decode by length like the JS, documenting v5. |
 | GET_CRASHREPORT gate | flags bit 3 | One comment says bit 2, another bit 3 | Bit 3. |

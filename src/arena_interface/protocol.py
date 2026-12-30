@@ -18,6 +18,8 @@ __all__ = [
     "AoMode",
     "ArenaState",
     "Capability",
+    "Dio34Mode",
+    "DioEdge",
     "DioRole",
     "ErrorCode",
     "Feature",
@@ -58,6 +60,16 @@ MAX_PATTERN_NAME = 63
 MAX_AO_LUT_ENTRIES = 21
 #: Highest analog-output level in millivolts.
 MAX_AO_MV = 5000
+#: Most 1 ms samples in one GET_ANALOG_SAMPLES reply.
+ANALOG_SAMPLES_MAX = 26
+#: 1 ms samples the controller keeps (about 4 s).
+ANALOG_SAMPLES_KEPT = 4096
+#: Largest PWM duty of Digital IO 3 and 4, in thousandths (always high).
+PWM_DUTY_MAX = 1000
+#: Shortest PWM period of Digital IO 3 and 4 in microseconds (10 kHz).
+PWM_PERIOD_MIN_US = 100
+#: Longest PWM period of Digital IO 3 and 4 in microseconds (1 Hz).
+PWM_PERIOD_MAX_US = 1_000_000
 #: Payload limit of GET_TELEMETRY_BLOCK record bytes.
 MAX_TELEMETRY_BYTES = 178
 
@@ -95,19 +107,27 @@ class Opcode(IntEnum):
     GET_PATTERN_BLOCK = 0x8C
     GET_SD_ARCHIVE = 0x8A
     PURGE_MEMORY = 0x8F
+    SET_DIO34_PWM = 0x92
+    GET_DIO34_PWM = 0x93
+    SET_METRONOME = 0x94
     GET_METRONOME = 0x95
+    GET_ANALOG_SAMPLES = 0x97
     GET_POWER_INPUT = 0x9B
     SET_AO_VOLTAGE = 0xA0
     GET_AO_VOLTAGE = 0xA1
     SET_AO_LUT = 0xA2
     SET_AO_MODE = 0xA3
     GET_ANALOG_IN = 0xA4
+    GET_ANALOG_CAL = 0xA7
     SET_TELEMETRY = 0xA8
     GET_TELEMETRY_BLOCK = 0xA9
     SET_DIGITAL_OUT = 0xAA
     GET_DIGITAL_OUT = 0xAB
     SET_DIO_ROLE = 0xAC
     GET_DIO_ROLE = 0xAD
+    SET_DIO34 = 0xAE
+    GET_DIO34 = 0xAF
+    GET_I2C_SCAN = 0xB0
     GET_ETHERNET_IP_ADDRESS = 0xC1
     GET_CONTROLLER_INFO = 0xC2
     SET_DIAG_OUTPUT = 0xC3
@@ -212,6 +232,22 @@ class DioRole(IntEnum):
     IN_TRIGGER = 1
     OUT_PROGRAMMABLE = 2
     OUT_DEBUG_FRAMESCAN = 3
+
+
+class Dio34Mode(IntEnum):
+    """Direction of Digital IO 3 and 4: the two ports share it."""
+
+    INPUTS = 0
+    OUTPUTS = 1
+
+
+class DioEdge(IntEnum):
+    """Edges of an input (Digital IO 3 or 4) the controller records."""
+
+    OFF = 0
+    RISING = 1
+    FALLING = 2
+    BOTH = 3
 
 
 class PanelStatus(IntEnum):

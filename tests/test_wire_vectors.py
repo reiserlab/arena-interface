@@ -28,6 +28,7 @@ from arena_interface.protocol import (
     AoMode,
     ArenaState,
     Capability,
+    Dio34Mode,
     DioRole,
     Feature,
     FirmwareFlag,
@@ -102,6 +103,18 @@ REQUESTS: dict[str, Callable[[], m.Request]] = {
     "set_ao_mode_0": lambda: m.set_ao_mode(AoMode.PROGRAMMABLE),
     "set_ao_mode_1": lambda: m.set_ao_mode(AoMode.FRAME_NUMBER),
     "get_analog_in": m.get_analog_in,
+    "i2c_scan": m.get_i2c_scan,
+    "analog_samples_latest": m.get_analog_samples,
+    "analog_samples_1": lambda: m.get_analog_samples(count=1),
+    "analog_samples_at": lambda: m.get_analog_samples(70000, 5),
+    "get_analog_cal": m.get_analog_cal,
+    "digital_out_4_low": lambda: m.set_digital_out(4, False),
+    "dio34_inputs": lambda: m.set_dio34(Dio34Mode.INPUTS),
+    "dio34_outputs": lambda: m.set_dio34(Dio34Mode.OUTPUTS),
+    "get_dio34": m.get_dio34,
+    "get_dio34_pwm": m.get_dio34_pwm,
+    "pwm_duty_3_250": lambda: m.set_dio34_pwm(3, 250),
+    "pwm_4_500_100ms": lambda: m.set_dio34_pwm(4, 500, 100_000),
     "digital_out_1_high": lambda: m.set_digital_out(1, True),
     "dio_role_1_in": lambda: m.set_dio_role(1, DioRole.IN_TRIGGER),
     "dio_role_2_out": lambda: m.set_dio_role(2, DioRole.OUT_PROGRAMMABLE),
@@ -123,20 +136,7 @@ REQUESTS: dict[str, Callable[[], m.Request]] = {
 }
 
 #: Requests of the file the library does not build yet, with the reason.
-REQUESTS_NOT_COVERED: dict[str, str] = {
-    "i2c_scan": "0xB0: not in the library yet",
-    "analog_samples_latest": "0x97: not in the library yet",
-    "analog_samples_1": "0x97: not in the library yet",
-    "analog_samples_at": "0x97: not in the library yet",
-    "get_analog_cal": "0xA7: not in the library yet",
-    "digital_out_4_low": "0xAA channels 3 and 4: not in the library yet",
-    "dio34_inputs": "0xAE: not in the library yet",
-    "dio34_outputs": "0xAE: not in the library yet",
-    "get_dio34": "0xAF: not in the library yet",
-    "get_dio34_pwm": "0x93: not in the library yet",
-    "pwm_duty_3_250": "0x92: not in the library yet",
-    "pwm_4_500_100ms": "0x92: not in the library yet",
-}
+REQUESTS_NOT_COVERED: dict[str, str] = {}
 
 
 @pytest.mark.parametrize("name", sorted(REQUESTS))
@@ -223,6 +223,93 @@ def _active_rows(payload: bytes, js: Js) -> None:
     )
     assert (int(rows.source), rows.stored) == (js["source"], js["stored"])
     assert RowsSource(rows.source).name.lower() == js["sourceName"]
+
+
+def _analog_samples(payload: bytes, js: Js) -> None:
+    got = m.decode_analog_samples(payload)
+    assert js["version"] == m.ANALOG_SAMPLES_VERSION
+    assert (got.calibrated1, got.calibrated2, got.supply_present) == (
+        js["ai1Calibrated"],
+        js["ai2Calibrated"],
+        js["supplyPresent"],
+    )
+    assert (got.next, got.first, len(got.samples)) == (
+        js["next"],
+        js["first"],
+        js["count"],
+    )
+    for mine, theirs in zip(got.samples, js["samples"], strict=True):
+        assert (mine.ain1_mv, mine.ain2_mv, mine.supply_ma) == (
+            theirs["ai1Mv"],
+            theirs["ai2Mv"],
+            theirs["supplyMa"],
+        )
+        assert (mine.ain1_held, mine.ain2_held, mine.supply_held) == (
+            theirs["ai1Held"],
+            theirs["ai2Held"],
+            theirs["supplyHeld"],
+        )
+        assert (mine.ain1_at_end, mine.ain2_at_end) == (
+            theirs["ai1AtEnd"],
+            theirs["ai2AtEnd"],
+        )
+
+
+def _i2c_scan(payload: bytes, js: Js) -> None:
+    assert js["ok"] and not js["noJack"]
+    assert list(m.decode_i2c_scan(payload)) == js["addresses"]
+
+
+def _analog_cal(payload: bytes, js: Js) -> None:
+    cal = m.decode_analog_cal(payload)
+    assert js["version"] == m.ANALOG_CAL_VERSION
+    assert (cal.adc_bits, cal.source) == (js["adcBits"], js["source"])
+    assert (cal.sd_copy_written, cal.one_good_copy) == (
+        js["sdCopyWritten"],
+        js["oneGoodCopy"],
+    )
+    # The JavaScript decoder does not name flags bit 6 (repeat channel 2).
+    assert cal.ch2_repeat == bool(js["flags"] & 0x40)
+    for mine, theirs in zip(cal.channels, js["channels"], strict=True):
+        assert (mine.valid, mine.method) == (theirs["valid"], theirs["method"])
+        assert (mine.raw_a, mine.mv_a) == (theirs["rawA"], theirs["mvA"])
+        assert (mine.raw_b, mine.mv_b) == (theirs["rawB"], theirs["mvB"])
+        assert (mine.deadband_mv, mine.unix_time) == (
+            theirs["deadbandMv"],
+            theirs["unixTime"],
+        )
+        assert (mine.held_a, mine.held_b) == (theirs["heldA"], theirs["heldB"])
+
+
+def _dio34(payload: bytes, js: Js) -> None:
+    got = m.decode_dio34(payload)
+    assert (got.present, got.recording) == (js["present"], js["recording"])
+    assert (int(got.mode), got.mode.name.lower()) == (js["modeCode"], js["mode"])
+    assert int(got.edges3) | int(got.edges4) << 2 == js["edges"]
+    assert (got.edges3.name.lower(), got.edges4.name.lower()) == (
+        js["edge3"],
+        js["edge4"],
+    )
+    assert (got.high3, got.high4) == (bool(js["level3"]), bool(js["level4"]))
+    assert got.overflow_episodes == js["overflowEpisodes"]
+
+
+def _dio34_pwm(payload: bytes, js: Js) -> None:
+    got = m.decode_dio34_pwm(payload)
+    assert js["ver"] == m.DIO34_PWM_VERSION
+    assert (got.present, got.outputs, got.running, got.timed_out) == (
+        js["present"],
+        js["outputs"],
+        js["running"],
+        js["timedOut"],
+    )
+    assert (got.duty3, got.duty4, got.period_us, got.periods) == (
+        js["duty3"],
+        js["duty4"],
+        js["periodUs"],
+        js["periods"],
+    )
+    assert (got.timeout_s, got.timeouts) == (js["timeoutS"], js["timeouts"])
 
 
 def _metronome(payload: bytes, js: Js) -> None:
@@ -336,11 +423,19 @@ def _pattern_info_flags(payload: bytes, js: Js) -> None:
 
 def _ao_voltage(payload: bytes, js: Js) -> None:
     assert m.decode_u16(payload) == js
+    status = m.decode_ao_status(payload)
+    assert status.mv == js and not status.powered_down
 
 
 def _analog_in(payload: bytes, js: Js) -> None:
     ain = m.decode_analog_in(payload)
     assert (ain.ain1_mv, ain.ain2_mv) == (js["ain1Mv"], js["ain2Mv"])
+    assert (ain.calibrated1, ain.calibrated2, ain.bits12) == (
+        js["cal1"],
+        js["cal2"],
+        js["bits12"],
+    )
+    assert (ain.at_end1, ain.at_end2) == (js["over1"], js["over2"])
 
 
 def _dio_role(payload: bytes, js: Js) -> None:
@@ -533,6 +628,11 @@ DECODERS: dict[str, Callable[[bytes, Js], None]] = {
     "G6StudioWire.decodePatternInfoFlags": _pattern_info_flags,
     "ArenaWireG6.decodeAoVoltage": _ao_voltage,
     "ArenaWireG6.decodeAnalogIn": _analog_in,
+    "G6StudioWire.decodeAnalogSamples": _analog_samples,
+    "ArenaWireG6.decodeI2cScan": _i2c_scan,
+    "ArenaWireG6.decodeAnalogCal": _analog_cal,
+    "ArenaWireG6.decodeDio34": _dio34,
+    "ArenaWireG6.decodeDio34Pwm": _dio34_pwm,
     "ArenaWireG6.decodeDioRole": _dio_role,
     "ArenaWireG6.decodeCrashReport": _crash_report,
     "ArenaWireG6.decodeSdInfo": _sd_info,
@@ -548,13 +648,7 @@ DECODERS: dict[str, Callable[[bytes, Js], None]] = {
 }
 
 #: Decoders of the file the library does not have yet, with the reason.
-DECODERS_NOT_COVERED: dict[str, str] = {
-    "G6StudioWire.decodeAnalogSamples": "0x97: not in the library yet",
-    "ArenaWireG6.decodeI2cScan": "0xB0: not in the library yet",
-    "ArenaWireG6.decodeAnalogCal": "0xA7: not in the library yet",
-    "ArenaWireG6.decodeDio34": "0xAF: not in the library yet",
-    "ArenaWireG6.decodeDio34Pwm": "0x93: not in the library yet",
-}
+DECODERS_NOT_COVERED: dict[str, str] = {}
 
 EXCHANGES = [
     pytest.param(e, id=f"{g}.{i} {e['js_decoder'].split('.')[1]} [{e['request']}]")

@@ -44,9 +44,14 @@ from .errors import (
 from .framing import Response
 from .messages import (
     ActiveRows,
+    AnalogCal,
     AnalogInputs,
+    AnalogOutStatus,
+    AnalogSamples,
     ControllerInfo,
     CrashReport,
+    Dio34Pwm,
+    Dio34Status,
     DioPort,
     FirmwareImageInfo,
     FirmwareRecord,
@@ -76,6 +81,7 @@ from .pattern import (
 )
 from .playback import LatePolicy, Pacer, Playback, PlaybackReport, run_sequence
 from .protocol import (
+    ANALOG_SAMPLES_MAX,
     MANIFEST_BIN_INDEX,
     MANIFEST_TXT_INDEX,
     PATTERN_BLOCK_MAX,
@@ -83,6 +89,8 @@ from .protocol import (
     AoLutMode,
     AoMode,
     Capability,
+    Dio34Mode,
+    DioEdge,
     DioRole,
     Feature,
     FirmwareFlag,
@@ -1871,15 +1879,64 @@ class IO:
         """Load and start an analog-output lookup table (1-21 levels)."""
         self._dev._send(m.set_ao_lut(values_mv, mode, step_hz))
 
+    def analog_out_status(self) -> AnalogOutStatus:
+        """The analog output's converter: its level, and how it starts."""
+        return m.decode_ao_status(self._dev._send(m.get_ao_voltage()).payload)
+
     def read_analog_in(self) -> AnalogInputs:
-        """Read both analog inputs (±10 V, uncalibrated)."""
+        """Read both analog inputs (±10 V).
+
+        The result says whether each reading is calibrated and whether an
+        input is at an end of its range.
+        """
         return m.decode_analog_in(self._dev._send(m.get_analog_in()).payload)
 
-    def set_digital_out(self, port: int, high: bool) -> None:
-        """Drive Digital IO port 1 or 2 high or low.
+    def analog_samples(
+        self, first: int | None = None, count: int = ANALOG_SAMPLES_MAX
+    ) -> AnalogSamples:
+        """Read stored 1 ms samples of the analog inputs and the supply current.
 
-        A port in role OFF becomes OUT_PROGRAMMABLE; a port in an input or
-        frame-scan role is refused.
+        The controller samples by itself, also while a display runs, and
+        keeps the last 4096 samples (about 4 s).
+
+        To read without a gap, ask for ``following`` of the reply before,
+        often enough: the samples of 4 s need 158 requests. If the ``first``
+        of a reply is later than the number asked for, the samples between
+        are lost.
+
+        Args:
+            first: Number of the first sample wanted; None for the latest
+                ``count`` samples.
+            count: Most samples in the reply, 1-26.
+
+        Raises:
+            UnsupportedCommand: The firmware does not keep the samples
+                (``Feature.MODES``).
+        """
+        reply = self._dev._send(m.get_analog_samples(first, count))
+        return m.decode_analog_samples(reply.payload)
+
+    def analog_calibration(self) -> AnalogCal:
+        """The stored calibration of the analog inputs.
+
+        Raises:
+            UnsupportedCommand: The firmware has no calibration
+                (``Capability.AI_CAL``).
+        """
+        return m.decode_analog_cal(self._dev._send(m.get_analog_cal()).payload)
+
+    def set_digital_out(self, port: int, high: bool) -> None:
+        """Drive a Digital IO port high or low.
+
+        Port 1 or 2: a port in role OFF becomes OUT_PROGRAMMABLE; a port in
+        an input or frame-scan role is refused. Port 3 or 4 (boards that
+        have them): the two must be outputs, see ``set_dio34``; the level
+        is the same as a PWM duty of 0 or 1000 and replaces a duty.
+
+        The level stays until you change it: closing the device, the end of
+        a trial and a program that ends leave it. ``Device.stop`` sets every
+        output low on firmware with the brightness range
+        (``Feature.RANGE``).
         """
         self._dev._send(m.set_digital_out(port, high))
 
@@ -1894,6 +1951,108 @@ class IO:
     def dio_roles(self) -> tuple[DioPort, DioPort]:
         """Roles and levels of Digital IO ports 1 and 2."""
         return m.decode_dio_role(self._dev._send(m.get_dio_role()).payload)
+
+    def set_dio34(
+        self,
+        mode: Dio34Mode,
+        *,
+        edges3: DioEdge = DioEdge.OFF,
+        edges4: DioEdge = DioEdge.OFF,
+    ) -> None:
+        """Make Digital IO 3 and 4 inputs or outputs (they share a direction).
+
+        As inputs, the controller can record their edges in the telemetry
+        (while telemetry events are on; ``StateKind.DIO_EDGE``). As outputs
+        they start low; drive them with ``set_digital_out`` or ``set_pwm``.
+        Going back to inputs ends any PWM.
+
+        The direction, the PWM period and the host timeout belong to both
+        ports: one part of a program should own the pair.
+
+        Args:
+            mode: Both inputs or both outputs.
+            edges3: Edges of port 3 to record (inputs only).
+            edges4: Edges of port 4 to record (inputs only).
+
+        Raises:
+            UnsupportedCommand: The firmware does not know the two ports.
+            CommandError: The firmware build does not drive them.
+        """
+        self._dev._send(m.set_dio34(mode, edges3, edges4))
+
+    def dio34(self) -> Dio34Status:
+        """Direction and levels of Digital IO 3 and 4.
+
+        ``present`` of the result says whether the firmware build drives
+        the ports, not whether the board has the connectors: a build that
+        runs on two board revisions cannot tell them apart.
+        """
+        return m.decode_dio34(self._dev._send(m.get_dio34()).payload)
+
+    def set_pwm(
+        self,
+        port: int | None = None,
+        duty: int | None = None,
+        *,
+        period_us: int | None = None,
+    ) -> Dio34Pwm:
+        """Set the PWM of Digital IO 3 and 4: for slow loads such as a heater.
+
+        The ports must be outputs (``set_dio34``). Both ports share one
+        period and go high together at its start.
+
+        Turn the output off yourself, in a ``finally``: ``set_pwm(port, 0)``
+        or ``Device.stop``. Closing the device does not. As a last line of
+        defense the controller sets a duty to 0 when it has received nothing
+        from any computer for the host timeout (10 s after a start, see
+        ``set_pwm_timeout``). That catches a computer that is gone. It does
+        not catch a program that still talks to the controller: any command
+        renews the timeout, also one from a sampling thread, a streamed
+        frame, or another program on the Ethernet port. A load that can
+        overheat needs its own cutoff.
+
+        Args:
+            port: 3 or 4, with ``duty``.
+            duty: Time high in thousandths of the period: 0 is low, 1000 is
+                high.
+            period_us: Period of both ports in microseconds, 100-1000000.
+                A new period starts the period again.
+
+        Returns:
+            The PWM state after the change. After a ``DeviceTimeout`` the
+            state is not known: read ``pwm()``.
+
+        Raises:
+            UnsupportedCommand: The firmware has no PWM, or is older than
+                the brightness range (``Feature.RANGE``).
+            CommandError: The ports are inputs, or the build drives none.
+        """
+        reply = self._dev._send(m.set_dio34_pwm(port, duty, period_us))
+        return m.decode_dio34_pwm(reply.payload)
+
+    def set_pwm_timeout(self, seconds: int) -> Dio34Pwm:
+        """Set the host timeout of the PWM (see ``set_pwm``).
+
+        Args:
+            seconds: 1-255, or 0 for no timeout: a duty then stays when the
+                computer stops talking to the controller.
+        """
+        reply = self._dev._send(m.set_dio34_pwm_timeout(seconds))
+        return m.decode_dio34_pwm(reply.payload)
+
+    def pwm(self) -> Dio34Pwm:
+        """PWM state of Digital IO 3 and 4."""
+        return m.decode_dio34_pwm(self._dev._send(m.get_dio34_pwm()).payload)
+
+    def i2c_scan(self) -> tuple[int, ...]:
+        """7-bit addresses of the devices that answer on the board's I2C jack.
+
+        Raises:
+            UnsupportedCommand: The board has no I2C jack
+                (``Feature.QWIIC``).
+            CommandError: The bus is busy or does not work.
+        """
+        return m.decode_i2c_scan(self._dev._send(m.get_i2c_scan()).payload)
 
 
 class Diagnostics:
@@ -1910,6 +2069,16 @@ class Diagnostics:
     def metronome(self) -> MetronomeStatus:
         """Counters of the clock that sends frames: late and skipped sends."""
         return m.decode_metronome(self._dev._send(m.get_metronome()).payload)
+
+    def clear_metronome(self) -> MetronomeStatus:
+        """Clear the counters of the send clock and return them.
+
+        ``ticks`` and ``samples`` are not cleared. For one measurement it is
+        better to read ``metronome()`` before and after and take the
+        difference: cleared counters are gone, also for other programs that
+        read them.
+        """
+        return m.decode_metronome(self._dev._send(m.set_metronome()).payload)
 
     def power_input(self) -> PowerInputStatus:
         """State of the USB-C power input (boards that have one).

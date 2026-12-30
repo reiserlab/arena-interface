@@ -464,7 +464,8 @@ io = dev.io
 io.analog_out = 2500                         # mV, 0-5000; reads back from the DAC
 io.load_analog_table([0, 2500, 5000])        # follows the frame index (1-21 levels)
 io.set_analog_out_mode(AoMode.FRAME_NUMBER)  # 0 V first frame .. 5 V last frame
-io.read_analog_in()                          # AnalogInputs(ain1_mv, ain2_mv), uncalibrated
+io.read_analog_in()                          # AnalogInputs(ain1_mv, ain2_mv, ...)
+io.analog_out_status()                       # the converter: level, power-on default
 
 io.dio_roles()                               # roles and levels of ports 1 and 2
 io.set_dio_role(1, DioRole.OUT_PROGRAMMABLE)
@@ -474,8 +475,79 @@ io.read_digital()
 
 Port 2 starts as the external-trigger input for the triggered and gated
 panel modes; the controller refuses to drive it until its role is changed.
-The analog inputs are not calibrated in firmware; example 23 shows a loopback
-calibration.
+
+`read_analog_in()` says whether each reading is calibrated (a calibration is
+stored in the controller) and whether an input is at an end of its range.
+`io.analog_calibration()` reads the stored calibration (firmware with
+`Capability.AI_CAL`); the library does not take one. Example 23 shows a
+loopback check.
+
+### Samples the controller takes by itself
+
+The controller samples both analog inputs, and on boards that measure it the
+supply current, once a millisecond, also while a display runs. It keeps the
+last 4096 samples (about 4 s). Read them in runs of up to 26:
+
+```python
+run = dev.io.analog_samples()                  # the latest 26
+for s in run.samples:
+    print(s.ain1_mv, s.ain2_mv, s.supply_ma)
+more = dev.io.analog_samples(run.following)    # read on from there
+if more.first > run.following:
+    ...                                        # samples between are lost
+```
+
+Always read on from `following`, the number after the last sample you have.
+`next` is where the controller is, which can be far ahead. A full second of
+samples takes 39 requests, so a reader that wants every sample must ask that
+often and must check `first` of each reply: a long SD transfer or a panel
+scan can hold the link for longer than the 4 s the controller keeps. A
+sample that is "held" repeats the one before: the converter gave no value in
+that millisecond.
+
+### Digital IO 3 and 4
+
+Boards with Digital IO 3 and 4 drive the two ports with one direction: both
+are inputs (after a start) or both are outputs. `dev.io.dio34().present` says
+that the firmware build drives them; a build that runs on two board
+revisions cannot tell whether the connectors are there.
+
+```python
+io.set_dio34(Dio34Mode.INPUTS, edges3=DioEdge.RISING)   # record rising edges
+io.dio34()                                   # direction, levels
+
+io.set_dio34(Dio34Mode.OUTPUTS)              # both low
+try:
+    io.set_digital_out(3, True)
+    io.set_pwm(4, 250, period_us=100_000)    # 25 % at 10 Hz, e.g. a heater
+    io.pwm()                                 # duties, period, host timeout
+    ...
+finally:
+    dev.stop()                               # dark, and every output off
+```
+
+Recorded edges come with the telemetry (`StateKind.DIO_EDGE`). The PWM is
+for slow loads, and both ports share one period, one direction and one host
+timeout: let one part of your program own the pair.
+
+**Turn outputs off yourself.** An output stays as it is when the device is
+closed, when a trial ends and when your program ends. `dev.stop()` sets every
+output low (firmware with the brightness range; the PWM commands need that
+firmware). The controller's host timeout is only a last line of defense: it
+sets a PWM duty to 0 when the controller has received nothing from any
+computer for 10 s (`io.set_pwm_timeout()`). Any command renews it, also one
+from a sampling thread, a streamed frame, or another program on the Ethernet
+port, so it catches a computer that is gone, not a program that hangs while
+something else keeps talking. A level set with `set_digital_out` is not
+watched at all. A load that can overheat needs its own cutoff.
+
+After a `DeviceTimeout` on a command that sets an output, the output's state
+is not known: read it (`io.pwm()`, `io.dio34()`) before you go on.
+
+### I2C jack
+
+`io.i2c_scan()` gives the addresses of the devices that answer on the
+board's I2C jack (firmware with `Feature.QWIIC`).
 
 ## Telemetry: what the arena actually displayed
 

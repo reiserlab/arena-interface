@@ -85,7 +85,14 @@ listed here only to group the reference by topic.
         - PatternInfo
         - OperatingModeStatus
         - AnalogInputs
+        - AnalogOutStatus
+        - AnalogSamples
+        - AnalogSample
+        - AnalogCal
+        - AnalogCalChannel
         - DioPort
+        - Dio34Status
+        - Dio34Pwm
         - Health
         - HealthLoad
         - WatchdogStatus
@@ -121,6 +128,8 @@ listed here only to group the reference by topic.
         - GrayLevel
         - ArenaState
         - DioRole
+        - Dio34Mode
+        - DioEdge
         - AoMode
         - AoLutMode
         - Capability

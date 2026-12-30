@@ -43,10 +43,15 @@ import serial
 from ._crc import crc8_autosar, crc16_ccitt_false, crc32
 from .messages import INVENTORY_PAGE_PANELS, FirmwareRecord, Requirement
 from .protocol import (
+    ANALOG_SAMPLES_KEPT,
+    ANALOG_SAMPLES_MAX,
     DURATION_TICK_S,
     FRAME_PREFIX_SIZE,
     MANIFEST_BIN_INDEX,
     PATTERN_BLOCK_MAX,
+    PWM_DUTY_MAX,
+    PWM_PERIOD_MAX_US,
+    PWM_PERIOD_MIN_US,
     RANGE_MAX,
     ArenaState,
     Capability,
@@ -81,6 +86,7 @@ _DEFAULT_FLAGS = (
     | FirmwareFlag.FREE_RUNNING_REFRESH
     | FirmwareFlag.SD_FAST_PATH
     | FirmwareFlag.SD_DIAG
+    | FirmwareFlag.DIO34
 )
 _DEFAULT_CAPS = (
     Capability.G6_MODE
@@ -94,6 +100,7 @@ _DEFAULT_FEATURES = (
     | Feature.PANEL_REPLY_CHECK
     | Feature.PSRAM_RANGE
     | Feature.PANEL_TAIL
+    | Feature.DIO34_PWM
     | Feature.PANEL_IDENTITY
     | Feature.BOOT_SCAN_FLAG
     | Feature.PATTERN_BLOCK_READ
@@ -138,6 +145,13 @@ _GATES: dict[int, Requirement] = {
     Opcode.SET_OPERATING_MODE: Feature.MODES,
     Opcode.GET_OPERATING_MODE: Feature.MODES,
     Opcode.GET_METRONOME: Feature.MODES,
+    Opcode.SET_METRONOME: Feature.MODES,
+    Opcode.GET_ANALOG_SAMPLES: Feature.MODES,
+    Opcode.GET_ANALOG_CAL: Capability.AI_CAL,
+    Opcode.SET_DIO34: FirmwareFlag.DIO34,
+    Opcode.GET_DIO34: FirmwareFlag.DIO34,
+    Opcode.SET_DIO34_PWM: Feature.DIO34_PWM,
+    Opcode.GET_DIO34_PWM: Feature.DIO34_PWM,
     Opcode.GET_POWER_INPUT: Feature.POWER_INPUT,
     Opcode.GET_ACTIVE_ROWS: FirmwareRecord(2),
     Opcode.PANEL_INVENTORY_SCAN: Feature.PANEL_INVENTORY,
@@ -311,14 +325,24 @@ class FakeController:
         build_date: Reported build date.
 
     Attributes:
-        analog_in: Millivolts reported on Analog In 1 and 2.
+        analog_in: Millivolts reported on Analog In 1 and 2. The stored
+            1 ms samples (GET_ANALOG_SAMPLES) follow the values as they were
+            set over time; with ``analog_loopback`` they use the output
+            level of the moment they are read.
         analog_loopback: ``(gain, offset_mv)`` to simulate a cable from the
             analog output to Analog In 1 (``ain1 = gain * out + offset``), or
             None.
         analog_out_fault: When True, the converter of Analog Out does not
             answer: SET_AO_VOLTAGE is refused, and STOP_DISPLAY stops the
             display but reports the failure and leaves the voltage.
+        analog_calibrated: Whether Analog In 1 and 2 have a stored
+            calibration (firmware with ``Capability.AI_CAL`` only).
         dio_inputs: BNC levels seen on Digital IO ports in an input role.
+        dio34_present: Whether the board has Digital IO 3 and 4.
+        dio34_inputs: BNC levels seen on Digital IO 3 and 4 as inputs.
+        i2c_devices: 7-bit addresses of the devices on the I2C jack
+            (firmware with ``Feature.QWIIC``).
+        i2c_fault: When True, the I2C bus does not work: a scan fails.
         files: The card's files, ``{file name: contents}``: the patterns
             (``.pat``) and, if you put them there, ``MANIFEST.bin`` and
             ``MANIFEST.txt``.
@@ -391,13 +415,19 @@ class FakeController:
         self.files: dict[str, bytes] = _CardFiles(self._files_changed, patterns)
         self.pattern_temp: bytes | None = None
         self.firmware_image: bytes | None = None
-        self.analog_in: tuple[int, int] = (0, 0)
+        self._analog_steps: list[tuple[float, tuple[int, int]]] = []
+        self.analog_in = (0, 0)
         self.analog_loopback: tuple[float, float] | None = None
         self.analog_out_fault = False
         self.absent_panels: set[int] = set()
         self.sweep_reads = 0
         self._panel_crc: dict[int, int] = {}  # firmware each panel runs
+        self.analog_calibrated: tuple[bool, bool] = (True, True)
         self.dio_inputs: list[bool] = [False, False]
+        self.dio34_present = True
+        self.dio34_inputs: list[bool] = [False, False]
+        self.i2c_devices: list[int] = []
+        self.i2c_fault = False
         self.response_delay = 0.0
         self.muted = False
         self.received: list[bytes] = []
@@ -511,6 +541,19 @@ class FakeController:
         self._ao_lut: list[int] = []
         self._dio_role = [2, 1]  # port 1 out_programmable (low), port 2 in_trigger
         self._dio_out = [False, False]
+        self._dio34_mode = 0  # inputs after a start
+        self._dio34_edges = 0
+        self._pwm_duty = [0, 0]  # thousandths; 0 = low, 1000 = high
+        self._pwm_watched = [False, False]  # set with SET_DIO34_PWM
+        self._pwm_period_us = 1000
+        self._pwm_since = now  # up to here the periods are counted
+        self._pwm_phase0 = now  # start of a period: both ports go high
+        self._pwm_periods = 0.0
+        self._pwm_timeout_s = 10
+        self._pwm_timed_out = False
+        self._pwm_timeouts = 0
+        self._host_heard = now
+        self._met_zero = (0, 0.0)  # ticks and frames when last cleared
         self._legacy_seek = False
         self._no_skip = False
         self._cmd70 = 0
@@ -784,6 +827,8 @@ class FakeController:
         """Process bytes from the host and return the bytes sent back."""
         with self.lock:
             self._tick()
+            if data:  # a command, a streamed frame, bytes of a transfer
+                self._host_heard_from()
             self._parse_buf += data
             out = bytearray()
             while True:
@@ -917,7 +962,12 @@ class FakeController:
             response = _resp(echo, 1, "Unknown command")
         else:
             response = handler(self, p)
-        if op != Opcode.GET_TELEMETRY_BLOCK:
+        # Reads a host polls many times a second get no CMD record: the
+        # telemetry drain, and a successful read of the analog samples.
+        polled = op == Opcode.GET_TELEMETRY_BLOCK or (
+            op == Opcode.GET_ANALOG_SAMPLES and response[1] == 0
+        )
+        if not polled:
             echo_op = response[2]
             plen = min(len(p), 8)
             self._record(
@@ -981,6 +1031,7 @@ class FakeController:
             for i, role in enumerate(self._dio_role):
                 if role == DioRole.OUT_PROGRAMMABLE:
                     self._dio_out[i] = False
+            self._pwm_off()  # Digital IO 3 and 4 low; they stay outputs
         self._enter_all_off()
         if not outputs_ok:
             return _resp(
@@ -1386,8 +1437,12 @@ class FakeController:
         return _resp(op, 0, p)
 
     def _get_ao(self, p: bytes) -> bytes:
+        if self.analog_out_fault:
+            return _resp(Opcode.GET_AO_VOLTAGE, 1, "I2C read failed (boot status 0x00)")
         code = self._ao_mv * 4095 // 5000
-        return _resp(Opcode.GET_AO_VOLTAGE, 0, struct.pack("<H", code * 5000 // 4095))
+        # Level, status at the start, power-on default, power-down bits.
+        payload = struct.pack("<HBHB", code * 5000 // 4095, 0, 0, 0)
+        return _resp(Opcode.GET_AO_VOLTAGE, 0, payload)
 
     def _set_ao_lut(self, p: bytes) -> bytes:
         op = Opcode.SET_AO_LUT
@@ -1424,13 +1479,100 @@ class FakeController:
                 self._ao_mv = self._cur_frame * 5000 // (n - 1) if n > 1 else 0
         return _resp(op)
 
-    def _analog_in(self, p: bytes) -> bytes:
-        ain1, ain2 = self.analog_in
+    @property
+    def analog_in(self) -> tuple[int, int]:
+        """Millivolts on Analog In 1 and 2."""
+        return self._analog_steps[-1][1]
+
+    @analog_in.setter
+    def analog_in(self, mv: tuple[int, int]) -> None:
+        now = time.monotonic()
+        # Keep the steps the stored samples can still show, and one before.
+        horizon = now - ANALOG_SAMPLES_KEPT / 1000 - 1.0
+        steps = self._analog_steps
+        while len(steps) > 1 and steps[1][0] < horizon:
+            del steps[0]
+        steps.append((now, (int(mv[0]), int(mv[1]))))
+
+    def _analog_at(self, when: float) -> tuple[int, int]:
+        """The inputs at a time: the last values set before it."""
+        value = self._analog_steps[0][1]
+        for t, mv in self._analog_steps:
+            if t > when:
+                break
+            value = mv
+        return self._with_loopback(value)
+
+    def _analog_now(self) -> tuple[int, int]:
+        return self._with_loopback(self.analog_in)
+
+    def _with_loopback(self, mv: tuple[int, int]) -> tuple[int, int]:
+        ain1, ain2 = mv
         if self.analog_loopback is not None:
             gain, offset = self.analog_loopback
             code = self._ao_mv * 4095 // 5000  # what the 12-bit DAC really outputs
             ain1 = max(-10000, min(10000, round(gain * code * 5000 / 4095 + offset)))
-        return _resp(Opcode.GET_ANALOG_IN, 0, struct.pack("<hh", ain1, ain2))
+        return ain1, ain2
+
+    def _analog_cal_flags(self) -> int:
+        if Capability.AI_CAL not in self.capabilities:
+            return 0
+        return self.analog_calibrated[0] | self.analog_calibrated[1] << 1
+
+    def _analog_in(self, p: bytes) -> bytes:
+        ain1, ain2 = self._analog_now()
+        flags = (
+            self._analog_cal_flags()
+            | 0x04  # the converter runs at 12 bits
+            | (0x08 if abs(ain1) >= 10000 else 0)
+            | (0x10 if abs(ain2) >= 10000 else 0)
+        )
+        return _resp(Opcode.GET_ANALOG_IN, 0, struct.pack("<hhB", ain1, ain2, flags))
+
+    def _analog_samples(self, p: bytes) -> bytes:
+        op = Opcode.GET_ANALOG_SAMPLES
+        if len(p) != 5:
+            return _resp(op, 1, "Expected [06 97 first u32 max u8]")
+        first, most = struct.unpack("<IB", p)
+        if most == 0 or most > ANALOG_SAMPLES_MAX:
+            most = ANALOG_SAMPLES_MAX
+        # One sample a millisecond since the start; the last 4096 are kept.
+        next_number = max(0, int((time.monotonic() - self._boot_time) * 1000))
+        if first == 0xFFFFFFFF:
+            first = max(next_number - most, 0)
+        first = max(first, next_number - ANALOG_SAMPLES_KEPT)
+        first = min(first, next_number)  # a number not yet taken: none
+        count = min(most, next_number - first)
+        supply = Feature.POWER_INPUT in self.features
+        samples = b""
+        for number in range(first, first + count):
+            ain1, ain2 = self._analog_at(self._boot_time + number / 1000)
+            samples += struct.pack(
+                "<hhHB",
+                ain1,
+                ain2,
+                180 if supply else 0,
+                (0 if supply else 0x04)
+                | (0x08 if abs(ain1) >= 10000 else 0)
+                | (0x10 if abs(ain2) >= 10000 else 0),
+            )
+        flags = self._analog_cal_flags() | (0x04 if supply else 0)
+        header = struct.pack("<BBIIB", 1, flags, next_number, first, count)
+        return _resp(op, 0, header + samples)
+
+    def _analog_cal(self, p: bytes) -> bytes:
+        # Version 2, a 12-bit converter; source 1 = the EEPROM, 0 = nothing
+        # stored; flags bit 0 = the SD copy is written.
+        stored = any(self.analog_calibrated)
+        record = bytes([2, 12, 1 if stored else 0, 0x01 if stored else 0])
+        for calibrated in self.analog_calibrated:
+            if calibrated:  # two points: 0 V and 5 V, method 3
+                record += struct.pack(
+                    "<BHhHhHI", 3, 0x8143, 0, 0xC1E4, 5000, 0, 1798675200
+                )
+            else:
+                record += bytes(15)
+        return _resp(Opcode.GET_ANALOG_CAL, 0, record)
 
     def _dio_level(self, port: int) -> bool:
         if self._dio_role[port] in (2, 3):
@@ -1442,8 +1584,18 @@ class FakeController:
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 AA channel state]")
         channel, state = p
+        if channel in (3, 4) and FirmwareFlag.DIO34 in self.firmware_flags:
+            refusal = self._dio34_refusal(channel)
+            if refusal:
+                return _resp(op, 1, refusal)
+            # A static level: not watched by the host timeout.
+            self._pwm_advance()
+            self._pwm_duty[channel - 3] = PWM_DUTY_MAX if state else 0
+            self._pwm_watched[channel - 3] = False
+            return _resp(op)
         if channel not in (1, 2):
-            return _resp(op, 1, "channel must be 1 or 2")
+            known = FirmwareFlag.DIO34 in self.firmware_flags
+            return _resp(op, 1, f"channel must be 1 {'to 4' if known else 'or 2'}")
         i = channel - 1
         if self._dio_role[i] == 0:
             self._dio_role[i], self._dio_out[i] = 2, False
@@ -1462,6 +1614,179 @@ class FakeController:
         return _resp(
             Opcode.GET_DIGITAL_OUT, 0, bytes([self._dio_level(0), self._dio_level(1)])
         )
+
+    # -- Digital IO 3 and 4: one direction for both, PWM as outputs --------
+
+    def _dio34_refusal(self, channel: int) -> str | None:
+        if not self.dio34_present:
+            return "this board has no Digital IO 3/4"
+        if channel not in (3, 4):
+            return "channel must be 3 or 4"
+        if self._dio34_mode != 1:
+            return "Digital IO 3/4 are inputs - SET_DIO34 (0xAE) mode 1 first"
+        return None
+
+    def _pwm_running(self) -> bool:
+        return self._dio34_mode == 1 and any(
+            0 < duty < PWM_DUTY_MAX for duty in self._pwm_duty
+        )
+
+    def _pwm_advance(self) -> None:
+        """Count the periods up to now (call before a change)."""
+        now = time.monotonic()
+        if self._pwm_running():
+            self._pwm_periods += (now - self._pwm_since) * 1e6 / self._pwm_period_us
+        self._pwm_since = now
+
+    def _pwm_off(self) -> None:
+        self._pwm_advance()
+        self._pwm_duty = [0, 0]
+        self._pwm_watched = [False, False]
+
+    def _host_heard_from(self) -> None:
+        """Bytes arrived: first drop duties the host timeout has ended.
+
+        The firmware drops them when the timeout passes; here that shows
+        when the host next sends something, which is when it can look.
+        """
+        now = time.monotonic()
+        quiet = now - self._host_heard
+        self._host_heard = now
+        if not self._pwm_timeout_s or quiet <= self._pwm_timeout_s:
+            return
+        watched = [
+            i for i in range(2) if self._pwm_watched[i] and self._pwm_duty[i] > 0
+        ]
+        if watched:
+            self._pwm_advance()
+            for i in watched:
+                self._pwm_duty[i], self._pwm_watched[i] = 0, False
+            self._pwm_timed_out = True
+            self._pwm_timeouts = min(self._pwm_timeouts + 1, 255)
+            ports = sum(1 << i for i in watched)
+            self._record_state(23, ports, self._pwm_timeout_s)  # ST_PWM_TIMEOUT
+
+    def _dio34_level(self, i: int) -> bool:
+        if self._dio34_mode == 0:
+            return self.dio34_inputs[i]
+        duty = self._pwm_duty[i]
+        if duty in (0, PWM_DUTY_MAX):
+            return duty == PWM_DUTY_MAX
+        phase = (time.monotonic() - self._pwm_phase0) * 1e6 % self._pwm_period_us
+        return phase < duty * self._pwm_period_us / PWM_DUTY_MAX
+
+    def _set_dio34(self, p: bytes) -> bytes:
+        op = Opcode.SET_DIO34
+        if len(p) != 2:
+            return _resp(op, 1, "Expected [03 AE mode edges]")
+        mode, edges = p
+        if not self.dio34_present:
+            return _resp(op, 1, "this board has no Digital IO 3/4")
+        if mode > 1:
+            return _resp(op, 1, "mode must be 0=inputs 1=outputs")
+        if edges & 0xF0:
+            return _resp(op, 1, "edges bits 7:4 are reserved and must be 0")
+        if mode == 1 and edges:
+            return _resp(op, 1, "edge logging needs mode 0 (inputs)")
+        if mode != self._dio34_mode:
+            self._pwm_off()  # as inputs, and as new outputs: both low
+            self._pwm_timed_out = False
+        self._dio34_mode, self._dio34_edges = mode, edges
+        return _resp(op)
+
+    def _get_dio34(self, p: bytes) -> bytes:
+        op = Opcode.GET_DIO34
+        if not self.dio34_present:
+            return _resp(op, 0, bytes(7))
+        flags = 0x01 | (0x02 if self._telemetry_events else 0)
+        payload = bytes(
+            [
+                flags,
+                self._dio34_mode,
+                self._dio34_edges,
+                self._dio34_level(0),
+                self._dio34_level(1),
+                0,
+                0,
+            ]
+        )
+        return _resp(op, 0, payload)
+
+    def _pwm_record(self, op: int) -> bytes:
+        self._pwm_advance()
+        flags = (
+            (0x01 if self.dio34_present else 0)
+            | (0x02 if self._dio34_mode == 1 else 0)
+            | (0x04 if self._pwm_running() else 0)
+            | (0x08 if self._pwm_timed_out else 0)
+        )
+        payload = struct.pack(
+            "<BBHHIIBB",
+            1,
+            flags,
+            self._pwm_duty[0],
+            self._pwm_duty[1],
+            self._pwm_period_us,
+            int(self._pwm_periods) & 0xFFFFFFFF,
+            self._pwm_timeout_s,
+            self._pwm_timeouts,
+        )
+        return _resp(op, 0, payload)
+
+    def _set_pwm(self, p: bytes) -> bytes:
+        op = Opcode.SET_DIO34_PWM
+        if len(p) == 1:  # the host timeout, in every mode
+            self._pwm_timeout_s = p[0]
+            return self._pwm_record(op)
+        if len(p) not in (3, 4, 7):
+            return _resp(
+                op,
+                1,
+                "Expected [02 92 timeout], [04 92 channel duty16], "
+                "[05 92 period32] or [08 92 channel duty16 period32]",
+            )
+        has_duty, has_period = len(p) != 4, len(p) != 3
+        channel = duty = period = 0
+        if has_duty:
+            channel, duty = struct.unpack_from("<BH", p)
+        if has_period:
+            period = struct.unpack_from("<I", p, 3 if has_duty else 0)[0]
+        # Everything is checked, then applied in one step.
+        if not self.dio34_present:
+            return _resp(op, 1, "this board has no Digital IO 3/4")
+        if has_duty and channel not in (3, 4):
+            return _resp(op, 1, "channel must be 3 or 4")
+        if has_duty and duty > PWM_DUTY_MAX:
+            return _resp(op, 1, "duty must be 0 to 1000")
+        if has_period and not PWM_PERIOD_MIN_US <= period <= PWM_PERIOD_MAX_US:
+            return _resp(op, 1, "period must be 100 to 1000000 us")
+        if self._dio34_mode != 1:
+            return _resp(
+                op, 1, "Digital IO 3/4 are inputs - SET_DIO34 (0xAE) mode 1 first"
+            )
+        self._pwm_advance()
+        was_running = self._pwm_running()
+        if has_duty:
+            self._pwm_duty[channel - 3] = duty
+            self._pwm_watched[channel - 3] = duty > 0
+            self._pwm_timed_out = False
+        if has_period:
+            self._pwm_period_us = period
+        if has_period or not was_running:
+            self._pwm_phase0 = self._pwm_since  # a period starts now
+        return self._pwm_record(op)
+
+    def _get_pwm(self, p: bytes) -> bytes:
+        return self._pwm_record(Opcode.GET_DIO34_PWM)
+
+    def _i2c_scan(self, p: bytes) -> bytes:
+        op = Opcode.GET_I2C_SCAN
+        if Feature.QWIIC not in self.features:
+            return _resp(op, 1, "No Qwiic jack on this hardware variant")
+        if self.i2c_fault:
+            return _resp(op, 4, "I2C bus error/timeout during scan")
+        found = sorted({a for a in self.i2c_devices if 0x08 <= a <= 0x77})
+        return _resp(op, 0, bytes([len(found), *found]))
 
     def _set_dio_role(self, p: bytes) -> bytes:
         op = Opcode.SET_DIO_ROLE
@@ -1569,9 +1894,26 @@ class FakeController:
             bytes([self.rows, self.build_rows, self.cols, self.rows_source]),
         )
 
+    def _set_metronome(self, p: bytes) -> bytes:
+        op = Opcode.SET_METRONOME
+        if len(p) != 1 or p[0] & ~0x01:
+            return _resp(
+                op, 1, "Expected [02 94 flags], flags bit0 = clear the counters"
+            )
+        if p[0] & 0x01:
+            # The counters; the tick count and the sample count go on.
+            self._tick()
+            ticks = int((time.monotonic() - self._boot_time) * _METRONOME_HZ)
+            self._met_zero = (ticks, self._metronome_frames)
+        return self._metronome_record(op)
+
     def _metronome(self, p: bytes) -> bytes:
+        return self._metronome_record(Opcode.GET_METRONOME)
+
+    def _metronome_record(self, op: int) -> bytes:
         self._tick()
         ticks = int((time.monotonic() - self._boot_time) * _METRONOME_HZ)
+        counted = ticks - self._met_zero[0]  # since the counters were cleared
         flags = (0x01 if self._display_running() else 0) | (
             0x02 if Feature.POWER_INPUT in self.features else 0
         )
@@ -1584,19 +1926,19 @@ class FakeController:
             self._pairs(),
             0,  # lost ticks
             ticks & 0xFFFFFFFF,
-            int(self._metronome_frames) & 0xFFFFFFFF,
+            int(self._metronome_frames - self._met_zero[1]) & 0xFFFFFFFF,
             0,  # late slots
             0,  # skipped slots
             0,  # skipped frames
-            ticks * 3 // 4 & 0xFFFFFFFF,  # conversions taken
-            ticks // 8 & 0xFFFFFFFF,  # conversions skipped
+            counted * 3 // 4 & 0xFFFFFFFF,  # conversions taken
+            counted // 8 & 0xFFFFFFFF,  # conversions skipped
             0,  # conversions missed
             ticks // 8 & 0xFFFFFFFF,  # 1 ms samples
             0,  # samples held
             38,  # longest tick interrupt, µs
             1100 if self._display_running() else 0,  # last frame, µs
         )
-        return _resp(Opcode.GET_METRONOME, 0, payload)
+        return _resp(op, 0, payload)
 
     def _power_input(self, p: bytes) -> bytes:
         op = Opcode.GET_POWER_INPUT
@@ -2069,6 +2411,14 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.SET_AO_LUT: FakeController._set_ao_lut,
     Opcode.SET_AO_MODE: FakeController._set_ao_mode,
     Opcode.GET_ANALOG_IN: FakeController._analog_in,
+    Opcode.GET_ANALOG_SAMPLES: FakeController._analog_samples,
+    Opcode.GET_ANALOG_CAL: FakeController._analog_cal,
+    Opcode.SET_DIO34: FakeController._set_dio34,
+    Opcode.GET_DIO34: FakeController._get_dio34,
+    Opcode.SET_DIO34_PWM: FakeController._set_pwm,
+    Opcode.GET_DIO34_PWM: FakeController._get_pwm,
+    Opcode.GET_I2C_SCAN: FakeController._i2c_scan,
+    Opcode.SET_METRONOME: FakeController._set_metronome,
     Opcode.SET_DIGITAL_OUT: FakeController._set_dout,
     Opcode.GET_DIGITAL_OUT: FakeController._get_dout,
     Opcode.SET_DIO_ROLE: FakeController._set_dio_role,

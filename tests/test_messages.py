@@ -14,6 +14,8 @@ from arena_interface.protocol import (
     AoMode,
     ArenaState,
     Capability,
+    Dio34Mode,
+    DioEdge,
     DioRole,
     Feature,
     FirmwareFlag,
@@ -63,6 +65,23 @@ FRAMES = [
     (m.set_ao_mode(AoMode.FRAME_NUMBER), "02 a3 01"),
     (m.get_analog_in(), "01 a4"),
     (m.set_digital_out(2, True), "03 aa 02 01"),
+    (m.set_digital_out(4, False), "03 aa 04 00"),
+    (m.get_analog_samples(), "06 97 ff ff ff ff 1a"),
+    (m.get_analog_samples(count=1), "06 97 ff ff ff ff 01"),
+    (m.get_analog_samples(70000, 5), "06 97 70 11 01 00 05"),
+    (m.get_analog_cal(), "01 a7"),
+    (m.set_dio34(Dio34Mode.INPUTS), "03 ae 00 00"),
+    (m.set_dio34(Dio34Mode.OUTPUTS), "03 ae 01 00"),
+    (m.set_dio34(Dio34Mode.INPUTS, DioEdge.RISING, DioEdge.BOTH), "03 ae 00 0d"),
+    (m.get_dio34(), "01 af"),
+    (m.set_dio34_pwm(3, 250), "04 92 03 fa 00"),
+    (m.set_dio34_pwm(period_us=1000), "05 92 e8 03 00 00"),
+    (m.set_dio34_pwm(4, 500, 100_000), "08 92 04 f4 01 a0 86 01 00"),
+    (m.set_dio34_pwm_timeout(0), "02 92 00"),
+    (m.get_dio34_pwm(), "01 93"),
+    (m.get_i2c_scan(), "01 b0"),
+    (m.set_metronome(), "02 94 01"),
+    (m.set_metronome(clear=False), "02 94 00"),
     (m.get_digital_out(), "01 ab"),
     (m.set_dio_role(1, DioRole.IN_TRIGGER), "03 ac 01 01"),
     (m.get_dio_role(), "01 ad"),
@@ -189,6 +208,17 @@ def test_slow_commands_have_long_timeouts() -> None:
         (m.get_telemetry_block(), FirmwareFlag.TELEMETRY),
         (m.get_crash_report(), FirmwareFlag.CRASH_REPORT),
         (m.get_sd_info(), FirmwareFlag.SD_FAST_PATH),
+        (m.get_analog_samples(), Feature.MODES),
+        (m.set_metronome(), Feature.MODES),
+        (m.get_analog_cal(), Capability.AI_CAL),
+        (m.set_digital_out(2, True), None),
+        (m.set_digital_out(3, True), FirmwareFlag.DIO34),
+        (m.set_dio34(1), FirmwareFlag.DIO34),
+        (m.get_dio34(), FirmwareFlag.DIO34),
+        (m.set_dio34_pwm(3, 0), Feature.DIO34_PWM | Feature.RANGE),
+        (m.set_dio34_pwm_timeout(5), Feature.DIO34_PWM | Feature.RANGE),
+        (m.get_dio34_pwm(), Feature.DIO34_PWM | Feature.RANGE),
+        (m.get_i2c_scan(), Feature.QWIIC),
         (m.set_sd_diag(), FirmwareFlag.SD_DIAG),
         (m.all_off(), None),
         (m.get_controller_info(), None),
@@ -231,7 +261,26 @@ BAD_ARGS = [
     (lambda: m.set_ao_lut([0], AoLutMode.TIME_BASED, step_hz=0), ValueError),
     (lambda: m.set_ao_lut([0], AoLutMode.TIME_BASED, step_hz=1001), ValueError),
     (lambda: m.set_ao_mode(2), ValueError),
-    (lambda: m.set_digital_out(3, True), ValueError),
+    (lambda: m.set_digital_out(5, True), ValueError),
+    (lambda: m.set_digital_out(0, True), ValueError),
+    (lambda: m.set_digital_out(3, "False"), TypeError),
+    (lambda: m.set_digital_out(3, 2), TypeError),
+    (lambda: m.get_analog_samples(count=0), ValueError),
+    (lambda: m.get_analog_samples(count=27), ValueError),
+    (lambda: m.get_analog_samples(0xFFFFFFFF), ValueError),
+    (lambda: m.get_analog_samples(-1), ValueError),
+    (lambda: m.set_dio34(2), ValueError),
+    (lambda: m.set_dio34(Dio34Mode.INPUTS, 4), ValueError),
+    (lambda: m.set_dio34(Dio34Mode.OUTPUTS, DioEdge.RISING), ValueError),
+    (lambda: m.set_dio34(DioEdge.RISING), ValueError),
+    (lambda: m.set_dio34_pwm(), ValueError),
+    (lambda: m.set_dio34_pwm(3), ValueError),
+    (lambda: m.set_dio34_pwm(duty=10), ValueError),
+    (lambda: m.set_dio34_pwm(2, 10), ValueError),
+    (lambda: m.set_dio34_pwm(3, 1001), ValueError),
+    (lambda: m.set_dio34_pwm(period_us=99), ValueError),
+    (lambda: m.set_dio34_pwm(period_us=1_000_001), ValueError),
+    (lambda: m.set_dio34_pwm_timeout(256), ValueError),
     (lambda: m.set_dio_role(0, 0), ValueError),
     (lambda: m.set_dio_role(1, 4), ValueError),
     (lambda: m.set_spi_clock(0), ValueError),
@@ -378,8 +427,14 @@ def test_operating_mode_requests_need_the_feature() -> None:
 
 
 def test_decode_analog_in_signed() -> None:
-    payload = struct.pack("<hh", -9876, 1234) + b"\x07"  # newer firmware adds flags
-    assert m.decode_analog_in(payload) == m.AnalogInputs(-9876, 1234)
+    payload = struct.pack("<hh", -9876, 1234) + b"\x17"
+    assert m.decode_analog_in(payload) == m.AnalogInputs(
+        -9876, 1234, calibrated1=True, calibrated2=True, bits12=True, at_end2=True
+    )
+    # Firmware older than the flags byte: the readings alone, no flag set.
+    assert m.decode_analog_in(payload[:4]) == m.AnalogInputs(-9876, 1234)
+    with pytest.raises(ProtocolError):
+        m.decode_analog_in(payload[:3])
 
 
 def test_decode_digital_out() -> None:
@@ -1108,3 +1163,113 @@ def test_decode_pattern_block() -> None:
     ):
         with pytest.raises(ProtocolError):
             m.decode_pattern_block(bad)
+
+
+# -- analog samples, calibration, Digital IO 3 and 4, I2C ----------------------
+
+
+def test_decode_ao_status() -> None:
+    status = m.decode_ao_status(struct.pack("<HBHB", 1234, 0x05, 2500, 0x21))
+    assert (status.mv, status.boot_status, status.default_mv) == (1234, 5, 2500)
+    assert status.powered_down and status.powered_down_at_start
+    on = m.decode_ao_status(struct.pack("<HBHB", 0, 0, 0, 0))
+    assert not on.powered_down and not on.powered_down_at_start
+    with pytest.raises(ProtocolError):
+        m.decode_ao_status(b"\xd2\x04")  # the old 2-byte reply
+
+
+def test_decode_analog_samples() -> None:
+    header = struct.pack("<BBIIB", 1, 0x05, 11400, 11398, 2)
+    samples = struct.pack("<hhHB", -3, 3725, 174, 0) + struct.pack(
+        "<hhHB", 10000, -10000, 0, 0x1F
+    )
+    got = m.decode_analog_samples(header + samples)
+    assert (got.calibrated1, got.calibrated2, got.supply_present) == (True, False, True)
+    assert (got.next, got.first, len(got.samples)) == (11400, 11398, 2)
+    assert got.following == 11400
+    assert got.samples[0] == m.AnalogSample(
+        -3, 3725, 174, False, False, False, False, False
+    )
+    assert got.samples[1] == m.AnalogSample(
+        10000, -10000, 0, True, True, True, True, True
+    )
+    assert m.decode_analog_samples(header[:-1] + b"\x00").samples == ()
+    with pytest.raises(ProtocolError, match="do not fit"):
+        m.decode_analog_samples(header + samples[:-1])
+    with pytest.raises(ProtocolError, match="do not fit"):
+        m.decode_analog_samples(header + samples + b"\x00")
+    with pytest.raises(ProtocolError, match="version 2"):
+        m.decode_analog_samples(b"\x02" + header[1:] + samples)
+
+
+def test_decode_analog_cal() -> None:
+    one = struct.pack("<BHhHhHI", 3, 0x8143, 0, 0xC1E4, 5000, 20, 1798675200)
+    record = bytes([2, 12, 1, 0x01 | 0x08 | 0x10 | 0x20 | 0x40]) + one + bytes(15)
+    cal = m.decode_analog_cal(record)
+    assert (cal.adc_bits, cal.source) == (12, 1)  # read from the EEPROM
+    assert cal.sd_copy_written and cal.one_good_copy and cal.ch2_repeat
+    first, second = cal.channels
+    assert first.valid and first.method == 3
+    assert (first.raw_a, first.mv_a) == (2068.1875, 0)
+    assert (first.raw_b, first.mv_b) == (3102.25, 5000)
+    assert (first.deadband_mv, first.unix_time) == (20, 1798675200)
+    assert (first.held_a, first.held_b) == (False, False)
+    # Flags bits 3 and 4: points A and B of Analog In 2 are taken, not stored.
+    assert not second.valid and (second.held_a, second.held_b) == (True, True)
+    with pytest.raises(ProtocolError, match="version 1"):
+        m.decode_analog_cal(b"\x01" + record[1:])
+    with pytest.raises(ProtocolError):
+        m.decode_analog_cal(record[:-1])
+    with pytest.raises(ProtocolError, match="35 bytes"):
+        m.decode_analog_cal(record + b"\x00")
+
+
+def test_decode_dio34() -> None:
+    got = m.decode_dio34(bytes([0x03, 0, 0x0D, 1, 0]) + struct.pack("<H", 7))
+    assert got == m.Dio34Status(
+        present=True,
+        recording=True,
+        mode=Dio34Mode.INPUTS,
+        edges3=DioEdge.RISING,
+        edges4=DioEdge.BOTH,
+        high3=True,
+        high4=False,
+        overflow_episodes=7,
+    )
+    absent = m.decode_dio34(bytes(7))  # a board without the ports
+    assert not absent.present
+    with pytest.raises(ProtocolError, match="unknown mode"):
+        m.decode_dio34(bytes([1, 2, 0, 0, 0, 0, 0]))
+    with pytest.raises(ProtocolError, match="edges"):
+        m.decode_dio34(bytes([1, 0, 0x10, 0, 0, 0, 0]))
+    with pytest.raises(ProtocolError):
+        m.decode_dio34(bytes(6))
+
+
+def test_decode_dio34_pwm() -> None:
+    record = struct.pack("<BBHHIIBB", 1, 0x0F, 250, 1000, 100_000, 42, 10, 3)
+    assert m.decode_dio34_pwm(record) == m.Dio34Pwm(
+        present=True,
+        outputs=True,
+        running=True,
+        timed_out=True,
+        duty3=250,
+        duty4=1000,
+        period_us=100_000,
+        periods=42,
+        timeout_s=10,
+        timeouts=3,
+    )
+    with pytest.raises(ProtocolError, match="version 2"):
+        m.decode_dio34_pwm(b"\x02" + record[1:])
+    with pytest.raises(ProtocolError):
+        m.decode_dio34_pwm(record[:14])  # without the timeout bytes
+
+
+def test_decode_i2c_scan() -> None:
+    assert m.decode_i2c_scan(b"\x00") == ()
+    assert m.decode_i2c_scan(bytes([2, 0x44, 0x6A])) == (0x44, 0x6A)
+    with pytest.raises(ProtocolError, match="do not fit"):
+        m.decode_i2c_scan(bytes([2, 0x44]))
+    with pytest.raises(ProtocolError, match="do not fit"):
+        m.decode_i2c_scan(bytes([1, 0x44, 0x6A]))

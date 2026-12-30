@@ -22,17 +22,23 @@ from typing import TypeVar
 from .errors import CommandError, ProtocolError
 from .framing import Response, encode_binary, encode_stream
 from .protocol import (
+    ANALOG_SAMPLES_MAX,
     DURATION_TICK_S,
     MAX_AO_LUT_ENTRIES,
     MAX_AO_MV,
     MAX_PATTERN_NAME,
     MAX_TELEMETRY_BYTES,
     PATTERN_BLOCK_MAX,
+    PWM_DUTY_MAX,
+    PWM_PERIOD_MAX_US,
+    PWM_PERIOD_MIN_US,
     RANGE_MAX,
     AoLutMode,
     AoMode,
     ArenaState,
     Capability,
+    Dio34Mode,
+    DioEdge,
     DioRole,
     Feature,
     FirmwareFlag,
@@ -531,10 +537,39 @@ def get_analog_in() -> Request:
     return _cmd(Opcode.GET_ANALOG_IN, requires=Capability.IO_EXT)
 
 
+def get_analog_samples(
+    first: int | None = None, count: int = ANALOG_SAMPLES_MAX
+) -> Request:
+    """Read stored 1 ms samples of the analog inputs (GET_ANALOG_SAMPLES).
+
+    Args:
+        first: Number of the first sample wanted; None for the latest
+            ``count`` samples.
+        count: Most samples in the reply, 1-26.
+    """
+    start = 0xFFFFFFFF if first is None else _int(first, "first", 0, 0xFFFFFFFE)
+    params = start.to_bytes(4, "little") + _u8(count, "count", 1, ANALOG_SAMPLES_MAX)
+    return _cmd(Opcode.GET_ANALOG_SAMPLES, params, requires=Feature.MODES)
+
+
+def get_analog_cal() -> Request:
+    """Read the stored calibration of the analog inputs (GET_ANALOG_CAL)."""
+    return _cmd(Opcode.GET_ANALOG_CAL, requires=Capability.AI_CAL)
+
+
 def set_digital_out(channel: int, high: bool) -> Request:
-    """Drive a Digital IO BNC high or low (SET_DIGITAL_OUT)."""
+    """Drive a Digital IO BNC high or low (SET_DIGITAL_OUT).
+
+    Channels 3 and 4 exist on boards with Digital IO 3 and 4 and must be
+    outputs (SET_DIO34 mode 1).
+    """
+    number = _int(channel, "channel", 1, 4)
+    if high not in (False, True):  # "False" or 5 is a mistake, not a level
+        raise TypeError(f"high must be True or False, got {high!r}")
     return _cmd(
-        Opcode.SET_DIGITAL_OUT, _u8(channel, "channel", 1, 2) + bytes([bool(high)])
+        Opcode.SET_DIGITAL_OUT,
+        bytes([number, bool(high)]),
+        requires=FirmwareFlag.DIO34 if number > 2 else None,
     )
 
 
@@ -552,6 +587,91 @@ def set_dio_role(port: int, role: DioRole | int) -> Request:
 def get_dio_role() -> Request:
     """Read both Digital IO roles and levels (GET_DIO_ROLE)."""
     return _cmd(Opcode.GET_DIO_ROLE, requires=Capability.IO_EXT)
+
+
+def set_dio34(
+    mode: Dio34Mode | int,
+    edges3: DioEdge | int = DioEdge.OFF,
+    edges4: DioEdge | int = DioEdge.OFF,
+) -> Request:
+    """Set the direction of Digital IO 3 and 4 (SET_DIO34).
+
+    Args:
+        mode: Both ports are inputs or both are outputs.
+        edges3: Edges of port 3 that are recorded in the telemetry (inputs
+            only).
+        edges4: The same for port 4.
+    """
+    direction = _enum(Dio34Mode, mode, "mode")
+    edges = _enum(DioEdge, edges3, "edges3") | _enum(DioEdge, edges4, "edges4") << 2
+    if direction == Dio34Mode.OUTPUTS and edges:
+        raise ValueError("edges are recorded on inputs only")
+    return _cmd(
+        Opcode.SET_DIO34, bytes([direction, edges]), requires=FirmwareFlag.DIO34
+    )
+
+
+def get_dio34() -> Request:
+    """Read the direction and levels of Digital IO 3 and 4 (GET_DIO34)."""
+    return _cmd(Opcode.GET_DIO34, requires=FirmwareFlag.DIO34)
+
+
+#: What the PWM commands need. Both bits: firmware older than the brightness
+#: range had the two opcodes the other way round (0x92 was the read) under the
+#: same PWM bit, and did not turn the outputs off at Stop.
+_PWM = Feature.DIO34_PWM | Feature.RANGE
+
+
+def _pwm_duty(channel: int, duty: int) -> bytes:
+    return _u8(channel, "channel", 3, 4) + _u16(duty, "duty", 0, PWM_DUTY_MAX)
+
+
+def _pwm_period(period_us: int) -> bytes:
+    period = _int(period_us, "period_us", PWM_PERIOD_MIN_US, PWM_PERIOD_MAX_US)
+    return period.to_bytes(4, "little")
+
+
+def set_dio34_pwm(
+    channel: int | None = None, duty: int | None = None, period_us: int | None = None
+) -> Request:
+    """Set the PWM of Digital IO 3 and 4 (SET_DIO34_PWM).
+
+    The duty of one port, the period of both, or both in one step.
+
+    Args:
+        channel: Port 3 or 4, with ``duty``.
+        duty: Time high in thousandths of the period, 0-1000.
+        period_us: Period of both ports in microseconds, 100-1000000.
+    """
+    if (channel is None) != (duty is None):
+        raise ValueError("give channel and duty together")
+    if channel is None and period_us is None:
+        raise ValueError("give a channel and duty, a period, or both")
+    params = b""
+    if channel is not None and duty is not None:
+        params += _pwm_duty(channel, duty)
+    if period_us is not None:
+        params += _pwm_period(period_us)
+    return _cmd(Opcode.SET_DIO34_PWM, params, requires=_PWM)
+
+
+def set_dio34_pwm_timeout(seconds: int) -> Request:
+    """Set the host timeout of the PWM in seconds, 0 = none (SET_DIO34_PWM)."""
+    return _cmd(Opcode.SET_DIO34_PWM, _u8(seconds, "seconds"), requires=_PWM)
+
+
+def get_dio34_pwm() -> Request:
+    """Read the PWM state of Digital IO 3 and 4 (GET_DIO34_PWM)."""
+    return _cmd(Opcode.GET_DIO34_PWM, requires=_PWM)
+
+
+#: The I2C scan answers when it ends: at most 0.5 s, plus the link.
+I2C_SCAN_TIMEOUT = 2.0
+
+
+def get_i2c_scan() -> Request:
+    """Look for devices on the board's I2C jack (GET_I2C_SCAN)."""
+    return _cmd(Opcode.GET_I2C_SCAN, timeout=I2C_SCAN_TIMEOUT, requires=Feature.QWIIC)
 
 
 # -- identity, health and diagnostics ---------------------------------------
@@ -580,6 +700,15 @@ def get_active_rows() -> Request:
 def get_metronome() -> Request:
     """Read the counters of the send clock (GET_METRONOME)."""
     return _cmd(Opcode.GET_METRONOME, requires=Feature.MODES)
+
+
+def set_metronome(*, clear: bool = True) -> Request:
+    """Clear the counters of the send clock (SET_METRONOME).
+
+    Args:
+        clear: Clear the counters. False changes nothing and reads them.
+    """
+    return _cmd(Opcode.SET_METRONOME, bytes([bool(clear)]), requires=Feature.MODES)
 
 
 def get_power_input() -> Request:
@@ -1108,21 +1237,291 @@ def decode_pattern_block(payload: bytes) -> PatternBlock:
 
 @dataclass(frozen=True)
 class AnalogInputs:
-    """Analog input readings (±10 V inputs, uncalibrated).
+    """Analog input readings (±10 V inputs).
 
     Attributes:
         ain1_mv: Analog In 1 in millivolts.
         ain2_mv: Analog In 2 in millivolts.
+        calibrated1: Analog In 1 has a stored calibration; without one the
+            reading is the nominal value.
+        calibrated2: The same for Analog In 2.
+        bits12: The converter runs at 12 bits.
+        at_end1: Analog In 1 is at an end of the converter's range: the
+            voltage is outside what the input can measure.
+        at_end2: The same for Analog In 2.
     """
 
     ain1_mv: int
     ain2_mv: int
+    calibrated1: bool = False
+    calibrated2: bool = False
+    bits12: bool = False
+    at_end1: bool = False
+    at_end2: bool = False
 
 
 def decode_analog_in(payload: bytes) -> AnalogInputs:
-    """Decode a GET_ANALOG_IN reply (extra trailing bytes are ignored)."""
+    """Decode a GET_ANALOG_IN reply: two readings and a flags byte.
+
+    Firmware older than the flags byte sends the readings alone: all flags
+    are then False, which is what such firmware does (10 bits, no
+    calibration).
+    """
     c = _Cursor(payload, "analog inputs")
-    return AnalogInputs(ain1_mv=c.i16(), ain2_mv=c.i16())
+    ain1, ain2 = c.i16(), c.i16()
+    flags = c.u8() if c.remaining else 0
+    return AnalogInputs(
+        ain1_mv=ain1,
+        ain2_mv=ain2,
+        calibrated1=bool(flags & 0x01),
+        calibrated2=bool(flags & 0x02),
+        bits12=bool(flags & 0x04),
+        at_end1=bool(flags & 0x08),
+        at_end2=bool(flags & 0x10),
+    )
+
+
+@dataclass(frozen=True)
+class AnalogOutStatus:
+    """Reply to GET_AO_VOLTAGE: the analog output's converter.
+
+    Attributes:
+        mv: Level the converter holds, in millivolts (12 bits).
+        boot_status: Status byte of the converter at the controller's start.
+        default_mv: Level the converter starts with at power-on.
+        powered_down: The output is switched off in the converter now (its
+            power-down bits are not 0).
+        powered_down_at_start: The stored setting switches the output off at
+            the next power-on.
+    """
+
+    mv: int
+    boot_status: int
+    default_mv: int
+    powered_down: bool
+    powered_down_at_start: bool
+
+
+def decode_ao_status(payload: bytes) -> AnalogOutStatus:
+    """Decode a GET_AO_VOLTAGE reply (6 bytes)."""
+    c = _Cursor(payload, "analog output")
+    mv, boot_status, default_mv, power = c.u16(), c.u8(), c.u16(), c.u8()
+    return AnalogOutStatus(
+        mv=mv,
+        boot_status=boot_status,
+        default_mv=default_mv,
+        powered_down=bool(power & 0x03),
+        powered_down_at_start=bool(power >> 4 & 0x03),
+    )
+
+
+ANALOG_SAMPLES_VERSION = 1
+
+
+@dataclass(frozen=True)
+class AnalogSample:
+    """One 1 ms sample of the analog inputs (GET_ANALOG_SAMPLES).
+
+    A value that is "held" repeats the one before it: the converter gave
+    none in that millisecond.
+
+    Attributes:
+        ain1_mv: Analog In 1 in millivolts (calibrated if a calibration is
+            stored).
+        ain2_mv: Analog In 2 in millivolts.
+        supply_ma: Supply current in milliamperes (boards that measure it).
+        ain1_held: ``ain1_mv`` is held.
+        ain2_held: ``ain2_mv`` is held.
+        supply_held: ``supply_ma`` is held (always on a board that does not
+            measure it).
+        ain1_at_end: Analog In 1 was at an end of the converter's range.
+        ain2_at_end: The same for Analog In 2.
+    """
+
+    ain1_mv: int
+    ain2_mv: int
+    supply_ma: int
+    ain1_held: bool
+    ain2_held: bool
+    supply_held: bool
+    ain1_at_end: bool
+    ain2_at_end: bool
+
+
+@dataclass(frozen=True)
+class AnalogSamples:
+    """Reply to GET_ANALOG_SAMPLES: a run of 1 ms samples.
+
+    The controller numbers its samples from 0 at its start and keeps the
+    last 4096 (about 4 s). To read on, ask for ``first + len(samples)``
+    (``following``). If the ``first`` of that reply is later than the number
+    asked for, the samples between are lost: the reader was too slow. The
+    numbers are 32 bits and the controller does not handle their wrap (49.7
+    days after its start).
+
+    Attributes:
+        calibrated1: Analog In 1 has a stored calibration.
+        calibrated2: The same for Analog In 2.
+        supply_present: The board measures its supply current.
+        next: Number the next sample will get.
+        first: Number of the first sample of this reply. Later than the one
+            asked for if that sample is no longer kept.
+        samples: The samples, oldest first.
+    """
+
+    calibrated1: bool
+    calibrated2: bool
+    supply_present: bool
+    next: int
+    first: int
+    samples: tuple[AnalogSample, ...]
+
+    @property
+    def following(self) -> int:
+        """Number of the sample after the last one of this reply."""
+        return self.first + len(self.samples)
+
+
+def decode_analog_samples(payload: bytes) -> AnalogSamples:
+    """Decode a GET_ANALOG_SAMPLES reply.
+
+    Raises:
+        ProtocolError: The record has another version, or its length does
+            not fit its sample count.
+    """
+    c = _Cursor(payload, "analog samples")
+    version, flags = c.u8(), c.u8()
+    if version != ANALOG_SAMPLES_VERSION:
+        raise ProtocolError(
+            f"analog samples: record version {version}, this library reads "
+            f"version {ANALOG_SAMPLES_VERSION}"
+        )
+    next_number, first, count = c.u32(), c.u32(), c.u8()
+    if c.remaining != count * 7:
+        raise ProtocolError(
+            f"analog samples: {count} samples do not fit {c.remaining} bytes"
+        )
+    samples = []
+    for _ in range(count):
+        ain1, ain2, supply, bits = c.i16(), c.i16(), c.u16(), c.u8()
+        samples.append(
+            AnalogSample(
+                ain1_mv=ain1,
+                ain2_mv=ain2,
+                supply_ma=supply,
+                ain1_held=bool(bits & 0x01),
+                ain2_held=bool(bits & 0x02),
+                supply_held=bool(bits & 0x04),
+                ain1_at_end=bool(bits & 0x08),
+                ain2_at_end=bool(bits & 0x10),
+            )
+        )
+    return AnalogSamples(
+        calibrated1=bool(flags & 0x01),
+        calibrated2=bool(flags & 0x02),
+        supply_present=bool(flags & 0x04),
+        next=next_number,
+        first=first,
+        samples=tuple(samples),
+    )
+
+
+ANALOG_CAL_VERSION = 2
+
+
+@dataclass(frozen=True)
+class AnalogCalChannel:
+    """Stored calibration of one analog input: two points (A and B).
+
+    Attributes:
+        method: How the points were taken; 0 = no calibration is stored.
+        raw_a: Converter reading at point A, in counts.
+        mv_a: Voltage applied at point A, in millivolts.
+        raw_b: Converter reading at point B, in counts.
+        mv_b: Voltage applied at point B, in millivolts.
+        deadband_mv: Band around 0 V that closed-loop control reads as 0.
+        unix_time: When the calibration was stored (seconds since 1970).
+        held_a: A point A is taken and not yet stored.
+        held_b: A point B is taken and not yet stored.
+    """
+
+    method: int
+    raw_a: float
+    mv_a: int
+    raw_b: float
+    mv_b: int
+    deadband_mv: int
+    unix_time: int
+    held_a: bool
+    held_b: bool
+
+    @property
+    def valid(self) -> bool:
+        """Whether a calibration is stored for this input."""
+        return self.method != 0
+
+
+@dataclass(frozen=True)
+class AnalogCal:
+    """Reply to GET_ANALOG_CAL: the calibration of both analog inputs.
+
+    Attributes:
+        adc_bits: Resolution of the converter the points were taken with.
+        source: Where the calibration in use comes from: 0 = nothing stored
+            (nominal values), 1 = the controller's EEPROM.
+        sd_copy_written: The copy on the SD card is written.
+        one_good_copy: Only one of the two stored copies is good.
+        ch2_repeat: The points of Analog In 2 were taken on the other
+            converter: repeat its calibration.
+        channels: Analog In 1 and Analog In 2.
+    """
+
+    adc_bits: int
+    source: int
+    sd_copy_written: bool
+    one_good_copy: bool
+    ch2_repeat: bool
+    channels: tuple[AnalogCalChannel, AnalogCalChannel]
+
+
+def decode_analog_cal(payload: bytes) -> AnalogCal:
+    """Decode a GET_ANALOG_CAL reply (34 bytes, record version 2).
+
+    Raises:
+        ProtocolError: The record has another version or another length.
+    """
+    c = _Cursor(payload, "analog calibration")
+    version, adc_bits, source, flags = c.u8(), c.u8(), c.u8(), c.u8()
+    if version != ANALOG_CAL_VERSION or len(payload) != 34:
+        raise ProtocolError(
+            f"analog calibration: record version {version} of {len(payload)} "
+            f"bytes, this library reads version {ANALOG_CAL_VERSION} (34 bytes)"
+        )
+    channels = []
+    for i in range(2):
+        held = flags >> (1 + 2 * i) & 0x03
+        method, raw_a, mv_a, raw_b, mv_b = c.u8(), c.u16(), c.i16(), c.u16(), c.i16()
+        channels.append(
+            AnalogCalChannel(
+                method=method,
+                raw_a=raw_a / 16,
+                mv_a=mv_a,
+                raw_b=raw_b / 16,
+                mv_b=mv_b,
+                deadband_mv=c.u16(),
+                unix_time=c.u32(),
+                held_a=bool(held & 0x01),
+                held_b=bool(held & 0x02),
+            )
+        )
+    return AnalogCal(
+        adc_bits=adc_bits,
+        source=source,
+        sd_copy_written=bool(flags & 0x01),
+        one_good_copy=bool(flags & 0x20),
+        ch2_repeat=bool(flags & 0x40),
+        channels=(channels[0], channels[1]),
+    )
 
 
 def decode_digital_out(payload: bytes) -> tuple[bool, bool]:
@@ -1156,6 +1555,134 @@ def decode_dio_role(payload: bytes) -> tuple[DioPort, DioPort]:
             raise ProtocolError(f"unknown DIO role {role}") from None
         ports.append(DioPort(role_enum, bool(level)))
     return ports[0], ports[1]
+
+
+@dataclass(frozen=True)
+class Dio34Status:
+    """Reply to GET_DIO34: Digital IO 3 and 4.
+
+    Attributes:
+        present: The firmware build drives the two ports. A build that runs
+            on two board revisions cannot tell them apart: on a board
+            without the connectors the commands succeed and the inputs read
+            low. Your rig decides whether the ports exist.
+        recording: Selected edges are being recorded (the telemetry is on).
+        mode: Both inputs or both outputs.
+        edges3: Edges of port 3 that are recorded.
+        edges4: Edges of port 4 that are recorded.
+        high3: Level of port 3.
+        high4: Level of port 4.
+        overflow_episodes: Times edges came faster than they can be
+            recorded.
+    """
+
+    present: bool
+    recording: bool
+    mode: Dio34Mode
+    edges3: DioEdge
+    edges4: DioEdge
+    high3: bool
+    high4: bool
+    overflow_episodes: int
+
+
+def decode_dio34(payload: bytes) -> Dio34Status:
+    """Decode a GET_DIO34 reply (7 bytes).
+
+    Raises:
+        ProtocolError: The reply is short, or names a mode or an edge
+            setting this library does not know.
+    """
+    c = _Cursor(payload, "Digital IO 3/4")
+    flags, mode, edges = c.u8(), c.u8(), c.u8()
+    if mode > Dio34Mode.OUTPUTS or edges & 0xF0:
+        raise ProtocolError(f"Digital IO 3/4: unknown mode {mode} or edges {edges:#x}")
+    return Dio34Status(
+        present=bool(flags & 0x01),
+        recording=bool(flags & 0x02),
+        mode=Dio34Mode(mode),
+        edges3=DioEdge(edges & 0x03),
+        edges4=DioEdge(edges >> 2 & 0x03),
+        high3=bool(c.u8()),
+        high4=bool(c.u8()),
+        overflow_episodes=c.u16(),
+    )
+
+
+DIO34_PWM_VERSION = 1
+
+
+@dataclass(frozen=True)
+class Dio34Pwm:
+    """Reply to GET_DIO34_PWM and SET_DIO34_PWM: PWM on Digital IO 3 and 4.
+
+    Attributes:
+        present: The firmware build drives the two ports (see
+            ``Dio34Status.present``).
+        outputs: The ports are outputs (PWM needs that).
+        running: The PWM timer runs.
+        timed_out: The controller set the duties to 0 because no command
+            arrived for ``timeout_s``, and no duty was set since.
+        duty3: Time high of port 3 in thousandths of the period.
+        duty4: Time high of port 4 in thousandths of the period.
+        period_us: Period of both ports in microseconds.
+        periods: Periods started since the controller's start.
+        timeout_s: Host timeout in seconds; 0 = none.
+        timeouts: Times the host timeout set the duties to 0 (stops at 255).
+    """
+
+    present: bool
+    outputs: bool
+    running: bool
+    timed_out: bool
+    duty3: int
+    duty4: int
+    period_us: int
+    periods: int
+    timeout_s: int
+    timeouts: int
+
+
+def decode_dio34_pwm(payload: bytes) -> Dio34Pwm:
+    """Decode a GET_DIO34_PWM reply (16 bytes, record version 1).
+
+    Raises:
+        ProtocolError: The record has another version or is too short.
+    """
+    c = _Cursor(payload, "Digital IO 3/4 PWM")
+    version, flags = c.u8(), c.u8()
+    if version != DIO34_PWM_VERSION:
+        raise ProtocolError(
+            f"Digital IO 3/4 PWM: record version {version}, this library reads "
+            f"version {DIO34_PWM_VERSION}"
+        )
+    return Dio34Pwm(
+        present=bool(flags & 0x01),
+        outputs=bool(flags & 0x02),
+        running=bool(flags & 0x04),
+        timed_out=bool(flags & 0x08),
+        duty3=c.u16(),
+        duty4=c.u16(),
+        period_us=c.u32(),
+        periods=c.u32(),
+        timeout_s=c.u8(),
+        timeouts=c.u8(),
+    )
+
+
+def decode_i2c_scan(payload: bytes) -> tuple[int, ...]:
+    """Decode a GET_I2C_SCAN reply: the 7-bit addresses that answered.
+
+    Raises:
+        ProtocolError: The count does not fit the reply.
+    """
+    c = _Cursor(payload, "I2C scan")
+    count = c.u8()
+    if c.remaining != count:
+        raise ProtocolError(
+            f"I2C scan: {count} addresses do not fit {c.remaining} bytes"
+        )
+    return tuple(c.raw(count))
 
 
 # -- identity ----------------------------------------------------------------
@@ -1303,7 +1830,8 @@ class MetronomeStatus:
     The controller sends each frame as panel pairs, one pair on each tick of
     a fixed clock (the metronome), and samples its analog inputs between the
     ticks. The counters count from the controller's start, or from when they
-    were last cleared (SET_METRONOME, which this library does not send), and
+    were last cleared (SET_METRONOME; ``ticks`` and ``samples`` are never
+    cleared), and
     wrap at 32 bits: ``ticks`` after about 6 days.
 
     Attributes:

@@ -22,6 +22,8 @@ from arena_interface import (
     DeviceError,
     DeviceNotFound,
     DeviceTimeout,
+    Dio34Mode,
+    DioEdge,
     DioRole,
     ErrorCode,
     Feature,
@@ -350,7 +352,10 @@ def test_stop_raises_when_analog_out_does_not_answer(
     with pytest.raises(CommandError, match="Analog Out did not answer"):
         dev.stop()
     assert ctrl.state is ArenaState.ALL_OFF  # dark all the same
-    assert dev.io.analog_out > 2400
+    with pytest.raises(CommandError, match="I2C read failed"):
+        _ = dev.io.analog_out  # a converter that does not answer
+    ctrl.analog_out_fault = False
+    assert dev.io.analog_out > 2400  # it kept its level
 
 
 def test_operating_mode(dev: Device, ctrl: FakeController) -> None:
@@ -884,6 +889,111 @@ def test_io(dev: Device, ctrl: FakeController) -> None:
     assert dev.io.read_digital()[0] is True
     dev.io.set_dio_role(2, DioRole.OUT_PROGRAMMABLE)
     assert dev.io.dio_roles()[1].role is DioRole.OUT_PROGRAMMABLE
+
+
+def test_analog_readings_and_samples(dev: Device, ctrl: FakeController) -> None:
+    dev.io.analog_out = 1000
+    status = dev.io.analog_out_status()
+    assert abs(status.mv - 1000) <= 2 and not status.powered_down
+    ctrl._boot_time -= 1.0
+    ctrl.analog_in = (10000, -200)
+    time.sleep(0.03)
+    reading = dev.io.read_analog_in()
+    assert reading.at_end1 and not reading.at_end2 and reading.bits12
+    first = dev.io.analog_samples(count=10)
+    assert len(first.samples) == 10 and first.samples[-1].ain2_mv == -200
+    assert first.samples[-1].ain1_at_end
+    more = dev.io.analog_samples(first.following)
+    assert more.first == first.following  # read on without a gap
+
+
+def test_analog_calibration_needs_the_capability() -> None:
+    plain = FakeController()
+    with Device.open(simulate=plain) as dev:
+        sent = len(plain.received)
+        with pytest.raises(UnsupportedCommand, match="AI_CAL"):
+            dev.io.analog_calibration()
+        assert len(plain.received) == sent
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    with Device.open(simulate=ctrl) as dev:
+        cal = dev.io.analog_calibration()
+        assert cal.adc_bits == 12 and all(ch.valid for ch in cal.channels)
+        assert dev.io.read_analog_in().calibrated1
+
+
+def test_digital_io_3_and_4(dev: Device, ctrl: FakeController) -> None:
+    ctrl.dio34_inputs = [False, True]
+    status = dev.io.dio34()
+    assert status.present and status.mode is Dio34Mode.INPUTS and status.high4
+    with pytest.raises(CommandError, match="mode 1 first"):
+        dev.io.set_digital_out(3, True)
+    dev.io.set_dio34(Dio34Mode.INPUTS, edges3=DioEdge.FALLING)
+    assert dev.io.dio34().edges3 is DioEdge.FALLING
+    dev.io.set_dio34(Dio34Mode.OUTPUTS)
+    dev.io.set_digital_out(3, True)
+    assert dev.io.dio34().high3
+    pwm = dev.io.set_pwm(4, 250, period_us=20_000)
+    assert pwm.running and (pwm.duty3, pwm.duty4, pwm.period_us) == (1000, 250, 20_000)
+    assert dev.io.set_pwm(period_us=1000).period_us == 1000
+    assert dev.io.set_pwm_timeout(30).timeout_s == 30
+    assert dev.io.pwm().duty4 == 250
+    dev.stop()  # every output off
+    assert (dev.io.pwm().duty3, dev.io.pwm().duty4) == (0, 0)
+    with pytest.raises(ValueError):
+        dev.io.set_pwm(3)
+
+
+def test_digital_io_3_and_4_are_not_sent_to_firmware_without_them() -> None:
+    flags = FakeController().firmware_flags & ~FirmwareFlag.DIO34
+    ctrl = FakeController(firmware_flags=flags, features=Feature.RANGE | Feature.MODES)
+    with Device.open(simulate=ctrl) as dev:
+        sent = len(ctrl.received)
+        for call in (
+            lambda: dev.io.set_digital_out(3, True),
+            lambda: dev.io.set_dio34(Dio34Mode.OUTPUTS),
+            dev.io.dio34,
+        ):
+            with pytest.raises(UnsupportedCommand, match="DIO34"):
+                call()
+        for call in (lambda: dev.io.set_pwm(3, 10), dev.io.pwm):
+            with pytest.raises(UnsupportedCommand, match="DIO34_PWM"):
+                call()
+        with pytest.raises(UnsupportedCommand, match="QWIIC"):
+            dev.io.i2c_scan()
+        assert len(ctrl.received) == sent
+        dev.io.set_digital_out(1, False)  # ports 1 and 2 as before
+    # Firmware older than the brightness range had the two PWM opcodes the
+    # other way round under the same bit: nothing is sent to it.
+    swapped = FakeController(features=Feature.MODES | Feature.DIO34_PWM)
+    with Device.open(simulate=swapped) as dev:
+        sent = len(swapped.received)
+        for call in (lambda: dev.io.set_pwm(3, 0), dev.io.pwm):
+            with pytest.raises(UnsupportedCommand, match="RANGE"):
+                call()
+        assert len(swapped.received) == sent
+    older = FakeController(features=Feature.RANGE)
+    with Device.open(simulate=older) as dev:
+        for call in (dev.io.analog_samples, dev.diagnostics.clear_metronome):
+            with pytest.raises(UnsupportedCommand, match="MODES"):
+                call()
+
+
+def test_i2c_scan() -> None:
+    ctrl = FakeController(features=FakeController().features | Feature.QWIIC)
+    ctrl.i2c_devices = [0x44, 0x6A]
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.io.i2c_scan() == (0x44, 0x6A)
+        ctrl.i2c_fault = True
+        with pytest.raises(CommandError, match="bus error"):
+            dev.io.i2c_scan()
+
+
+def test_clear_metronome(dev: Device, ctrl: FakeController) -> None:
+    ctrl._boot_time -= 5.0
+    before = dev.diagnostics.metronome()
+    assert before.conversions >= 30_000
+    cleared = dev.diagnostics.clear_metronome()
+    assert cleared.conversions < 8000 and cleared.ticks >= before.ticks
 
 
 # -- diagnostics ------------------------------------------------------------

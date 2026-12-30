@@ -22,6 +22,8 @@ from arena_interface.protocol import (
     AoMode,
     ArenaState,
     Capability,
+    Dio34Mode,
+    DioEdge,
     DioRole,
     ErrorCode,
     Feature,
@@ -39,7 +41,12 @@ from arena_interface.protocol import (
     panel_block_size,
     stream_frame_size,
 )
-from arena_interface.telemetry import CommandRecord, StateRecord, decode_telemetry_block
+from arena_interface.telemetry import (
+    CommandRecord,
+    StateKind,
+    StateRecord,
+    decode_telemetry_block,
+)
 from arena_interface.testing import FakeController, FakePort, make_test_pattern
 from arena_interface.transport import Transport
 
@@ -585,8 +592,10 @@ def test_stop_reports_an_analog_out_that_does_not_answer(
     # Dark and the digital output low; the converter keeps its level.
     assert ctrl.state is ArenaState.ALL_OFF
     assert ok(link, m.get_digital_out())[0] == 0
-    assert m.decode_u16(ok(link, m.get_ao_voltage())) > 2400
+    assert send(link, m.get_ao_voltage()).text.startswith("I2C read failed")
     assert send(link, m.set_ao_voltage(0)).text == "I2C write failed"
+    ctrl.analog_out_fault = False
+    assert m.decode_ao_status(ok(link, m.get_ao_voltage())).mv > 2400
 
 
 def test_the_end_of_a_timed_trial_leaves_the_outputs(
@@ -729,9 +738,14 @@ def test_ao_lut(link: Transport) -> None:
 
 def test_analog_inputs(link: Transport, ctrl: FakeController) -> None:
     ctrl.analog_in = (-5000, 2500)
-    assert m.decode_analog_in(ok(link, m.get_analog_in())) == m.AnalogInputs(
-        -5000, 2500
-    )
+    got = m.decode_analog_in(ok(link, m.get_analog_in()))
+    assert (got.ain1_mv, got.ain2_mv) == (-5000, 2500)
+    # No calibration commands in this build: nominal readings, 12 bits.
+    assert (got.calibrated1, got.calibrated2, got.bits12) == (False, False, True)
+    assert not got.at_end1 and not got.at_end2
+    ctrl.analog_in = (10000, -10000)
+    got = m.decode_analog_in(ok(link, m.get_analog_in()))
+    assert got.at_end1 and got.at_end2
 
 
 def test_analog_loopback(link: Transport, ctrl: FakeController) -> None:
@@ -1450,3 +1464,318 @@ def test_the_archive_holds_the_manifests(link: Transport, ctrl: FakeController) 
         assert zf.namelist()[:2] == ["MANIFEST.bin", "MANIFEST.txt"]
         assert zf.read("MANIFEST.bin") == b"\x01\x02\x03"
         assert zf.read("MANIFEST.txt") == b"two patterns\n"
+
+
+# -- analog samples, calibration, Digital IO 3 and 4, I2C ----------------------
+
+
+def test_analog_out_reply_has_the_converter_status(link: Transport) -> None:
+    ok(link, m.set_ao_voltage(2500))
+    status = m.decode_ao_status(ok(link, m.get_ao_voltage()))
+    assert abs(status.mv - 2500) <= 2 and status.default_mv == 0
+    assert not status.powered_down and not status.powered_down_at_start
+
+
+def test_analog_samples(link: Transport, ctrl: FakeController) -> None:
+    ctrl._boot_time -= 10.0  # ten seconds of samples
+    ctrl.analog_in = (-250, 4000)
+    time.sleep(0.04)  # the samples from here on have these values
+    latest = m.decode_analog_samples(ok(link, m.get_analog_samples()))
+    assert len(latest.samples) == 26 and latest.first == latest.next - 26
+    assert latest.next >= 10_000 and latest.following == latest.next
+    sample = latest.samples[0]
+    assert (sample.ain1_mv, sample.ain2_mv) == (-250, 4000)
+    # No supply-current input on this board: 0, and marked as held.
+    assert not latest.supply_present and sample.supply_ma == 0 and sample.supply_held
+    one = m.decode_analog_samples(ok(link, m.get_analog_samples(count=1)))
+    assert len(one.samples) == 1
+    # A sample that is no longer kept: the reply starts at the oldest one.
+    old = m.decode_analog_samples(ok(link, m.get_analog_samples(5, 4)))
+    assert old.first == old.next - 4096 and len(old.samples) == 4
+    assert old.samples[0].ain1_mv == 0  # from before the inputs were set
+    # A sample not yet taken: none, and the reply says where the controller is.
+    ahead = m.decode_analog_samples(ok(link, m.get_analog_samples(old.next + 5000)))
+    assert ahead.samples == () and ahead.first == ahead.next
+    assert raw(link, bytes([2, 0x97, 0])).text == "Expected [06 97 first u32 max u8]"
+
+
+def test_a_stored_sample_keeps_its_value(link: Transport, ctrl: FakeController) -> None:
+    ctrl._boot_time -= 1.0
+    ctrl.analog_in = (100, 0)
+    time.sleep(0.03)
+    before = m.decode_analog_samples(ok(link, m.get_analog_samples(count=5)))
+    ctrl.analog_in = (200, 0)
+    time.sleep(0.03)
+    again = m.decode_analog_samples(ok(link, m.get_analog_samples(before.first, 5)))
+    assert again.samples == before.samples  # history, not the present input
+    assert {s.ain1_mv for s in before.samples} == {100}
+    newest = m.decode_analog_samples(ok(link, m.get_analog_samples(count=5)))
+    assert {s.ain1_mv for s in newest.samples} == {200}
+
+
+def test_analog_samples_are_read_page_after_page(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ctrl._boot_time -= 0.2  # about 200 samples wait: more than one reply
+    numbers: list[int] = []
+    page = m.decode_analog_samples(ok(link, m.get_analog_samples(0)))
+    backlog = page.next
+    while page.samples:
+        numbers += range(page.first, page.following)
+        assert page.next > page.following or len(page.samples) < 26
+        page = m.decode_analog_samples(ok(link, m.get_analog_samples(page.following)))
+    assert backlog >= 150 and numbers == list(range(len(numbers)))
+    assert len(numbers) >= backlog  # every sample, none twice, none skipped
+
+
+def test_a_read_of_the_samples_is_not_in_the_telemetry(link: Transport) -> None:
+    ok(link, m.get_analog_samples())
+    raw(link, bytes([2, 0x97, 0]))  # refused: that one is recorded
+    block = decode_telemetry_block(ok(link, m.get_telemetry_block()))
+    seen = [(r.opcode, r.status) for r in block.records if isinstance(r, CommandRecord)]
+    assert (0x97, 0) not in seen and (0x97, 1) in seen
+
+
+def test_analog_samples_right_after_a_start(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ctrl._boot_time = time.monotonic() + 3600  # no sample taken yet
+    got = m.decode_analog_samples(ok(link, m.get_analog_samples()))
+    assert got.samples == () and got.first == 0
+
+
+def test_analog_samples_with_a_supply_current_input() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES | Feature.POWER_INPUT)
+    ctrl._boot_time -= 1.0
+    with Transport(FakePort(ctrl)) as link:
+        got = m.decode_analog_samples(ok(link, m.get_analog_samples()))
+        assert got.supply_present
+        assert got.samples[0].supply_ma > 0 and not got.samples[0].supply_held
+
+
+def test_analog_calibration_record() -> None:
+    plain = FakeController()
+    with Transport(FakePort(plain)) as link:  # a build without the commands
+        assert raw(link, bytes([1, 0xA7])).status == ErrorCode.UNKNOWN_CMD
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    ctrl.analog_calibrated = (True, False)
+    with Transport(FakePort(ctrl)) as link:
+        cal = m.decode_analog_cal(ok(link, m.get_analog_cal()))
+        assert cal.channels[0].valid and not cal.channels[1].valid
+        assert cal.source == 1 and cal.sd_copy_written  # stored in the EEPROM
+        assert (cal.channels[0].mv_a, cal.channels[0].mv_b) == (0, 5000)
+        ain = m.decode_analog_in(ok(link, m.get_analog_in()))
+        assert (ain.calibrated1, ain.calibrated2) == (True, False)
+        ctrl._boot_time -= 1.0
+        samples = m.decode_analog_samples(ok(link, m.get_analog_samples()))
+        assert (samples.calibrated1, samples.calibrated2) == (True, False)
+        ctrl.analog_calibrated = (False, False)
+        none = m.decode_analog_cal(ok(link, m.get_analog_cal()))
+        assert none.source == 0 and not any(ch.valid for ch in none.channels)
+
+
+def test_dio34_direction_and_levels(link: Transport, ctrl: FakeController) -> None:
+    status = m.decode_dio34(ok(link, m.get_dio34()))
+    assert status.present and status.mode is Dio34Mode.INPUTS  # after a start
+    ok(link, m.set_telemetry(events=False))
+    assert not m.decode_dio34(ok(link, m.get_dio34())).recording
+    ctrl.dio34_inputs = [True, False]
+    status = m.decode_dio34(ok(link, m.get_dio34()))
+    assert (status.high3, status.high4) == (True, False)
+    # Inputs are not driven.
+    refused = send(link, m.set_digital_out(3, True))
+    assert refused.status == 1 and "SET_DIO34 (0xAE) mode 1 first" in refused.text
+    ok(link, m.set_dio34(Dio34Mode.INPUTS, DioEdge.RISING, DioEdge.BOTH))
+    ok(link, m.set_telemetry(events=True))
+    status = m.decode_dio34(ok(link, m.get_dio34()))
+    assert (status.edges3, status.edges4) == (DioEdge.RISING, DioEdge.BOTH)
+    assert status.recording
+    ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
+    status = m.decode_dio34(ok(link, m.get_dio34()))
+    assert status.mode is Dio34Mode.OUTPUTS and status.edges3 is DioEdge.OFF
+    assert (status.high3, status.high4) == (False, False)  # outputs start low
+    ok(link, m.set_digital_out(4, True))
+    status = m.decode_dio34(ok(link, m.get_dio34()))
+    assert (status.high3, status.high4) == (False, True)
+    # The levels of ports 1 and 2 are a separate reply.
+    assert m.decode_digital_out(ok(link, m.get_digital_out())) == (False, False)
+
+
+def test_dio34_refusals(link: Transport, ctrl: FakeController) -> None:
+    assert raw(link, bytes([2, 0xAE, 0])).text == "Expected [03 AE mode edges]"
+    assert raw(link, bytes([3, 0xAE, 2, 0])).text == "mode must be 0=inputs 1=outputs"
+    assert "reserved" in raw(link, bytes([3, 0xAE, 0, 0x10])).text
+    assert (
+        raw(link, bytes([3, 0xAE, 1, 1])).text == "edge logging needs mode 0 (inputs)"
+    )
+    assert raw(link, bytes([3, 0xAA, 5, 1])).text == "channel must be 1 to 4"
+    ctrl.dio34_present = False  # a board without the two ports
+    for frame in ([3, 0xAE, 1, 0], [3, 0xAA, 3, 1], [4, 0x92, 3, 0, 0]):
+        refused = raw(link, bytes(frame))
+        assert refused.status == 1
+        assert refused.text == "this board has no Digital IO 3/4"
+    assert ok(link, m.get_dio34()) == bytes(7)
+    assert not m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).present
+
+
+def test_dio34_is_unknown_to_older_firmware() -> None:
+    flags = FakeController().firmware_flags & ~FirmwareFlag.DIO34
+    ctrl = FakeController(firmware_flags=flags)
+    with Transport(FakePort(ctrl)) as link:
+        assert raw(link, bytes([3, 0xAA, 3, 1])).text == "channel must be 1 or 2"
+        assert raw(link, bytes([1, 0xAF])).status == ErrorCode.UNKNOWN_CMD
+        assert ctrl.state is ArenaState.ERROR_DISPLAY
+
+
+def test_pwm(link: Transport, ctrl: FakeController) -> None:
+    pwm = m.decode_dio34_pwm(ok(link, m.get_dio34_pwm()))
+    assert pwm.present and not pwm.outputs and not pwm.running
+    assert (pwm.period_us, pwm.timeout_s) == (1000, 10)  # after a start
+    refused = send(link, m.set_dio34_pwm(3, 250))
+    assert refused.status == 1 and "mode 1 first" in refused.text
+    ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
+    pwm = m.decode_dio34_pwm(ok(link, m.set_dio34_pwm(3, 250)))
+    assert pwm.outputs and pwm.running and (pwm.duty3, pwm.duty4) == (250, 0)
+    pwm = m.decode_dio34_pwm(ok(link, m.set_dio34_pwm(4, 1000, 100_000)))
+    assert (pwm.duty4, pwm.period_us) == (1000, 100_000)
+    assert m.decode_dio34(ok(link, m.get_dio34())).high4  # duty 1000 is high
+    ctrl._pwm_since -= 1.0  # one second at 10 periods a second
+    assert 10 <= m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).periods <= 11
+    # A level set with SET_DIGITAL_OUT replaces the duty.
+    ok(link, m.set_digital_out(3, True))
+    pwm = m.decode_dio34_pwm(ok(link, m.get_dio34_pwm()))
+    assert pwm.duty3 == 1000 and not pwm.running
+    # Back to inputs: the PWM ends, the period stays.
+    ok(link, m.set_dio34(Dio34Mode.INPUTS))
+    pwm = m.decode_dio34_pwm(ok(link, m.get_dio34_pwm()))
+    assert (pwm.duty3, pwm.duty4, pwm.period_us) == (0, 0, 100_000)
+    assert not pwm.outputs and not pwm.running
+
+
+def test_pwm_refusals(link: Transport) -> None:
+    ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
+    assert raw(link, bytes([4, 0x92, 2, 0, 0])).text == "channel must be 3 or 4"
+    assert raw(link, bytes([4, 0x92, 3, 0xE9, 3])).text == "duty must be 0 to 1000"
+    period = raw(link, bytes([5, 0x92]) + struct.pack("<I", 99))
+    assert period.text == "period must be 100 to 1000000 us"
+    assert raw(link, bytes([3, 0x92, 3, 0])).text.startswith("Expected [02 92 timeout]")
+    # Nothing of a refused command is applied: not the duty of a bad period.
+    both = bytes([8, 0x92, 3]) + struct.pack("<HI", 500, 50)
+    assert raw(link, both).status == 1
+    assert m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).duty3 == 0
+
+
+def test_pwm_host_timeout(link: Transport, ctrl: FakeController) -> None:
+    ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
+    ok(link, m.set_dio34_pwm(3, 500))
+    ok(link, m.set_digital_out(4, True))  # a static level: not watched
+    ctrl._host_heard -= 9.0  # the host was quiet for less than the timeout
+    assert m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).duty3 == 500
+    ctrl._host_heard -= 11.0
+    pwm = m.decode_dio34_pwm(ok(link, m.get_dio34_pwm()))
+    assert (pwm.duty3, pwm.duty4) == (0, 1000)
+    assert pwm.timed_out and pwm.timeouts == 1 and not pwm.running
+    # The next duty clears the flag, not the count.
+    pwm = m.decode_dio34_pwm(ok(link, m.set_dio34_pwm(3, 500)))
+    assert not pwm.timed_out and pwm.timeouts == 1
+    # The drop is in the telemetry: port 3, a timeout of 10 s.
+    block = decode_telemetry_block(ok(link, m.get_telemetry_block()))
+    drops = [
+        (r.code, r.arg)
+        for r in block.records
+        if isinstance(r, StateRecord) and r.kind is StateKind.PWM_TIMEOUT
+    ]
+    assert drops == [(0x01, 10)]
+    # Without a timeout the duty stays.
+    assert m.decode_dio34_pwm(ok(link, m.set_dio34_pwm_timeout(0))).timeout_s == 0
+    ctrl._host_heard -= 3600.0
+    assert m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).duty3 == 500
+
+
+def test_stop_turns_digital_io_3_and_4_off(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
+    ok(link, m.set_dio34_pwm(3, 500))
+    ok(link, m.set_digital_out(4, True))
+    ok(link, m.all_off())  # blanks the display only
+    assert m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).duty3 == 500
+    ok(link, m.stop_display())
+    pwm = m.decode_dio34_pwm(ok(link, m.get_dio34_pwm()))
+    assert (pwm.duty3, pwm.duty4) == (0, 0) and pwm.outputs  # still outputs
+    status = m.decode_dio34(ok(link, m.get_dio34()))
+    assert (status.high3, status.high4) == (False, False)
+
+
+def test_i2c_scan() -> None:
+    plain = FakeController()  # a board without the jack
+    with Transport(FakePort(plain)) as link:
+        refused = raw(link, bytes([1, 0xB0]))
+        assert refused.status == 1
+        assert refused.text == "No Qwiic jack on this hardware variant"
+        assert plain.state is not ArenaState.ERROR_DISPLAY  # the command is known
+    ctrl = FakeController(features=plain.features | Feature.QWIIC)
+    with Transport(FakePort(ctrl)) as link:
+        assert m.decode_i2c_scan(ok(link, m.get_i2c_scan())) == ()
+        ctrl.i2c_devices = [0x6A, 0x44, 0x03, 0x78]  # two outside the range
+        assert m.decode_i2c_scan(ok(link, m.get_i2c_scan())) == (0x44, 0x6A)
+        ctrl.i2c_fault = True
+        failed = send(link, m.get_i2c_scan())
+        assert failed.status == 4 and "bus error" in failed.text
+
+
+def test_metronome_counters_are_cleared(link: Transport, ctrl: FakeController) -> None:
+    ok(link, m.all_on(2))
+    ctrl._boot_time -= 5.0
+    time.sleep(0.02)
+    before = m.decode_metronome(ok(link, m.get_metronome()))
+    assert before.ticks >= 5 * 8000 and before.conversions > 0 and before.frames > 0
+    kept = m.decode_metronome(ok(link, m.set_metronome(clear=False)))
+    assert kept.conversions >= before.conversions
+    cleared = m.decode_metronome(ok(link, m.set_metronome()))
+    assert cleared.conversions < 8000 and cleared.frames < before.frames
+    # The tick count and the sample count are not counters that clear.
+    assert cleared.ticks >= before.ticks and cleared.samples >= before.samples
+    assert m.decode_analog_samples(ok(link, m.get_analog_samples())).next >= 5000
+    refused = raw(link, bytes([2, 0x94, 2]))
+    assert refused.text == "Expected [02 94 flags], flags bit0 = clear the counters"
+
+
+def test_anything_from_the_host_renews_the_pwm_timeout(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
+    ok(link, m.set_dio34_pwm(3, 500))
+    for _ in range(3):  # 27 s in all, never 10 s without a frame
+        ctrl._host_heard -= 9.0
+        ok(link, m.stream_frame(bytes(stream_frame_size(20, GrayLevel.GS2))))
+    assert m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).duty3 == 500
+
+
+def test_reading_the_pwm_does_not_move_its_phase(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
+    ok(link, m.set_dio34_pwm(3, 500, 1_000_000))  # high for the first half second
+    assert m.decode_dio34(ok(link, m.get_dio34())).high3
+    ctrl._pwm_phase0 -= 0.75  # three quarters into the period: low
+    assert not m.decode_dio34(ok(link, m.get_dio34())).high3
+    for _ in range(3):
+        ok(link, m.get_dio34_pwm())
+        assert not m.decode_dio34(ok(link, m.get_dio34())).high3
+    # A new duty acts in the running period; a new period starts it again.
+    ok(link, m.set_dio34_pwm(3, 900))
+    assert m.decode_dio34(ok(link, m.get_dio34())).high3
+    ok(link, m.set_dio34_pwm(3, 100))
+    assert not m.decode_dio34(ok(link, m.get_dio34())).high3
+    ok(link, m.set_dio34_pwm(period_us=1_000_000))
+    assert m.decode_dio34(ok(link, m.get_dio34())).high3
+
+
+def test_stop_leaves_the_outputs_on_firmware_without_the_range() -> None:
+    ctrl = FakeController(features=Feature.MODES | Feature.DIO34_PWM)
+    with Transport(FakePort(ctrl)) as link:
+        ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
+        ok(link, m.set_digital_out(3, True))
+        ok(link, m.stop_display())
+        assert m.decode_dio34(ok(link, m.get_dio34())).high3

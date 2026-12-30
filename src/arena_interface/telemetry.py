@@ -47,6 +47,13 @@ class StateKind(IntEnum):
     SD_SLOW_CONTEXT = 12
     SD_READS = 13
     SD_READS_CHECKPOINT = 14
+    DIO_EDGE = 15
+    """An edge on Digital IO 3 or 4 as an input: ``t_us`` is the time of the
+    edge; ``code`` bits 2:0 the port, bit 7 the level after the edge, bit 6 an
+    overflow marker; ``arg`` the port's count of recorded edges."""
+    PWM_TIMEOUT = 23
+    """The host timeout set a PWM duty of Digital IO 3 or 4 to 0: ``code``
+    bit 0 port 3, bit 1 port 4; ``arg`` the timeout in seconds."""
 
 
 @dataclass(frozen=True)
