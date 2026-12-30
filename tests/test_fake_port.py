@@ -280,6 +280,20 @@ def test_firmware_without_the_range_reads_a_duty() -> None:
         assert link.request(b"\x03\x3a\x04\x00", expect=0x3A).ok
 
 
+def test_retired_psram_play_is_an_unknown_command(
+    link: Transport, ctrl: FakeController
+) -> None:
+    # 0x3B: the firmware no longer has it; an old host that sends it gets the
+    # unknown-command glyph, which ends the display.
+    ok(link, m.all_on())
+    reply = link.request(bytes([0x07, 0x3B, 0, 0, 5, 0, 30, 0]), expect=0x3B)
+    assert (reply.status, reply.text) == (1, "Unknown command")
+    assert ctrl.last_error is ErrorCode.UNKNOWN_CMD
+    assert ctrl.state is ArenaState.ERROR_DISPLAY
+    assert 0x3B not in {int(op) for op in Opcode}
+    assert not hasattr(m, "psram_play")
+
+
 def test_panel_memory_frame_takes_a_range(
     link: Transport, ctrl: FakeController
 ) -> None:

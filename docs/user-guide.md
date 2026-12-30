@@ -21,7 +21,7 @@ The controller is always in one state (`ArenaState`):
 | `SHOW_FRAME` | `show_pattern()`, `show_frame()`, `start_trial(..., TrialMode.SHOW_FRAME)` | The frame you choose |
 | `CLOSED_LOOP` | `start_trial(..., TrialMode.CLOSED_LOOP)` | A pattern whose speed follows Analog In 1 |
 | `STREAMING_FRAME` | `stream_frame()`, `stream_image()` | A frame sent from the computer |
-| `PSRAM_PLAY` | `show_panel_frame()`, `play_panel_frames()` | Frames stored in the panels themselves |
+| `PSRAM_PLAY` | `show_panel_frame()` | A frame stored in the panels themselves |
 | `ERROR_DISPLAY` | A rejected command | A "CE NN" error code for 0.75 s, then dark |
 
 The controller only ever answers commands; it never sends anything on its
@@ -237,8 +237,9 @@ dev.stream_image(rig_image, arena=Arena.preset("G6_3x10"))   # fitted
 depending on the arena size and gray level. To send frames at a fixed rate,
 use host-paced playback (next section).
 
-Frames can also live in the panels' own memory: `show_panel_frame(i)` and
-`play_panel_frames(start, count, fps)`.
+Frames can also live in the panels' own memory: `show_panel_frame(i)` shows
+one. (The controller command that played a run of them by itself, 0x3B, is
+retired.)
 
 ## Host-paced playback
 

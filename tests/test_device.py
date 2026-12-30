@@ -429,10 +429,13 @@ def test_display_commands_are_not_sent_to_firmware_without_the_range() -> None:
         assert ctrl.state is ArenaState.ALL_ON
 
 
-def test_panel_memory_playback(dev: Device, ctrl: FakeController) -> None:
-    dev.play_panel_frames(0, 10, 30)
-    assert ctrl.state is ArenaState.PSRAM_PLAY
+def test_panel_memory_frame(dev: Device, ctrl: FakeController) -> None:
     dev.show_panel_frame(3)
+    assert ctrl.state is ArenaState.PSRAM_PLAY
+    assert ctrl.received[-1] == bytes([0x04, 0x3A, 3, 0, 2])  # the default range
+    dev.show_panel_frame(3, brightness_range=6)
+    assert ctrl.received[-1] == bytes([0x04, 0x3A, 3, 0, 6])
+    assert not hasattr(dev, "play_panel_frames")  # 0x3B is retired
 
 
 # -- reset / reconnect / disconnect -----------------------------------------

@@ -258,12 +258,6 @@ def display_psram_index(index: int, brightness_range: int) -> Request:
     )
 
 
-def psram_play(start: int, count: int, fps: int) -> Request:
-    """Play panel-stored frames ``start .. start+count-1`` at ``fps`` (PSRAM_PLAY)."""
-    params = _u16(start, "start") + _u16(count, "count", 1) + _u16(fps, "fps")
-    return _cmd(Opcode.PSRAM_PLAY, params)
-
-
 def set_refresh_rate(hz: int) -> Request:
     """Set how often the current frame is re-sent to the panels (SET_REFRESH_RATE)."""
     return _cmd(Opcode.SET_REFRESH_RATE, _u16(hz, "hz", 1))

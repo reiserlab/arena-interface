@@ -116,7 +116,7 @@ reported as `GET_HEALTH.state`):
 | 3 | `OPEN_LOOP` (mode 2) | 0x08 mode 2 |
 | 4 | `SHOW_FRAME` (mode 3) | 0x08 mode 3, 0x03, 0x70 |
 | 5 | `CLOSED_LOOP` (mode 4) | 0x08 mode 4 |
-| 6 | `PSRAM_PLAY` | 0x3A, 0x3B |
+| 6 | `PSRAM_PLAY` | 0x3A |
 | 7 | `ERROR_DISPLAY` | many errors (see below); auto-returns to `ALL_OFF` after 750 ms |
 
 Entering `ALL_OFF` sends a dark frame three times so the panels actually blank
@@ -144,7 +144,7 @@ success payload; on failure the payload is an ASCII message unless noted.
 | 72 | GET_FRAME_POSITION | `01 72` | `index:u16, frame_count:u16` | 0/0 when no pattern is open. |
 | 32 | STREAM_FRAME | `32 len:u16 payload` | empty (echo 0x32) | Payload = 4-byte prefix (`'F','R', frame_index:u16`) + one block per panel, row-major. Size must be exactly the GS2 or GS16 stream size for this arena; otherwise device goes to ALL_OFF and replies status 1 "Bad stream-frame size". The last byte of every block must be a range 0–6: otherwise status 1 with the range text of ALL_ON, the frame is not taken and the display stays as it is. Enters STREAMING_FRAME. |
 | 3A | DISPLAY_PSRAM_INDEX | `04 3A index:u16 range:u8` | empty | Panels show their locally stored PSRAM frame `index` at `range` 0–6 (feature bits 5 and 14). Another length → glyph CE 02 + status 1 "DISPLAY_PSRAM needs index(2) range(1)"; `range` above 6 → glyph CE 03 + the range text of ALL_ON. |
-| 3B | PSRAM_PLAY | `07 3B start:u16 count:u16 fps:u16` | empty | Auto-advance PSRAM frames `[start, start+count)` at `fps`. `count` 0 is treated as 1. |
+| 3B | (retired) | | | PSRAM_PLAY until 2026-12. The firmware no longer has it and keeps the number unused; it is answered as an unknown command (glyph CE 01). The library does not send it. |
 | 16 | SET_REFRESH_RATE | `03 16 hz:u16` | empty | Panel re-transmit rate. `hz` 0 is accepted but ignored. Once set, it overrides the per-grayscale defaults until reboot. |
 | 17 | GET_REFRESH_RATE | `01 17` | `hz:u16` | |
 | 1B | SET_PANEL_DISPLAY_MODE | `02 1B mode` | `mode:u8` (echo) | 0 oneshot, 1 persist (default), 2 triggered, 3 gated. Sticky; applied to the current frame immediately. |
@@ -434,7 +434,7 @@ These failures put the arena into `ERROR_DISPLAY` ("CE NN" on every panel)
 for 750 ms, then `ALL_OFF`, **stopping whatever was being displayed**:
 unknown opcodes; TRIAL_PARAMS too short / bad mode / load failure;
 SET_PATTERN_ID load failure; SET_FRAME_POSITION with no pattern, index out of
-range, or read failure; DISPLAY_PSRAM_INDEX / PSRAM_PLAY too short. With
+range, or read failure. With
 the range (feature bit 14) also: TRIAL_PARAMS parameter 11 above 7 (CE 03); a
 frame of an old pattern file loaded without a per-trial range (CE 12, see
 below); DISPLAY_PSRAM_INDEX with another length (CE 02) or a range above 6
@@ -565,7 +565,7 @@ Firmware and JS disagree in the places below. The library follows the firmware.
 | Topic | Firmware | JS | Decision |
 |---|---|---|---|
 | Commands 0xD0/0xD1 (panel inventory), 0xB0/0xB1 (I2C bridge), 0xA5–0xA7 (analog cal) | Present, behind a feature bit | Encoded/decoded | Not in the library yet. They must be gated on their feature bit: a build without one answers with the CE 01 glyph. |
-| SET_AO_LUT (0xA2), SET_PATTERN_ID (0x03), PSRAM (0x3A/0x3B) | Implemented | Not encoded | Implement. |
+| SET_AO_LUT (0xA2), SET_PATTERN_ID (0x03), PSRAM (0x3A) | Implemented | Not encoded | Implement. |
 | GET_AO_VOLTAGE meaning | DAC hardware readback (quantized) | "last commanded level" | Document as readback. |
 | GET_ANALOG_IN length | 4 bytes | Optional 5th flags byte | Decode 4 bytes; tolerate a longer payload. |
 | GET_PATTERN_INFO byte 11 | The stored brightness range (a duty in an old file) | `stretch` / `dutyCycle` | Name it `stored_byte`; `brightness_range` is None for an old file. |

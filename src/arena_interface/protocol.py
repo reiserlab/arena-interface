@@ -62,7 +62,8 @@ class Opcode(IntEnum):
     GET_FRAMES_SENT = 0x33
     RESET_FRAMES_SENT = 0x34
     DISPLAY_PSRAM_INDEX = 0x3A
-    PSRAM_PLAY = 0x3B
+    # 0x3B (PSRAM_PLAY) is retired: the firmware no longer has it and keeps
+    # the number unused. Sending it shows the unknown-command error glyph.
     SET_FRAME_POSITION = 0x70
     GET_FRAME_POSITION = 0x72
     GET_FILE_COUNT = 0x80

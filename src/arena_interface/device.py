@@ -694,10 +694,6 @@ class Device:
         """
         self._send(m.display_psram_index(index, brightness_range))
 
-    def play_panel_frames(self, start: int, count: int, fps: int) -> None:
-        """Play frames ``start .. start+count-1`` from the panels' own memory."""
-        self._send(m.psram_play(start, count, fps))
-
     @property
     def refresh_rate(self) -> int:
         """Rate (Hz) at which the current frame is re-sent to the panels.

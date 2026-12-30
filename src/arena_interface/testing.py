@@ -854,13 +854,6 @@ class FakeController:
         self._set_state(ArenaState.PSRAM_PLAY)
         return _resp(Opcode.DISPLAY_PSRAM_INDEX)
 
-    def _psram_play(self, p: bytes) -> bytes:
-        if len(p) < 6:
-            self._show_error(ErrorCode.BAD_PAYLOAD_LEN)
-            return _resp(Opcode.PSRAM_PLAY, 1, "PSRAM_PLAY too short")
-        self._set_state(ArenaState.PSRAM_PLAY)
-        return _resp(Opcode.PSRAM_PLAY)
-
     def _set_refresh(self, p: bytes) -> bytes:
         if len(p) != 2:
             return _resp(Opcode.SET_REFRESH_RATE, 1, "Expected [03 16 hz_lo hz_hi]")
@@ -1380,7 +1373,6 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.SET_FRAME_POSITION: FakeController._set_frame_position,
     Opcode.GET_FRAME_POSITION: FakeController._get_frame_position,
     Opcode.DISPLAY_PSRAM_INDEX: FakeController._psram_index,
-    Opcode.PSRAM_PLAY: FakeController._psram_play,
     Opcode.SET_REFRESH_RATE: FakeController._set_refresh,
     Opcode.GET_REFRESH_RATE: FakeController._get_refresh,
     Opcode.SET_PANEL_DISPLAY_MODE: FakeController._set_panel_mode,
