@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import struct
 import threading
 import time
 from collections.abc import Iterator
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1236,3 +1239,188 @@ def test_panel_commands_are_not_sent_to_firmware_without_them() -> None:
             dev.panels.tail()
         assert len(ctrl.received) == sent
         assert ctrl.state is ArenaState.ALL_OFF
+
+
+# -- reading a file of the card in blocks ------------------------------------
+
+
+def test_download_in_blocks_is_the_same_file(dev: Device, ctrl: FakeController) -> None:
+    data = make_test_pattern(2, 10, 3)
+    new_id = dev.patterns.upload("b_stripes.pat", data)
+    sent = len(ctrl.received)
+    assert dev.patterns.download(new_id, blocks=True) == data
+    blocks = [f for f in ctrl.received[sent:] if f[1] == 0x8C]
+    assert len(blocks) == -(-len(data) // 184)  # the last block ends the file
+    assert dev.patterns.download("b_stripes", blocks=True) == dev.patterns.download(
+        new_id
+    )
+
+
+def test_manifest(dev: Device, ctrl: FakeController) -> None:
+    with pytest.raises(CommandError) as excinfo:
+        dev.patterns.manifest()
+    assert excinfo.value.status == ErrorCode.SD_FILE_ERROR
+    ctrl.files["MANIFEST.bin"] = bytes(range(256)) * 3
+    ctrl.files["MANIFEST.txt"] = b"three patterns\n"
+    assert dev.patterns.manifest() == bytes(range(256)) * 3
+    assert dev.patterns.manifest(text=True) == b"three patterns\n"
+    ctrl.files["MANIFEST.txt"] = b""
+    assert dev.patterns.manifest(text=True) == b""
+
+
+@contextlib.contextmanager
+def _patched_block(handler: Any) -> Iterator[None]:
+    """The simulated controller answers 0x8C with ``handler(self, p, old)``."""
+    old = testing._HANDLERS[0x8C]
+    testing._HANDLERS[0x8C] = lambda self, p: handler(self, p, old)
+    try:
+        yield
+    finally:
+        testing._HANDLERS[0x8C] = old
+
+
+def test_block_read_by_name_follows_the_file_when_the_list_changes(
+    dev: Device, ctrl: FakeController
+) -> None:
+    # A file sorted before it is added between two blocks: the id of
+    # demo_gs2.pat moves from 2 to 3, and id 2 now names another file.
+    data = ctrl.files["demo_gs2.pat"]
+    assert dev.patterns.find("demo_gs2") == 2
+    calls: list[bytes] = []
+
+    def add_once(self: FakeController, p: bytes, old: Any) -> bytes:
+        calls.append(p)
+        if len(calls) == 2:
+            self.files["demo_gs1.pat"] = make_test_pattern(2, 10, 5)
+        return old(self, p)
+
+    with _patched_block(add_once):
+        assert dev.patterns.download("demo_gs2", blocks=True) == data
+    assert ctrl.pattern_names.index("demo_gs2.pat") == 2  # id 3 now
+    assert struct.unpack("<H", calls[-1][:2])[0] == 3  # read under its new id
+
+
+def test_block_read_by_name_does_not_trust_names_read_earlier(
+    dev: Device, ctrl: FakeController
+) -> None:
+    assert dev.patterns.find("demo_gs2") == 2  # the names are now cached
+    ctrl.files["demo_gs1.pat"] = make_test_pattern(2, 10, 5)  # card changed
+    data = ctrl.files["demo_gs2.pat"]
+    assert dev.patterns.download("demo_gs2.pat", blocks=True) == data
+
+
+def test_block_read_by_id_fails_when_the_files_change(
+    dev: Device, ctrl: FakeController
+) -> None:
+    calls: list[bytes] = []
+
+    def change_once(self: FakeController, p: bytes, old: Any) -> bytes:
+        calls.append(p)
+        if len(calls) == 2:
+            self.files["demo_gs1.pat"] = make_test_pattern(2, 10, 5)
+        return old(self, p)
+
+    with (
+        _patched_block(change_once),
+        pytest.raises(ProtocolError, match="may name another file"),
+    ):
+        dev.patterns.download(2, blocks=True)
+    assert len(calls) == 2  # not read again: the id may be of another file
+
+
+def test_block_read_gives_up_when_the_files_keep_changing(
+    dev: Device, ctrl: FakeController
+) -> None:
+    ctrl.files["MANIFEST.bin"] = bytes(400)
+    calls: list[bytes] = []
+
+    def always_change(self: FakeController, p: bytes, old: Any) -> bytes:
+        calls.append(p)
+        self._files_changed()
+        return old(self, p)
+
+    with _patched_block(always_change):
+        with pytest.raises(ProtocolError, match="changed while"):
+            dev.patterns.download("demo_gs2", blocks=True)
+        assert len(calls) == 2 * 3  # three tries of two blocks each
+        with pytest.raises(ProtocolError, match="changed while"):
+            dev.patterns.manifest()
+
+
+def test_block_read_refuses_a_file_that_changes_size(
+    dev: Device, ctrl: FakeController
+) -> None:
+    calls: list[bytes] = []
+
+    def grows(self: FakeController, p: bytes, old: Any) -> bytes:
+        calls.append(p)
+        reply = bytearray(old(self, p))
+        if len(calls) == 2:  # same file list number, another size
+            reply[3:7] = struct.pack("<I", struct.unpack("<I", reply[3:7])[0] + 184)
+        return bytes(reply)
+
+    with _patched_block(grows), pytest.raises(ProtocolError, match="may name another"):
+        dev.patterns.download(1, blocks=True)
+
+
+def test_block_read_refuses_a_short_block_and_another_offset(
+    dev: Device, ctrl: FakeController
+) -> None:
+    def short(self: FakeController, p: bytes, old: Any) -> bytes:
+        return old(self, p[:6] + bytes([100]))  # 100 bytes where 184 are due
+
+    with _patched_block(short), pytest.raises(ProtocolError, match="100 bytes at"):
+        dev.patterns.download(1, blocks=True)
+
+    def empty(self: FakeController, p: bytes, old: Any) -> bytes:
+        return old(self, p[:6] + bytes([0]))  # no progress: must not loop
+
+    with _patched_block(empty), pytest.raises(ProtocolError, match="0 bytes at"):
+        dev.patterns.download(1, blocks=True)
+
+    def shifted(self: FakeController, p: bytes, old: Any) -> bytes:
+        idx, offset, want = struct.unpack("<HIB", p)
+        return old(self, struct.pack("<HIB", idx, offset + 4, want))
+
+    with _patched_block(shifted), pytest.raises(ProtocolError, match="got file 1 at"):
+        dev.patterns.download(1, blocks=True)
+
+
+def test_block_read_takes_pattern_ids_only(dev: Device, ctrl: FakeController) -> None:
+    sent = len(ctrl.received)
+    for bad in (0, 0xFF00, 0xFF01):
+        with pytest.raises(ValueError, match="pattern ids"):
+            dev.patterns.download(bad, blocks=True)
+    assert len(ctrl.received) == sent
+
+
+def test_block_read_refuses_a_reply_of_another_request(
+    dev: Device, ctrl: FakeController
+) -> None:
+    old = testing._HANDLERS[0x8C]
+
+    def other_file(self: FakeController, p: bytes) -> bytes:
+        return old(self, bytes([2, 0]) + p[2:])  # answers for pattern 2
+
+    testing._HANDLERS[0x8C] = other_file
+    try:
+        with pytest.raises(ProtocolError, match="got file 2"):
+            dev.patterns.download(1, blocks=True)
+    finally:
+        testing._HANDLERS[0x8C] = old
+
+
+def test_block_read_is_not_sent_to_firmware_without_it() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES)
+    with Device.open(simulate=ctrl) as dev:
+        sent = len(ctrl.received)
+        with pytest.raises(UnsupportedCommand, match="PATTERN_BLOCK_READ"):
+            dev.patterns.download(1, blocks=True)
+        with pytest.raises(UnsupportedCommand, match="PATTERN_BLOCK_READ"):
+            dev.patterns.manifest()
+        with pytest.raises(UnsupportedCommand, match="PATTERN_BLOCK_READ"):
+            dev.patterns.download("demo_gs2", blocks=True)  # no name lookup
+        with pytest.raises(UnsupportedCommand, match="PATTERN_BLOCK_READ"):
+            dev.patterns.download("no_such_file", blocks=True)
+        assert len(ctrl.received) == sent
+        assert dev.patterns.download(1) == ctrl.files[ctrl.pattern_names[0]]

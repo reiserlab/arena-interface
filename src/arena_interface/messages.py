@@ -27,6 +27,7 @@ from .protocol import (
     MAX_AO_MV,
     MAX_PATTERN_NAME,
     MAX_TELEMETRY_BYTES,
+    PATTERN_BLOCK_MAX,
     RANGE_MAX,
     AoLutMode,
     AoMode,
@@ -354,6 +355,34 @@ def get_pattern_info(pattern_id: int) -> Request:
     """Read a pattern's header metadata (GET_PATTERN_INFO)."""
     return _cmd(
         Opcode.GET_PATTERN_INFO, _u16(pattern_id, "pattern_id", 1), timeout=SD_TIMEOUT
+    )
+
+
+def get_pattern_block(
+    index: int, offset: int, length: int = PATTERN_BLOCK_MAX
+) -> Request:
+    """Read a piece of a file on the SD card (GET_PATTERN_BLOCK).
+
+    One small reply per request, for a whole file read as a series of them.
+    The display must be off.
+
+    Args:
+        index: Pattern id (the first pattern is 1), or ``MANIFEST_BIN_INDEX``
+            or ``MANIFEST_TXT_INDEX`` for the card's manifest files.
+        offset: Position in the file of the first byte wanted. The file's
+            size gives a reply with the header alone.
+        length: Most bytes wanted, up to ``PATTERN_BLOCK_MAX``.
+    """
+    params = (
+        _u16(index, "index", 1)
+        + _int(offset, "offset", 0, 0xFFFFFFFF).to_bytes(4, "little")
+        + _u8(length, "length", 0, PATTERN_BLOCK_MAX)
+    )
+    return _cmd(
+        Opcode.GET_PATTERN_BLOCK,
+        params,
+        timeout=SD_TIMEOUT,
+        requires=Feature.PATTERN_BLOCK_READ,
     )
 
 
@@ -1035,6 +1064,46 @@ def decode_operating_mode(payload: bytes) -> OperatingModeStatus:
         )
     except ValueError as exc:
         raise ProtocolError(f"operating mode record: {exc}") from None
+
+
+@dataclass(frozen=True)
+class PatternBlock:
+    """A piece of a file on the SD card (GET_PATTERN_BLOCK).
+
+    Attributes:
+        file_size: Size of the whole file in bytes.
+        offset: Position of ``data`` in the file (the request's, echoed).
+        generation: Number of the card's file list. It changes when a file
+            is added, deleted, renamed or rewritten, and starts again at
+            every start of the controller: pieces with different numbers
+            are not of one file.
+        index: The request's index, echoed.
+        data: The bytes; empty at the end of the file.
+    """
+
+    file_size: int
+    offset: int
+    generation: int
+    index: int
+    data: bytes
+
+
+def decode_pattern_block(payload: bytes) -> PatternBlock:
+    """Decode a GET_PATTERN_BLOCK reply (12-byte header, then the bytes).
+
+    Raises:
+        ProtocolError: The reply is short, or holds more bytes than a block
+            or than the file has left.
+    """
+    c = _Cursor(payload, "pattern block")
+    file_size, offset, generation, index = c.u32(), c.u32(), c.u16(), c.u16()
+    data = c.raw(c.remaining)
+    if len(data) > PATTERN_BLOCK_MAX or offset + len(data) > file_size:
+        raise ProtocolError(
+            f"pattern block: {len(data)} bytes at offset {offset} of a file of "
+            f"{file_size} bytes"
+        )
+    return PatternBlock(file_size, offset, generation, index, data)
 
 
 @dataclass(frozen=True)

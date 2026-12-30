@@ -60,6 +60,7 @@ from .messages import (
     PanelInventory,
     PanelReplyStats,
     PanelTailTable,
+    PatternBlock,
     PatternInfo,
     PowerInputStatus,
     Request,
@@ -74,6 +75,9 @@ from .pattern import (
 )
 from .playback import LatePolicy, Pacer, Playback, PlaybackReport, run_sequence
 from .protocol import (
+    MANIFEST_BIN_INDEX,
+    MANIFEST_TXT_INDEX,
+    PATTERN_BLOCK_MAX,
     RANGE_MAX,
     AoLutMode,
     AoMode,
@@ -124,6 +128,8 @@ RESYNC_TRIES = 26
 RESYNC_TIMEOUT = 0.1
 #: Reply timeout (s) for the ALL_OFF sent while closing.
 CLOSE_TIMEOUT = 0.5
+#: Times a file is read again in blocks when the card's files changed meanwhile.
+BLOCK_READ_TRIES = 3
 
 
 def _describe(requirement: Requirement) -> str:
@@ -1566,17 +1572,116 @@ class PatternLibrary:
                 self._dev._send(m.get_pattern_info(self._id(pattern))).payload
             )
 
-    def download(self, pattern: int | str) -> bytes:
+    def download(self, pattern: int | str, *, blocks: bool = False) -> bytes:
         """Contents of a pattern file.
 
         Args:
             pattern: File name (``.pat`` optional, case ignored) or id.
+            blocks: Read the file as a series of small replies
+                (GET_PATTERN_BLOCK, ``Feature.PATTERN_BLOCK_READ``) instead
+                of one stream. Slower (one request for every 184 bytes, with
+                the device held for the whole read); for a serial link that
+                loses bytes of a long stream.
 
         Raises:
             KeyError: If no pattern has that name.
+            ProtocolError: With ``blocks``: the card's files changed while
+                the file was read. A pattern given by name is looked up and
+                read again a few times first; one given by id is not, since
+                the id may name another file by then.
         """
         with self._dev._lock:
-            return self._dev._bulk_read(m.get_pattern_file(self._id(pattern)))
+            if not blocks:
+                return self._dev._bulk_read(m.get_pattern_file(self._id(pattern)))
+            self._dev._gate(m.get_pattern_block(1, 0))  # before any request
+            if not isinstance(pattern, str):
+                if not 1 <= pattern < MANIFEST_BIN_INDEX:
+                    raise ValueError(f"pattern ids are 1 to 65279, got {pattern}")
+                data = self._read_blocks_once(pattern)
+                if data is None:
+                    raise ProtocolError(
+                        f"the card's files changed while pattern {pattern} was "
+                        "read in blocks: the id may name another file now"
+                    )
+                return data
+            wanted = pattern.strip().lower()
+            if not wanted.endswith(".pat"):
+                wanted += ".pat"
+            for _ in range(BLOCK_READ_TRIES):
+                pattern_id = self._id(pattern)
+                data = self._read_blocks_once(pattern_id)
+                # The id is a position in the list of names: the bytes are
+                # this file's only if the list did not change during the
+                # read and the id still has the name afterwards.
+                if data is not None and self._name_is(pattern_id, wanted):
+                    return data
+                self._forget_names()
+            raise ProtocolError(
+                f"the card's files changed while {pattern!r} was read in blocks"
+            )
+
+    def manifest(self, *, text: bool = False) -> bytes:
+        """The card's manifest file: what the web tools wrote about the patterns.
+
+        Read in blocks (``Feature.PATTERN_BLOCK_READ``), again if the card's
+        files change meanwhile. The display must be off.
+
+        Args:
+            text: Read ``MANIFEST.txt`` instead of ``MANIFEST.bin``.
+
+        Raises:
+            CommandError: The file is not on the card
+                (``ErrorCode.SD_FILE_ERROR``), or there is no card.
+            ProtocolError: The card's files changed every time it was read.
+        """
+        index = MANIFEST_TXT_INDEX if text else MANIFEST_BIN_INDEX
+        with self._dev._lock:  # another command would close the file
+            for _ in range(BLOCK_READ_TRIES):  # the index always names this file
+                data = self._read_blocks_once(index)
+                if data is not None:
+                    return data
+        raise ProtocolError(
+            "the card's files changed while the manifest was read in blocks"
+        )
+
+    def _read_blocks_once(self, index: int) -> bytes | None:
+        """Read one file of the card block by block.
+
+        Every reply names its file, its offset and the number of the card's
+        file list. A reply that does not fit the request, or that holds fewer
+        bytes than a block of that place in the file, is an error.
+
+        Returns:
+            The file, or None if the file list changed between two blocks
+            (the bytes may be of two files).
+        """
+        with self._dev._lock:  # another command would close the file
+            data = bytearray()
+            first: PatternBlock | None = None
+            while True:
+                reply = self._dev._send(m.get_pattern_block(index, len(data)))
+                block = m.decode_pattern_block(reply.payload)
+                if (block.index, block.offset) != (index, len(data)):
+                    raise ProtocolError(
+                        f"asked for file {index} at offset {len(data)}, got file "
+                        f"{block.index} at offset {block.offset}"
+                    )
+                if first is None:
+                    first = block
+                elif (block.generation, block.file_size) != (
+                    first.generation,
+                    first.file_size,
+                ):
+                    return None
+                left = block.file_size - len(data)
+                if len(block.data) != min(PATTERN_BLOCK_MAX, left):
+                    raise ProtocolError(
+                        f"file {index}: {len(block.data)} bytes at offset "
+                        f"{len(data)} of {block.file_size}"
+                    )
+                data += block.data
+                if len(data) == block.file_size:
+                    return bytes(data)
 
     def upload(
         self, name: str, data: bytes | Pattern, *, overwrite: bool = False

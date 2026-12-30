@@ -208,6 +208,7 @@ new_id = dev.patterns.upload("x.pat", data_or_pattern, overwrite=True)
 new_id = dev.patterns.rename("x", "y.pat")
 dev.patterns.delete("y")
 zip_bytes = dev.patterns.archive()         # the whole card as a ZIP
+manifest = dev.patterns.manifest()         # MANIFEST.bin (text=True: MANIFEST.txt)
 dev.patterns.format_card()                 # erases everything
 ```
 
@@ -222,6 +223,14 @@ dev.patterns.format_card()                 # erases everything
 Downloading, uploading, archiving and formatting need the display to be off:
 call `dev.stop()` first, otherwise the controller refuses with a
 `CommandError`.
+
+`download(pattern, blocks=True)` reads the file as a series of small replies
+instead of one stream (firmware with `Feature.PATTERN_BLOCK_READ`). It is
+slower and gives the same bytes; use it on a serial link that loses bytes of
+a long stream. `manifest()` reads the card's manifest files the same way.
+Give the pattern by name: if the card's files change during the read, the
+library looks the name up again and reads again. An id is a position in the
+list of names, so a read by id fails with `ProtocolError` instead.
 
 ## Streaming frames from the computer
 

@@ -11,6 +11,9 @@ from enum import IntEnum, IntFlag
 __all__ = [
     "PANEL_SIZE",
     "RANGE_MAX",
+    "PATTERN_BLOCK_MAX",
+    "MANIFEST_BIN_INDEX",
+    "MANIFEST_TXT_INDEX",
     "AoLutMode",
     "AoMode",
     "ArenaState",
@@ -39,6 +42,12 @@ PANEL_SIZE = 20
 #: Largest brightness range. A range is 0-6: 0 is full brightness and each
 #: step halves it (range 6 is 1/64). It replaced the duty byte (1-255).
 RANGE_MAX = 6
+#: Most bytes of a file in one GET_PATTERN_BLOCK reply.
+PATTERN_BLOCK_MAX = 184
+#: Index of the card's ``MANIFEST.bin`` for GET_PATTERN_BLOCK.
+MANIFEST_BIN_INDEX = 0xFF00
+#: Index of the card's ``MANIFEST.txt`` for GET_PATTERN_BLOCK.
+MANIFEST_TXT_INDEX = 0xFF01
 #: Bytes in the "FR" + frame-index prefix of every frame.
 FRAME_PREFIX_SIZE = 4
 #: Unit of the TRIAL_PARAMS duration field, in seconds.
@@ -83,6 +92,7 @@ class Opcode(IntEnum):
     SET_PATTERN_FILE = 0x85
     DELETE_PATTERN_FILE = 0x86
     GET_PATTERN_INFO = 0x88
+    GET_PATTERN_BLOCK = 0x8C
     GET_SD_ARCHIVE = 0x8A
     PURGE_MEMORY = 0x8F
     GET_METRONOME = 0x95

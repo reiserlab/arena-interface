@@ -8,6 +8,8 @@ from arena_interface import CommandError, ProtocolError
 from arena_interface import messages as m
 from arena_interface.framing import Response
 from arena_interface.protocol import (
+    MANIFEST_BIN_INDEX,
+    PATTERN_BLOCK_MAX,
     AoLutMode,
     AoMode,
     ArenaState,
@@ -1065,3 +1067,44 @@ def test_decode_panel_tail_refuses_what_cannot_be_a_table() -> None:
     ):
         with pytest.raises(ProtocolError):
             m.decode_panel_tail(bad)
+
+
+# -- reading a file of the card in blocks ------------------------------------
+
+
+def test_pattern_block_requests() -> None:
+    assert m.get_pattern_block(3, 70000, 100).frame == bytes.fromhex(
+        "08 8c 03 00 70 11 01 00 64"
+    )
+    assert m.get_pattern_block(3, 0).frame == bytes.fromhex(
+        "08 8c 03 00 00 00 00 00 b8"
+    )
+    manifest = m.get_pattern_block(MANIFEST_BIN_INDEX, 0, 0)
+    assert manifest.frame == bytes.fromhex("08 8c 00 ff 00 00 00 00 00")
+    assert manifest.requires == Feature.PATTERN_BLOCK_READ
+    assert manifest.opcode == Opcode.GET_PATTERN_BLOCK
+    for bad in (
+        lambda: m.get_pattern_block(0, 0),
+        lambda: m.get_pattern_block(1, -1),
+        lambda: m.get_pattern_block(1, 1 << 32),
+        lambda: m.get_pattern_block(1, 0, PATTERN_BLOCK_MAX + 1),
+    ):
+        with pytest.raises(ValueError):
+            bad()
+
+
+def test_decode_pattern_block() -> None:
+    payload = struct.pack("<IIHH", 1000, 184, 7, 3) + bytes(range(184))
+    block = m.decode_pattern_block(payload)
+    assert (block.file_size, block.offset) == (1000, 184)
+    assert (block.generation, block.index) == (7, 3)
+    assert block.data == bytes(range(184))
+    end = m.decode_pattern_block(struct.pack("<IIHH", 1000, 1000, 7, 3))
+    assert end.data == b""
+    for bad in (
+        payload[:11],  # short header
+        payload + b"\x00",  # more than a block holds
+        struct.pack("<IIHH", 1000, 990, 7, 3) + bytes(11),  # past the end
+    ):
+        with pytest.raises(ProtocolError):
+            m.decode_pattern_block(bad)

@@ -17,6 +17,8 @@ from arena_interface import messages as m
 from arena_interface._crc import crc32
 from arena_interface.framing import Response
 from arena_interface.protocol import (
+    MANIFEST_BIN_INDEX,
+    MANIFEST_TXT_INDEX,
     AoMode,
     ArenaState,
     Capability,
@@ -1256,3 +1258,122 @@ def test_panel_commands_are_unknown_to_older_firmware(opcode: int) -> None:
     with Transport(FakePort(ctrl)) as link:
         assert raw(link, bytes([0x02, opcode, 0x00])).status == ErrorCode.UNKNOWN_CMD
         assert ctrl.state is ArenaState.ERROR_DISPLAY
+
+
+# -- reading a file of the card in blocks ------------------------------------
+
+
+def block(
+    link: Transport, index: int, offset: int, length: int = 184
+) -> m.PatternBlock:
+    return m.decode_pattern_block(ok(link, m.get_pattern_block(index, offset, length)))
+
+
+def test_a_pattern_read_in_blocks_is_the_file(
+    link: Transport, ctrl: FakeController
+) -> None:
+    name = ctrl.pattern_names[0]
+    data = ctrl.files[name]
+    got = bytearray()
+    while True:
+        piece = block(link, 1, len(got))
+        assert (piece.file_size, piece.offset, piece.index) == (len(data), len(got), 1)
+        assert piece.generation == 1  # counts from 1 at a start
+        got += piece.data
+        if not piece.data:
+            break
+        assert len(piece.data) == min(184, len(data) - piece.offset)
+    assert bytes(got) == data
+    assert block(link, 1, 16, 100).data == data[16:116]
+    assert block(link, 1, 0, 0).data == b""  # the header alone
+    assert block(link, 1, len(data)).data == b""
+
+
+def test_pattern_block_refusals(link: Transport, ctrl: FakeController) -> None:
+    size = len(ctrl.files[ctrl.pattern_names[0]])
+    past = send(link, m.get_pattern_block(1, size + 1))
+    assert (past.status, past.text) == (1, "Offset past the end of the file")
+    count = len(ctrl.pattern_names)
+    assert send(link, m.get_pattern_block(count + 1, 0)).text == "Index out of range"
+    assert send(link, m.get_pattern_block(0xFF02, 0)).text == "Index out of range"
+    assert raw(link, bytes([0x03, 0x8C, 1, 0])).status == 1
+    ok(link, m.all_on())
+    busy = send(link, m.get_pattern_block(1, 0))
+    assert (busy.status, busy.text) == (ErrorCode.DISPLAY_ACTIVE, "Stop display first")
+    assert ctrl.state is ArenaState.ALL_ON  # refused in the reply: no glyph
+    ok(link, m.all_off())
+    ctrl.sd_card = False
+    assert send(link, m.get_pattern_block(1, 0)).status == ErrorCode.SD_NOT_PRESENT
+    assert (
+        send(link, m.get_pattern_block(MANIFEST_BIN_INDEX, 0)).status
+        == ErrorCode.SD_NOT_PRESENT  # "no card" never reads as "no manifest"
+    )
+
+
+def test_manifest_files_are_read_in_blocks(
+    link: Transport, ctrl: FakeController
+) -> None:
+    missing = send(link, m.get_pattern_block(MANIFEST_BIN_INDEX, 0))
+    assert (missing.status, missing.text) == (ErrorCode.SD_FILE_ERROR, "File not found")
+    ctrl.files["MANIFEST.bin"] = bytes(range(200))
+    ctrl.files["MANIFEST.txt"] = b"two patterns\n"
+    assert block(link, MANIFEST_BIN_INDEX, 0).data == bytes(range(184))
+    assert block(link, MANIFEST_BIN_INDEX, 184).data == bytes(range(184, 200))
+    assert block(link, MANIFEST_TXT_INDEX, 0).data == b"two patterns\n"
+    assert "MANIFEST.bin" not in ctrl.pattern_names  # not a pattern
+
+
+def test_the_file_list_number_changes_with_the_files(
+    link: Transport, ctrl: FakeController
+) -> None:
+    before = block(link, 1, 0).generation
+    name = m.decode_pattern_filename(ok(link, m.get_pattern_filename(1)))
+    ok(link, m.set_pattern_filename(1, "z_" + name))
+    renamed = block(link, 1, 0).generation
+    assert renamed != before
+    ok(link, m.delete_pattern_file(1))
+    assert block(link, 1, 0).generation not in (before, renamed)
+    ok(link, m.system_reset())
+    with Transport(FakePort(ctrl)) as again:
+        assert block(again, 1, 0).generation == 1
+
+
+def test_pattern_block_is_unknown_to_older_firmware() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES)
+    with Transport(FakePort(ctrl)) as link:
+        reply = raw(link, m.get_pattern_block(1, 0).frame)
+        assert reply.status == ErrorCode.UNKNOWN_CMD
+        assert ctrl.state is ArenaState.ERROR_DISPLAY
+
+
+def test_every_change_of_the_card_moves_the_file_list_number(
+    link: Transport, ctrl: FakeController
+) -> None:
+    seen = [block(link, 1, 0, 0).generation]
+
+    def moved() -> bool:
+        seen.append(block(link, 1, 0, 0).generation)
+        return seen[-1] != seen[-2]
+
+    ctrl.files["zz.pat"] = make_test_pattern(2, 10, 1)  # set from a test
+    assert moved()
+    ctrl.files.update({"zy.pat": ctrl.files["zz.pat"]})
+    assert moved()
+    ctrl.files.pop("zy.pat")
+    assert moved()
+    del ctrl.files["zz.pat"]
+    assert moved()
+    ok(link, m.set_pattern_filename(1, "renamed.pat"))
+    assert moved()
+    assert not moved()  # a read changes nothing
+
+
+def test_the_archive_holds_the_manifests(link: Transport, ctrl: FakeController) -> None:
+    ctrl.files["MANIFEST.bin"] = b"\x01\x02\x03"
+    ctrl.files["MANIFEST.txt"] = b"two patterns\n"
+    req = m.get_sd_archive()
+    _header, data = link.request_bulk_read(req.frame, expect=req.opcode)
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        assert zf.namelist()[:2] == ["MANIFEST.bin", "MANIFEST.txt"]
+        assert zf.read("MANIFEST.bin") == b"\x01\x02\x03"
+        assert zf.read("MANIFEST.txt") == b"two patterns\n"

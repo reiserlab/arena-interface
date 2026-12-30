@@ -36,6 +36,7 @@ import time
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 import serial
 
@@ -44,6 +45,8 @@ from .messages import INVENTORY_PAGE_PANELS, FirmwareRecord, Requirement
 from .protocol import (
     DURATION_TICK_S,
     FRAME_PREFIX_SIZE,
+    MANIFEST_BIN_INDEX,
+    PATTERN_BLOCK_MAX,
     RANGE_MAX,
     ArenaState,
     Capability,
@@ -93,9 +96,12 @@ _DEFAULT_FEATURES = (
     | Feature.PANEL_TAIL
     | Feature.PANEL_IDENTITY
     | Feature.BOOT_SCAN_FLAG
+    | Feature.PATTERN_BLOCK_READ
     | Feature.RANGE
     | Feature.MODES
 )
+#: Names of the files GET_PATTERN_BLOCK reads at indexes 0xFF00 and 0xFF01.
+_ROOT_FILES = ("MANIFEST.bin", "MANIFEST.txt")
 #: Fingerprint of the firmware the simulated panels run until one is programmed.
 _PANEL_FIRMWARE_CRC = 0x0A120004
 #: Bytes a fingerprint covers when the controller holds no panel image.
@@ -139,6 +145,7 @@ _GATES: dict[int, Requirement] = {
     Opcode.GET_PANEL_REPLY_STATS: Feature.PANEL_REPLY_CHECK,
     Opcode.SET_PANEL_REPLY_CHECK: Feature.PANEL_REPLY_CHECK,
     Opcode.GET_PANEL_TAIL: Feature.PANEL_TAIL,
+    Opcode.GET_PATTERN_BLOCK: Feature.PATTERN_BLOCK_READ,
 }
 
 
@@ -234,6 +241,37 @@ class _OpenPattern:
     frame_size: int
 
 
+class _CardFiles(dict[str, bytes]):
+    """The card's files; every change moves the number of the file list."""
+
+    def __init__(
+        self, changed: Callable[[], None], files: Mapping[str, bytes] | None = None
+    ) -> None:
+        super().__init__(files or {})
+        self._changed = changed
+
+    def __setitem__(self, name: str, data: bytes) -> None:
+        super().__setitem__(name, data)
+        self._changed()
+
+    def __delitem__(self, name: str) -> None:
+        super().__delitem__(name)
+        self._changed()
+
+    def pop(self, *args: Any) -> Any:
+        value = super().pop(*args)
+        self._changed()
+        return value
+
+    def clear(self) -> None:
+        super().clear()
+        self._changed()
+
+    def update(self, *args: Any, **kwargs: bytes) -> None:
+        super().update(*args, **kwargs)
+        self._changed()
+
+
 class FakeController:
     """Simulated controller state and command handling.
 
@@ -279,6 +317,9 @@ class FakeController:
             answer: SET_AO_VOLTAGE is refused, and STOP_DISPLAY stops the
             display but reports the failure and leaves the voltage.
         dio_inputs: BNC levels seen on Digital IO ports in an input role.
+        files: The card's files, ``{file name: contents}``: the patterns
+            (``.pat``) and, if you put them there, ``MANIFEST.bin`` and
+            ``MANIFEST.txt``.
         absent_panels: Numbers of the panels that do not answer (the first
             panel is 1). The controller notices at its next presence scan
             (PANEL_INVENTORY_SCAN, or a start).
@@ -344,7 +385,8 @@ class FakeController:
                 "demo_gs16.pat": make_test_pattern(rows, cols, 16, GrayLevel.GS16),
                 "demo_gs2.pat": make_test_pattern(rows, cols, 2, GrayLevel.GS2),
             }
-        self.files: dict[str, bytes] = dict(patterns)
+        self._generation = 1  # of the card's file list
+        self.files: dict[str, bytes] = _CardFiles(self._files_changed, patterns)
         self.pattern_temp: bytes | None = None
         self.firmware_image: bytes | None = None
         self.analog_in: tuple[int, int] = (0, 0)
@@ -434,6 +476,7 @@ class FakeController:
         self._trial_range = 0  # TRIAL_PARAMS parameter 11: 0 = stored, 1-7
         self._all_on_range = _ALL_ON_RANGE_AT_BOOT
         self._last_load_error = 0
+        self._generation = 1  # counts from 1 at every start
         self._last_error = 0
         self._error_until = 0.0
         self._op_mode = 0  # Standard after a start
@@ -1197,6 +1240,37 @@ class FakeController:
         new_idx = new_names.index(candidate) + 1 if candidate in new_names else 0
         return _resp(op, 0, struct.pack("<H", new_idx))
 
+    def _files_changed(self) -> None:
+        """A file was added, deleted, renamed or rewritten."""
+        self._generation = self._generation % 0xFFFF + 1
+
+    def _pattern_block(self, p: bytes) -> bytes:
+        op = Opcode.GET_PATTERN_BLOCK
+        if self._display_running():
+            return _resp(op, ErrorCode.DISPLAY_ACTIVE, "Stop display first")
+        if len(p) != 7:
+            return _resp(op, 1, "Expected [08 8C idx_lo idx_hi off(4) len]")
+        idx, offset, want = struct.unpack("<HIB", p)
+        if not self.sd_card:
+            return _resp(op, ErrorCode.SD_NOT_PRESENT, "SD card not present")
+        if idx >= MANIFEST_BIN_INDEX:
+            if idx - MANIFEST_BIN_INDEX >= len(_ROOT_FILES):
+                return _resp(op, 1, "Index out of range")
+            name = _ROOT_FILES[idx - MANIFEST_BIN_INDEX]
+            if name not in self.files:
+                return _resp(op, ErrorCode.SD_FILE_ERROR, "File not found")
+        else:
+            names = self.pattern_names
+            if not 1 <= idx <= len(names):
+                return _resp(op, 1, "Index out of range")
+            name = names[idx - 1]
+        data = self.files[name]
+        if offset > len(data):
+            return _resp(op, 1, "Offset past the end of the file")
+        piece = data[offset : offset + min(want, PATTERN_BLOCK_MAX)]
+        header = struct.pack("<IIHH", len(data), offset, self._generation, idx)
+        return _resp(op, 0, header + piece)
+
     def _get_pattern_file(self, p: bytes) -> bytes:
         op = Opcode.GET_PATTERN_FILE
         if self._display_running():
@@ -1274,6 +1348,9 @@ class FakeController:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
             if self.sd_card:
+                for name in _ROOT_FILES:
+                    if name in self.files:
+                        zf.writestr(name, self.files[name])
                 for name in self.pattern_names[:_MAX_PATTERNS]:
                     zf.writestr(f"patterns/{name}", self.files[name])
         data = buf.getvalue()
@@ -1972,6 +2049,7 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.GET_PATTERN_INFO: FakeController._pattern_info,
     Opcode.SET_PATTERN_FILENAME: FakeController._rename,
     Opcode.GET_PATTERN_FILE: FakeController._get_pattern_file,
+    Opcode.GET_PATTERN_BLOCK: FakeController._pattern_block,
     Opcode.DELETE_PATTERN_FILE: FakeController._delete,
     Opcode.PURGE_MEMORY: FakeController._purge,
     Opcode.GET_SD_ARCHIVE: FakeController._archive,

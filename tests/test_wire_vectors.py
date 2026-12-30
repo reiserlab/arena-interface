@@ -118,12 +118,12 @@ REQUESTS: dict[str, Callable[[], m.Request]] = {
     "identity_sweep": lambda: m.panel_inventory_scan(PanelScan.IDENTITY),
     "identity_summary": m.get_panel_identity,
     "identity_5": lambda: m.get_panel_identity(5),
+    "pattern_block": lambda: m.get_pattern_block(3, 70000, 100),
+    "pattern_block_whole": lambda: m.get_pattern_block(3, 0),
 }
 
 #: Requests of the file the library does not build yet, with the reason.
 REQUESTS_NOT_COVERED: dict[str, str] = {
-    "pattern_block": "0x8C: not in the library yet",
-    "pattern_block_whole": "0x8C: not in the library yet",
     "i2c_scan": "0xB0: not in the library yet",
     "analog_samples_latest": "0x97: not in the library yet",
     "analog_samples_1": "0x97: not in the library yet",
@@ -510,6 +510,13 @@ def _panel_identity(payload: bytes, js: Js) -> None:
         assert label.checksum == js_id["checksum"]
 
 
+def _pattern_block(payload: bytes, js: Js) -> None:
+    block = m.decode_pattern_block(payload)
+    assert (block.file_size, block.offset) == (js["fileSize"], js["offset"])
+    assert (block.generation, block.index) == (js["generation"], js["index"])
+    assert list(block.data) == js["data"]
+
+
 def _list(windows: tuple[int, ...] | None) -> list[int] | None:
     return None if windows is None else list(windows)
 
@@ -537,12 +544,12 @@ DECODERS: dict[str, Callable[[bytes, Js], None]] = {
     "ArenaWireG6.decodePanelTailTable": _panel_tail,
     "G6StudioWire.decodeIdentitySummary": _identity_summary,
     "G6StudioWire.decodePanelIdentity": _panel_identity,
+    "ArenaWireG6.decodePatternBlock": _pattern_block,
 }
 
 #: Decoders of the file the library does not have yet, with the reason.
 DECODERS_NOT_COVERED: dict[str, str] = {
     "G6StudioWire.decodeAnalogSamples": "0x97: not in the library yet",
-    "ArenaWireG6.decodePatternBlock": "0x8C: not in the library yet",
     "ArenaWireG6.decodeI2cScan": "0xB0: not in the library yet",
     "ArenaWireG6.decodeAnalogCal": "0xA7: not in the library yet",
     "ArenaWireG6.decodeDio34": "0xAF: not in the library yet",
