@@ -173,7 +173,12 @@ class Device:
         """The controller's event log (commands, frame changes, state changes)."""
         self.panel_firmware = PanelFirmware(self)
         """Panel firmware update."""
-        self._identify()
+        try:
+            identity = self._read_identity(transport)
+        except BaseException:
+            transport.close()  # do not keep the port of a device we refused
+            raise
+        self._set_identity(*identity)
 
     # -- opening and closing ----------------------------------------------
 
@@ -270,25 +275,55 @@ class Device:
             f"several controllers found ({', '.join(confirmed)}); pass the port name"
         )
 
-    def _identify(self) -> None:
+    def _read_identity(
+        self, link: Transport
+    ) -> tuple[ControllerInfo, FirmwareVersion | None, float | None]:
+        """Ask the controller on ``link`` who it is; change nothing in this object.
+
+        Args:
+            link: An open transport, which need not be this object's own (a
+                reconnect checks a candidate before it takes it over).
+
+        Returns:
+            Controller info, firmware version (None if the firmware cannot
+            report it) and the host time of the controller's start.
+
+        Raises:
+            ProtocolError: If it is not a G6 arena controller.
+        """
         with self._lock:
-            reply = m.check(_hello(self._transport, m.DEFAULT_TIMEOUT))
-        self.info: ControllerInfo = m.decode_controller_info(reply.payload)
+
+            def ask(req: Request) -> bytes:
+                reply = link.request(req.frame, expect=req.opcode, timeout=req.timeout)
+                return m.check(reply).payload
+
+            reply = m.check(_hello(link, m.DEFAULT_TIMEOUT))
+            info = m.decode_controller_info(reply.payload)
+            if Capability.G6_MODE not in info.capabilities:
+                raise ProtocolError(f"{self._port_name} is not a G6 arena controller")
+            firmware: FirmwareVersion | None = None
+            boot_time: float | None = None
+            if Capability.HEALTH in info.capabilities:
+                firmware = m.decode_firmware_version(ask(m.get_firmware_version()))
+                # Host time of the controller's boot, to date telemetry records
+                # that are older than one wrap (71.6 min) of its microsecond clock.
+                t0 = time.time()
+                health = m.decode_health(ask(m.get_health()))
+                boot_time = (t0 + time.time()) / 2 - health.uptime_ms / 1000
+            return info, firmware, boot_time
+
+    def _set_identity(
+        self,
+        info: ControllerInfo,
+        firmware: FirmwareVersion | None,
+        boot_time: float | None,
+    ) -> None:
+        """Take over an identity read with ``_read_identity`` (call with the lock)."""
+        self.info: ControllerInfo = info
         """Protocol version, capabilities and MAC address, read when connecting."""
-        if Capability.G6_MODE not in self.info.capabilities:
-            raise ProtocolError(f"{self._port_name} is not a G6 arena controller")
-        self.firmware: FirmwareVersion | None = None
+        self.firmware: FirmwareVersion | None = firmware
         """Firmware build identity, or None if the firmware cannot report it."""
-        self._boot_time: float | None = None
-        if Capability.HEALTH in self.info.capabilities:
-            self.firmware = m.decode_firmware_version(
-                self._send(m.get_firmware_version()).payload
-            )
-            # Host time of the controller's boot, to date telemetry records that
-            # are older than one wrap (71.6 min) of its microsecond clock.
-            t0 = time.time()
-            health = m.decode_health(self._send(m.get_health()).payload)
-            self._boot_time = (t0 + time.time()) / 2 - health.uptime_ms / 1000
+        self._boot_time: float | None = boot_time
 
     def close(self) -> None:
         """Blank the arena (unless disabled) and release the port.
@@ -356,8 +391,10 @@ class Device:
         """Re-open the same controller after a reset or an unplug.
 
         Polls the port until the controller answers again. If the MAC address
-        was known, it must match, so a different controller on the same port
-        is not picked up by mistake.
+        was known, the controller that answers must report the same one, so a
+        different controller on the same port is not picked up by mistake. A
+        controller that is refused is not connected: the port is closed again
+        and this object keeps the identity of the controller it expects.
 
         Args:
             timeout: Seconds to keep trying.
@@ -373,30 +410,49 @@ class Device:
             deadline = time.monotonic() + timeout
             last_error: Exception | None = None
             while True:
+                # A candidate, not yet ours: it becomes this object's transport
+                # only once the controller behind it is the one we expect, and
+                # it is closed on every other way out (an interrupt included).
+                link: Transport | None = None
                 try:
                     if self._simulator is not None:
-                        self._transport = Transport(FakePort(self._simulator))
+                        link = Transport(FakePort(self._simulator))
                     else:
-                        self._transport = Transport.open(self._port_name)
-                    self._identify()
+                        link = Transport.open(self._port_name)
+                    identity = self._read_identity(link)
                     break
                 except DeviceError as exc:
                     last_error = exc
-                    self._transport.close()
+                    if link is not None:
+                        link.close()
+                except BaseException:
+                    if link is not None:
+                        link.close()
+                    raise
                 if time.monotonic() >= deadline:
                     raise DeviceNotFound(
                         f"{self._port_name} did not come back within {timeout:g} s"
                         + (f" ({last_error})" if last_error else "")
                     )
                 time.sleep(poll_interval)
-            self._frame_count = None
-            if old_mac and self.info.mac and self.info.mac != old_mac:
-                self._transport.close()
+            new_mac = identity[0].mac
+            if old_mac and new_mac != old_mac:
+                link.close()
                 raise DeviceNotFound(
-                    f"a different controller ({self.info.mac}) answered on "
+                    f"a different controller ({new_mac}) answered on "
                     f"{self._port_name}; expected {old_mac}"
+                    if new_mac
+                    else f"the controller on {self._port_name} reports no MAC "
+                    f"address, so it cannot be checked against {old_mac}"
                 )
-            self.patterns.refresh()  # the card may have changed meanwhile
+            self._transport = link
+            self._set_identity(*identity)
+            self._frame_count = None
+            try:
+                self.patterns.refresh()  # the card may have changed meanwhile
+            except BaseException:
+                self.patterns._forget_names()  # never keep names of before
+                raise
 
     # -- identity ---------------------------------------------------------
 
@@ -552,19 +608,20 @@ class Device:
             ...     dev.start_trial("demo_gs2", frame_rate=30)  # demo_gs2.pat
             ...     dev.start_trial(1, frame_rate=30)  # the first pattern
         """
-        # Checks the arguments and the firmware before anything is sent.
-        self._gate(
-            m.trial_params(
-                mode,
-                1,
-                frame_rate=frame_rate,
-                initial_frame=initial_frame,
-                gain=gain,
-                duration=duration,
-                brightness_range=brightness_range,
-            )
-        )
         with self._lock:
+            # Checks the arguments and the firmware before anything is sent,
+            # and with the lock: a reconnect cannot come in between.
+            self._gate(
+                m.trial_params(
+                    mode,
+                    1,
+                    frame_rate=frame_rate,
+                    initial_frame=initial_frame,
+                    gain=gain,
+                    duration=duration,
+                    brightness_range=brightness_range,
+                )
+            )
             pattern_id = self._pattern_id(pattern)
             self._frame_count = None
             self._send(
@@ -1019,10 +1076,21 @@ class Device:
         requests = [
             m.stream_frame(pattern.stream_payload(i)) for i in range(len(pattern))
         ]
-        if refresh_rate is not None:
-            self.refresh_rate = refresh_rate
-        self._send(requests[0])  # sets the refresh rate for this gray level
-        refresh = self.refresh_rate
+        with self._lock:
+            # The frames were made for the controller as it was above. With
+            # the lock, check that it still is that one (a reconnect in
+            # another thread may have found other firmware) before the first
+            # thing is sent.
+            self._require(Feature.RANGE, "STREAM_FRAME")
+            if self.arena_shape != shape:
+                raise DeviceError(
+                    f"the arena changed from {shape} to {self.arena_shape} "
+                    "while the images were prepared: nothing was sent"
+                )
+            if refresh_rate is not None:
+                self.refresh_rate = refresh_rate
+            self._send(requests[0])  # sets the refresh rate for this gray level
+            refresh = self.refresh_rate
         self._warn_fps(fps, refresh, pattern.gray_level)
 
         def run(
@@ -1116,8 +1184,10 @@ class Device:
             )
 
     def _send(self, req: Request, *, check: bool = True) -> Response:
-        self._gate(req)
         with self._lock:
+            # Checked under the lock: a reconnect in another thread may have
+            # changed what the firmware advertises.
+            self._gate(req)
             if not self._transport.is_open:
                 raise DeviceDisconnected(f"{self._port_name} is closed")
             if req.exchange is m.Exchange.BULK_WRITE:
@@ -1131,8 +1201,8 @@ class Device:
         return m.check(reply) if check else reply
 
     def _bulk_read(self, req: Request) -> bytes:
-        self._gate(req)
         with self._lock:
+            self._gate(req)
             header, data = self._transport.request_bulk_read(
                 req.frame, expect=req.opcode, timeout=req.timeout
             )
@@ -1277,6 +1347,11 @@ class PatternLibrary:
     def _read_names(self) -> list[str]:
         return [entry.name for entry in self.entries()]
 
+    def _forget_names(self) -> None:
+        """Empty the cache (if on), so the next lookup reads the card."""
+        if self._names is not None:
+            self._names = []
+
     def __len__(self) -> int:
         """Number of patterns on the card."""
         return m.decode_u16(self._dev._send(m.get_file_count()).payload)
@@ -1398,12 +1473,14 @@ class PatternLibrary:
         """
         if not name.lower().endswith(".pat"):
             raise ValueError(f"pattern file names must end in .pat, got {name!r}")
-        if isinstance(data, Pattern):
-            shape = self._dev.arena_shape
-            data = (data.fit_to(*shape) if shape else data).to_bytes()
-        self._dev._gate(m.set_pattern_file(0, data))
-        self._check_file(data)
         with self._dev._lock:
+            # Fitted and checked with the lock: against the controller that
+            # then takes the file, not one a reconnect has since replaced.
+            if isinstance(data, Pattern):
+                shape = self._dev.arena_shape
+                data = (data.fit_to(*shape) if shape else data).to_bytes()
+            self._dev._gate(m.set_pattern_file(0, data))
+            self._check_file(data)
             existing = self.find(name)
             if existing is not None:
                 if not overwrite:

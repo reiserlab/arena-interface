@@ -460,11 +460,172 @@ def test_reconnect_after_unplug(dev: Device, ctrl: FakeController) -> None:
     dev.all_off()
 
 
-def test_reconnect_rejects_other_controller(dev: Device) -> None:
-    other = FakeController(mac=bytes(6))
+def test_reconnect_rejects_other_controller(dev: Device, ctrl: FakeController) -> None:
+    ours = dev.info.mac
+    other = FakeController(mac=bytes(6), features=Feature(0))
     dev._simulator = other  # the "port" now leads to a different unit
     with pytest.raises(DeviceNotFound, match="different controller"):
         dev.reconnect(timeout=0.5)
+    # The other unit's identity is not taken over: we still expect ours, so a
+    # second attempt refuses it again and our own controller is accepted.
+    assert not dev.is_open
+    assert dev.info.mac == ours
+    assert dev.supports(Feature.RANGE)
+    with pytest.raises(DeviceNotFound, match="different controller"):
+        dev.reconnect(timeout=0.5)
+    dev._simulator = ctrl
+    dev.reconnect(timeout=0.5)
+    assert dev.is_open and dev.info.mac == ours
+
+
+def test_reconnect_reads_the_identity_again(dev: Device, ctrl: FakeController) -> None:
+    # Same unit, other firmware (reflashed while unplugged): what it offers
+    # is read again, so commands are gated on the build that now answers.
+    reflashed = FakeController(mac=ctrl.mac, features=Feature(0))
+    dev._simulator = reflashed
+    dev.reconnect(timeout=0.5)
+    assert not dev.supports(Feature.RANGE)
+    with pytest.raises(UnsupportedCommand):
+        dev.all_on(brightness_range=3)
+
+
+def test_reconnect_rejects_a_controller_without_mac(
+    dev: Device, ctrl: FakeController
+) -> None:
+    # Old firmware reports no MAC address. It cannot be told from our
+    # controller, so it is refused and the address we expect is kept.
+    ours = dev.info.mac
+    dev._simulator = FakeController(mac=b"")
+    with pytest.raises(DeviceNotFound, match="reports no MAC"):
+        dev.reconnect(timeout=0.5)
+    assert not dev.is_open and dev.info.mac == ours
+    dev._simulator = FakeController(mac=bytes(6))
+    with pytest.raises(DeviceNotFound, match="different controller"):
+        dev.reconnect(timeout=0.5)
+
+
+def test_reconnect_without_known_mac_takes_what_answers() -> None:
+    # A first connection to firmware without a MAC address has nothing to
+    # compare with: reconnecting works as before.
+    with Device.open(simulate=FakeController(mac=b"")) as dev:
+        assert dev.info.mac is None
+        dev.reconnect(timeout=0.5)
+        assert dev.is_open
+
+
+def test_interrupted_reconnect_leaves_nothing_connected(
+    dev: Device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ours = dev.info.mac
+    other = FakeController(mac=bytes(6))
+    dev._simulator = other
+
+    def interrupted(payload: bytes) -> object:
+        raise KeyboardInterrupt
+
+    # Ctrl-C while the controller that answered is being identified.
+    monkeypatch.setattr(m, "decode_firmware_version", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        dev.reconnect(timeout=0.5)
+    monkeypatch.undo()
+    assert not dev.is_open and dev.info.mac == ours
+    with pytest.raises(DeviceDisconnected):
+        dev.all_on()
+    assert other.state is ArenaState.ALL_OFF  # the other unit was not driven
+
+
+def test_reconnect_with_unreadable_card_forgets_the_cached_names(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dev.patterns.cache = True
+
+    def failing() -> list[str]:
+        raise DeviceTimeout("no answer")
+
+    monkeypatch.setattr(dev.patterns, "_read_names", failing)
+    with pytest.raises(DeviceTimeout):
+        dev.reconnect(timeout=0.5)
+    monkeypatch.undo()
+    # Connected to the right controller, and no name of before is trusted.
+    assert dev.is_open and dev.patterns.cache
+    assert dev.patterns.find("demo_gs2") == 2
+
+
+class _ImagesThenReconnect(list):  # type: ignore[type-arg]
+    """One image; once it has been read, the device reconnects to ``to``.
+
+    Stands for a reconnect in another thread that comes in while the images
+    of a playback are being prepared.
+    """
+
+    def __init__(self, dev: Device, to: FakeController) -> None:
+        super().__init__([np.zeros((40, 200), dtype=np.uint8)])
+        self._dev, self._to = dev, to
+
+    def __iter__(self) -> Iterator[np.ndarray]:
+        yield from super().__iter__()
+        self._dev._simulator = self._to
+        self._dev.reconnect(timeout=0.5)
+
+
+def _refresh_rate(ctrl: FakeController) -> bytes:
+    return ctrl.feed(m.get_refresh_rate().frame)
+
+
+def test_images_prepared_for_other_firmware_are_not_sent(
+    dev: Device, ctrl: FakeController
+) -> None:
+    # Between the first check and the first frame, the same unit comes back
+    # with firmware that has no brightness range: nothing may be sent, and
+    # the refresh rate must not be touched.
+    reflashed = FakeController(mac=ctrl.mac, features=Feature(0))
+    before = _refresh_rate(reflashed)
+    with pytest.raises(UnsupportedCommand):
+        dev.play_images(_ImagesThenReconnect(dev, reflashed), fps=10, refresh_rate=400)
+    assert dev.info.features == Feature(0)  # the reconnect did come in between
+    assert _refresh_rate(reflashed) == before
+    assert reflashed.state is ArenaState.ALL_OFF
+
+
+def test_images_prepared_for_another_arena_are_not_sent(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The frames are fitted to 2 rows of panels; before the first is sent the
+    # same unit comes back as a 4-row build.
+    taller = FakeController(mac=ctrl.mac, rows=4)
+    before = _refresh_rate(taller)
+    fit_to = Pattern.fit_to
+
+    def fit_then_reconnect(self: Pattern, rows: int, cols: int) -> Pattern:
+        fitted = fit_to(self, rows, cols)
+        dev._simulator = taller
+        dev.reconnect(timeout=0.5)
+        return fitted
+
+    monkeypatch.setattr(Pattern, "fit_to", fit_then_reconnect)
+    images = [np.zeros((40, 200), dtype=np.uint8)]
+    with pytest.raises(DeviceError, match="arena changed"):
+        dev.play_images(images, fps=10, refresh_rate=400)
+    assert dev.arena_shape == (4, 10)  # the reconnect did come in between
+    assert _refresh_rate(taller) == before
+    assert taller.state is ArenaState.ALL_OFF
+
+
+@pytest.mark.usefixtures("quick_resync")
+@pytest.mark.parametrize(
+    ("fault", "error"), [("not_g6", ProtocolError), ("silent", DeviceTimeout)]
+)
+def test_failed_connection_releases_the_port(
+    fault: str, error: type[Exception]
+) -> None:
+    controller = FakeController(capabilities=Capability(0))
+    if fault == "silent":
+        controller = FakeController()
+        controller.muted = True
+    transport = Transport(FakePort(controller))
+    with pytest.raises(error):
+        Device(transport)
+    assert not transport.is_open
 
 
 # -- patterns ---------------------------------------------------------------
