@@ -1,0 +1,398 @@
+"""The library against the command and reply bytes of the lab's JavaScript tools.
+
+``tests/data/wire_vectors.json`` holds requests as the JavaScript wire modules
+of webDisplayTools encode them, and replies of its simulated controllers with
+what the JavaScript decoders read from them (see ``tests/data/README.md``).
+The Python library must build the same request bytes and read the same values
+from the same reply bytes: the two are the lab's interfaces to one firmware.
+
+Every request and every decoder of the file is either checked here or named
+in ``REQUESTS_NOT_COVERED`` / ``DECODERS_NOT_COVERED`` with the reason, so a
+vector added to the file cannot go unnoticed.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from arena_interface import CommandError
+from arena_interface import messages as m
+from arena_interface.framing import FrameReader, Response
+from arena_interface.protocol import (
+    RANGE_MAX,
+    AoMode,
+    ArenaState,
+    Capability,
+    DioRole,
+    Feature,
+    FirmwareFlag,
+    GrayLevel,
+    OperatingMode,
+    PanelDisplayMode,
+    TrialMode,
+    panel_block_size,
+    stream_frame_size,
+)
+
+VECTORS = json.loads((Path(__file__).parent / "data" / "wire_vectors.json").read_text())
+
+Js = Any  # what the JavaScript decoder returned, as JSON
+
+
+def _bytes(text: str) -> bytes:
+    return bytes.fromhex(text)
+
+
+def _response(exchange: dict[str, Any]) -> Response:
+    """The reply of an exchange, read by the library's own frame parser."""
+    reader = FrameReader()
+    reader.feed(_bytes(exchange["reply"]))
+    response = reader.next()
+    assert isinstance(response, Response)
+    assert len(reader) == 0 and reader.discarded == 0  # one whole frame, no more
+    assert response.opcode == _bytes(exchange["request"])[1]  # the echo
+    return response
+
+
+# -- requests -----------------------------------------------------------------
+
+REQUESTS: dict[str, Callable[[], m.Request]] = {
+    "controller_info": m.get_controller_info,
+    "firmware_version": m.get_firmware_version,
+    "health": m.get_health,
+    "operating_mode": m.get_operating_mode,
+    "set_operating_mode_0": lambda: m.set_operating_mode(OperatingMode.STANDARD),
+    "set_operating_mode_1": lambda: m.set_operating_mode(OperatingMode.TWO_PHOTON),
+    "set_refresh_rate_200": lambda: m.set_refresh_rate(200),
+    "file_count": m.get_file_count,
+    "pattern_filename_3": lambda: m.get_pattern_filename(3),
+    "pattern_info_3": lambda: m.get_pattern_info(3),
+    "all_on_2": lambda: m.all_on(2),
+    "all_off": m.all_off,
+    "stop": m.stop_display,
+    "trial_play": lambda: m.trial_params(
+        TrialMode.OPEN_LOOP, 8, frame_rate=20, duration=4.0
+    ),
+    "trial_back": lambda: m.trial_params(
+        TrialMode.OPEN_LOOP,
+        300,
+        frame_rate=-100,
+        initial_frame=7,
+        gain=-3,
+        duration=2.5,
+    ),
+    "frame_position": m.get_frame_position,
+    # One GS16 frame for 20 panels, byte i = i mod 256, as the helper makes it.
+    "stream_frame": lambda: m.stream_frame(
+        bytes(i & 0xFF for i in range(stream_frame_size(20, GrayLevel.GS16)))
+    ),
+    "set_ao_0": lambda: m.set_ao_voltage(0),
+    "set_ao_5000": lambda: m.set_ao_voltage(5000),
+    "get_ao": m.get_ao_voltage,
+    "set_ao_mode_0": lambda: m.set_ao_mode(AoMode.PROGRAMMABLE),
+    "set_ao_mode_1": lambda: m.set_ao_mode(AoMode.FRAME_NUMBER),
+    "get_analog_in": m.get_analog_in,
+    "digital_out_1_high": lambda: m.set_digital_out(1, True),
+    "dio_role_1_in": lambda: m.set_dio_role(1, DioRole.IN_TRIGGER),
+    "dio_role_2_out": lambda: m.set_dio_role(2, DioRole.OUT_PROGRAMMABLE),
+    "get_dio_role": m.get_dio_role,
+    "get_crash_report": m.get_crash_report,
+    "get_sd_info": m.get_sd_info,
+}
+
+#: Requests of the file the library does not build yet, with the reason.
+REQUESTS_NOT_COVERED: dict[str, str] = {
+    "panel_inventory": "0xD1: not in the library yet",
+    "panel_inventory_32": "0xD1: not in the library yet",
+    "panel_reply_stats": "0xD4: not in the library yet",
+    "panel_tail": "0xD8: not in the library yet",
+    "metronome": "0x95: not in the library yet",
+    "power_input": "0x9B: not in the library yet",
+    "identity_sweep": "0xD0: not in the library yet",
+    "identity_summary": "0xDE: not in the library yet",
+    "identity_5": "0xDE: not in the library yet",
+    "active_rows": "0xD2: not in the library yet",
+    "pattern_block": "0x8C: not in the library yet",
+    "pattern_block_whole": "0x8C: not in the library yet",
+    "i2c_scan": "0xB0: not in the library yet",
+    "analog_samples_latest": "0x97: not in the library yet",
+    "analog_samples_1": "0x97: not in the library yet",
+    "analog_samples_at": "0x97: not in the library yet",
+    "get_analog_cal": "0xA7: not in the library yet",
+    "digital_out_4_low": "0xAA channels 3 and 4: not in the library yet",
+    "dio34_inputs": "0xAE: not in the library yet",
+    "dio34_outputs": "0xAE: not in the library yet",
+    "get_dio34": "0xAF: not in the library yet",
+    "get_dio34_pwm": "0x93: not in the library yet",
+    "pwm_duty_3_250": "0x92: not in the library yet",
+    "pwm_4_500_100ms": "0x92: not in the library yet",
+}
+
+
+@pytest.mark.parametrize("name", sorted(REQUESTS))
+def test_request_bytes_match_the_javascript_encoder(name: str) -> None:
+    assert REQUESTS[name]().frame.hex(" ") == VECTORS["requests"][name]
+
+
+def test_every_request_of_the_file_is_accounted_for() -> None:
+    assert set(REQUESTS) | set(REQUESTS_NOT_COVERED) == set(VECTORS["requests"])
+    assert not set(REQUESTS) & set(REQUESTS_NOT_COVERED)
+
+
+# -- replies ------------------------------------------------------------------
+
+
+def _controller_info(payload: bytes, js: Js) -> None:
+    info = m.decode_controller_info(payload)
+    assert info.protocol_version == js["version"]
+    assert int(info.capabilities) == js["capability"]
+    assert Capability.HEALTH in info.capabilities
+    assert info.mac == js["mac"]
+    assert int(info.features) == js["featureBits"]
+    assert Feature.MODES in info.features and Feature.RANGE in info.features
+
+
+def _firmware_version(payload: bytes, js: Js) -> None:
+    fw = m.decode_firmware_version(payload)
+    assert (fw.rows, fw.cols) == (js["rows"], js["cols"])
+    assert int(fw.flags) == js["flags"]
+    assert (FirmwareFlag.TELEMETRY in fw.flags) == js["telemetry"]
+    assert (FirmwareFlag.SD_FAST_PATH in fw.flags) == js["sdFastPath"]
+    assert (FirmwareFlag.CRASH_REPORT in fw.flags) == js["crashReport"]
+    assert (fw.git_sha, fw.build_date, fw.branch) == (
+        js["sha"],
+        js["date"],
+        js["branch"],
+    )
+
+
+def _health(payload: bytes, js: Js) -> None:
+    h = m.decode_health(payload)
+    assert h.version == js["ver"]
+    assert (h.sd_mounted, h.pattern_open, h.display_active, h.breadcrumb_valid) == (
+        js["sdMounted"],
+        js["patternOpen"],
+        js["displayActive"],
+        js["breadcrumbValid"],
+    )
+    assert h.uptime_ms == js["uptimeMs"]
+    assert (h.loop_count, h.frames_sent) == (js["loopCount"], js["framesSent"])
+    assert h.state == ArenaState(js["state"])
+    assert h.reset_cause == js["resetCause"]
+
+
+def _operating_mode(payload: bytes, js: Js) -> None:
+    mode = m.decode_operating_mode(payload)
+    assert mode.mode == (None if js["custom"] else OperatingMode(js["mode"]))
+    assert mode.selected == OperatingMode(js["selected"])
+    assert mode.panel_display_mode == PanelDisplayMode(js["panelDisplay"])
+    assert (mode.refresh_rate, mode.tick_source) == (js["refreshHz"], js["tickSource"])
+    assert (mode.running, mode.dark_on_error) == (js["running"], js["darkOnError"])
+    assert (mode.metronome_hz, mode.ticks_per_frame, mode.pairs_per_frame) == (
+        js["metronomeHz"],
+        js["ticksPerFrame"],
+        js["pairsPerFrame"],
+    )
+    assert (mode.all_on_range, mode.range_max, mode.board_id) == (
+        js["allOnRange"],
+        js["rangeMax"],
+        js["boardId"],
+    )
+
+
+def _frame_position(payload: bytes, js: Js) -> None:
+    pos = m.decode_frame_position(payload)
+    assert (pos.index, pos.frame_count) == (js["index"], js["frameCount"])
+
+
+def _file_count(payload: bytes, js: Js) -> None:
+    assert m.decode_u16(payload) == js
+
+
+def _pattern_filename(payload: bytes, js: Js) -> None:
+    assert m.decode_pattern_filename(payload) == js
+
+
+def _pattern_info(payload: bytes, js: Js) -> None:
+    info = m.decode_pattern_info(payload)
+    assert info.frame_count == js["frameCount"]
+    assert info.gray_level == (GrayLevel.GS16 if js["gsVal"] == 2 else GrayLevel.GS2)
+    assert (info.rows, info.cols) == (js["rows"], js["cols"])
+    assert (info.arena_id, info.observer_id) == (js["arenaId"], js["observerId"])
+    assert info.file_size == js["fileSize"]
+    # The JavaScript decoder still calls the stored byte "dutyCycle".
+    assert info.stored_byte == js["dutyCycle"]
+
+
+def _pattern_info_flags(payload: bytes, js: Js) -> None:
+    info = m.decode_pattern_info(payload)
+    assert (info.stored_byte, info.old_file) == (js["storedByte"], js["oldFile"])
+
+
+def _ao_voltage(payload: bytes, js: Js) -> None:
+    assert m.decode_u16(payload) == js
+
+
+def _analog_in(payload: bytes, js: Js) -> None:
+    ain = m.decode_analog_in(payload)
+    assert (ain.ain1_mv, ain.ain2_mv) == (js["ain1Mv"], js["ain2Mv"])
+
+
+def _dio_role(payload: bytes, js: Js) -> None:
+    ports = m.decode_dio_role(payload)
+    assert [(int(p.role), int(p.high)) for p in ports] == [
+        (port["roleCode"], port["level"]) for port in js
+    ]
+
+
+def _crash_report(payload: bytes, js: Js) -> None:
+    report = m.decode_crash_report(payload)
+    assert report.length == js["len"]
+    assert (report.ipsr, report.cfsr, report.hfsr) == (
+        js["ipsr"],
+        js["cfsr"],
+        js["hfsr"],
+    )
+    assert (report.mmfar, report.bfar) == (js["mmfar"], js["bfar"])
+    assert (report.return_address, report.xpsr) == (js["retAddr"], js["xpsr"])
+    assert report.raw.hex() == js["rawHex"]
+
+
+def _sd_info(payload: bytes, js: Js) -> None:
+    sd = m.decode_sd_info(payload)
+    assert (sd.mounted, sd.cid_valid, sd.csd_valid) == (
+        js["mounted"],
+        js["cidValid"],
+        js["csdValid"],
+    )
+    assert (sd.card_type, sd.fat_type) == (js["cardType"], js["fatType"])
+    assert (sd.sectors, sd.bytes_per_cluster) == (js["sectors"], js["bytesPerCluster"])
+    assert sd.cid.hex() == js["cidHex"]
+    assert (sd.manufacturer_id, sd.product_name) == (js["mid"], js["pnm"])
+    assert sd.serial_number == js["psn"]
+    assert (sd.legacy_seek, sd.no_same_index_skip, sd.legacy_seek_applied) == (
+        js["legacySeek"],
+        js["noSameIndexSkip"],
+        js["legacySeekApplied"],
+    )
+
+
+DECODERS: dict[str, Callable[[bytes, Js], None]] = {
+    "ArenaWireG6.decodeControllerInfo": _controller_info,
+    "ArenaWireG6.decodeFirmwareVersion": _firmware_version,
+    "ArenaWireG6.decodeHealth": _health,
+    "G6StudioWire.decodeOperatingMode": _operating_mode,
+    "ArenaWireG6.decodeFramePosition": _frame_position,
+    "ArenaWireG6.decodeFileCount": _file_count,
+    "ArenaWireG6.decodePatternFilename": _pattern_filename,
+    "ArenaWireG6.decodePatternInfo": _pattern_info,
+    "G6StudioWire.decodePatternInfoFlags": _pattern_info_flags,
+    "ArenaWireG6.decodeAoVoltage": _ao_voltage,
+    "ArenaWireG6.decodeAnalogIn": _analog_in,
+    "ArenaWireG6.decodeDioRole": _dio_role,
+    "ArenaWireG6.decodeCrashReport": _crash_report,
+    "ArenaWireG6.decodeSdInfo": _sd_info,
+}
+
+#: Decoders of the file the library does not have yet, with the reason.
+DECODERS_NOT_COVERED: dict[str, str] = {
+    "ArenaWireG6.decodePanelInventory": "0xD0 / 0xD1: not in the library yet",
+    "ArenaWireG6.decodePanelReplySummary": "0xD4: not in the library yet",
+    "ArenaWireG6.decodePanelTailTable": "0xD8: not in the library yet",
+    "G6StudioWire.decodeMetronome": "0x95: not in the library yet",
+    "G6StudioWire.decodePowerInput": "0x9B: not in the library yet",
+    "G6StudioWire.decodeIdentitySummary": "0xDE: not in the library yet",
+    "G6StudioWire.decodePanelIdentity": "0xDE: not in the library yet",
+    "G6StudioWire.decodeAnalogSamples": "0x97: not in the library yet",
+    "ArenaWireG6.decodeActiveRows": "0xD2: not in the library yet",
+    "ArenaWireG6.decodePatternBlock": "0x8C: not in the library yet",
+    "ArenaWireG6.decodeI2cScan": "0xB0: not in the library yet",
+    "ArenaWireG6.decodeAnalogCal": "0xA7: not in the library yet",
+    "ArenaWireG6.decodeDio34": "0xAF: not in the library yet",
+    "ArenaWireG6.decodeDio34Pwm": "0x93: not in the library yet",
+}
+
+EXCHANGES = [
+    pytest.param(e, id=f"{g}.{i} {e['js_decoder'].split('.')[1]} [{e['request']}]")
+    for g, group in enumerate(VECTORS["groups"])
+    for i, e in enumerate(group["exchanges"])
+    if e["js_decoder"] in DECODERS
+]
+
+
+@pytest.mark.parametrize("exchange", EXCHANGES)
+def test_reply_decodes_as_the_javascript_decoder_reads_it(
+    exchange: dict[str, Any],
+) -> None:
+    response = _response(exchange)
+    js = exchange["js_decoded"]
+    assert response.ok == exchange["ok"]  # the file says which replies refuse
+    if not response.ok:
+        # A refusal: the JavaScript decoder gives null, the library raises.
+        assert js is None
+        with pytest.raises(CommandError):
+            m.check(response)
+        return
+    assert js is not None
+    DECODERS[exchange["js_decoder"]](m.check(response).payload, js)
+
+
+def test_the_file_holds_the_expected_refusals() -> None:
+    refused = [
+        e["request"] for g in VECTORS["groups"] for e in g["exchanges"] if not e["ok"]
+    ]
+    # Pattern 99 does not exist on the simulated card: name and info.
+    assert refused == ["03 82 63 00", "03 88 63 00"]
+
+
+def test_every_reply_of_the_file_is_one_frame_with_the_request_echo() -> None:
+    for group in VECTORS["groups"]:
+        for exchange in [*group.get("setup", []), *group["exchanges"]]:
+            _response(exchange)
+        for step in group.get("setup", []):
+            assert _response(step).ok  # the state the readings rest on
+
+
+def test_every_decoder_of_the_file_is_accounted_for() -> None:
+    used = {e["js_decoder"] for g in VECTORS["groups"] for e in g["exchanges"]}
+    assert set(DECODERS) | set(DECODERS_NOT_COVERED) == used
+    assert not set(DECODERS) & set(DECODERS_NOT_COVERED)
+
+
+def test_constants_match_the_javascript_modules() -> None:
+    const = VECTORS["constants"]
+    assert const["rangeMax"] == RANGE_MAX
+    assert const["modeVersion"] == m.OPERATING_MODE_RECORD_VERSION
+    assert [mode["value"] for mode in const["modes"]] == [int(x) for x in OperatingMode]
+    assert const["panelDisplayNames"] == [
+        "one-shot",
+        "persistent",
+        "triggered",
+        "gated",
+    ]
+    assert [int(x) for x in PanelDisplayMode] == [0, 1, 2, 3]
+    assert [x.name for x in PanelDisplayMode] == [
+        "ONESHOT",
+        "PERSIST",
+        "TRIGGERED",
+        "GATED",
+    ]
+    for name, bit in const["feature"].items():
+        assert Feature[name] == Feature(1 << bit)
+    assert const["dioRoleNames"] == [
+        "off",
+        "in_trigger",
+        "out_programmable",
+        "out_debug_framescan",
+    ]
+    assert [x.name.lower() for x in DioRole] == const["dioRoleNames"]
+    assert [int(x) for x in DioRole] == [0, 1, 2, 3]
+    assert const["streamBlockBytes"] == {
+        level.name: panel_block_size(level) for level in GrayLevel
+    }
+    assert const["modeOpenLoop"] == TrialMode.OPEN_LOOP

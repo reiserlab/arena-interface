@@ -1,0 +1,1841 @@
+{
+ "about": "Command and reply bytes of the G6 arena controller, as the JavaScript wire modules of webDisplayTools encode and decode them. Captured from the JavaScript/Python cross-check of the bring-up (tests/test-rig-bringup.py with tests/rig-bringup-wire-helper.js). Hex strings are bytes separated by spaces. A request is [len, opcode, args...]; a reply is [len, status, echo, payload...].",
+ "source": {
+  "repository": "reiserlab/webDisplayTools",
+  "branch": "claude/bringup-lab391",
+  "commit": "b8a3c5a",
+  "uncommitted_files": [],
+  "captured": "2026-12-30",
+  "sha256": {
+   "js/arena-wire-g6.js": "2bd0573df9c611911e57020897eaad5809b872b7d2098354cf4f949d387779c7",
+   "js/g6-studio-wire.js": "2367ce9bb12734c33fd258fa51850c34eadbeb5e4136b624d267031025099fcc",
+   "js/g6-studio-sim.js": "e34d4b9b685873dcfec717d2fc3572c5e6910d26b5f47e69bd75699adb849639",
+   "js/pat-encoder.js": "79230e4d281bd46af47ac05ca508bc0db7ede5f36954af239236e576ef6cf7ce",
+   "rig/bringup/link.py": "db82907e356961a6bb39fc01a20acb9e9d1a72b72fb5be8fe409d371ac603ebb",
+   "rig/bringup/sim_server.js": "50b5958615469a1c6b341ca84e18fcc821dd3dcaa59ed2f62507dfd958ce8c3d",
+   "rig/bringup/wire.py": "31fde0727df9ee7d74bed8408be40b7ec30bc5f0537dd72d48f02ac6ad582f3d",
+   "tests/rig-bringup-wire-helper.js": "afc3b141ef0a38cd58acf0d9425d36847afa87d1df9108e575413595892a61fb"
+  }
+ },
+ "requests": {
+  "controller_info": "01 c2",
+  "firmware_version": "01 cb",
+  "panel_inventory": "01 d1",
+  "panel_inventory_32": "02 d1 20",
+  "health": "01 ca",
+  "panel_reply_stats": "01 d4",
+  "panel_tail": "01 d8",
+  "operating_mode": "01 1e",
+  "metronome": "01 95",
+  "power_input": "01 9b",
+  "identity_sweep": "02 d0 02",
+  "identity_summary": "01 de",
+  "identity_5": "02 de 05",
+  "active_rows": "01 d2",
+  "file_count": "01 80",
+  "pattern_filename_3": "03 82 03 00",
+  "pattern_info_3": "03 88 03 00",
+  "pattern_block": "08 8c 03 00 70 11 01 00 64",
+  "pattern_block_whole": "08 8c 03 00 00 00 00 00 b8",
+  "i2c_scan": "01 b0",
+  "all_on_2": "02 ff 02",
+  "all_off": "01 00",
+  "stop": "01 30",
+  "trial_play": "0c 08 02 08 00 14 00 00 00 00 00 90 01",
+  "trial_back": "0c 08 02 2c 01 9c ff 07 00 fd ff fa 00",
+  "frame_position": "01 72",
+  "analog_samples_latest": "06 97 ff ff ff ff 1a",
+  "analog_samples_1": "06 97 ff ff ff ff 01",
+  "analog_samples_at": "06 97 70 11 01 00 05",
+  "set_operating_mode_0": "02 1d 00",
+  "set_operating_mode_1": "02 1d 01",
+  "set_refresh_rate_200": "03 16 c8 00",
+  "set_ao_0": "03 a0 00 00",
+  "set_ao_5000": "03 a0 88 13",
+  "get_ao": "01 a1",
+  "set_ao_mode_0": "02 a3 00",
+  "set_ao_mode_1": "02 a3 01",
+  "get_analog_in": "01 a4",
+  "get_analog_cal": "01 a7",
+  "digital_out_1_high": "03 aa 01 01",
+  "digital_out_4_low": "03 aa 04 00",
+  "dio_role_1_in": "03 ac 01 01",
+  "dio_role_2_out": "03 ac 02 02",
+  "get_dio_role": "01 ad",
+  "dio34_inputs": "03 ae 00 00",
+  "dio34_outputs": "03 ae 01 00",
+  "get_dio34": "01 af",
+  "get_dio34_pwm": "01 93",
+  "pwm_duty_3_250": "04 92 03 fa 00",
+  "pwm_4_500_100ms": "08 92 04 f4 01 a0 86 01 00",
+  "get_crash_report": "01 cc",
+  "get_sd_info": "01 cd",
+  "stream_frame": "32 e0 0f 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df"
+ },
+ "constants": {
+  "modes": [
+   {
+    "value": 0,
+    "key": "standard",
+    "label": "Standard",
+    "panelDisplay": 0,
+    "refreshHz": 400,
+    "darkOnError": false
+   },
+   {
+    "value": 1,
+    "key": "2p_imaging",
+    "label": "2P imaging",
+    "panelDisplay": 2,
+    "refreshHz": 400,
+    "darkOnError": true
+   }
+  ],
+  "modeVersion": 2,
+  "modeCustom": 255,
+  "boards": {
+   "1": "10-10 v1.1.7",
+   "2": "10-10 v2",
+   "3": "10-14",
+   "4": "12-18",
+   "5": "G6_2x10 (10-10 board)"
+  },
+  "feature": {
+   "PANEL_INVENTORY": 0,
+   "QWIIC": 1,
+   "PANEL_REPLY_CHECK": 3,
+   "PANEL_TAIL": 8,
+   "DIO34_PWM": 9,
+   "PANEL_WINDOWS": 10,
+   "PANEL_IDENTITY": 11,
+   "PATTERN_BLOCK_READ": 13,
+   "RANGE": 14,
+   "MODES": 15,
+   "POWER_INPUT": 16,
+   "LARGER_PATTERN": 17
+  },
+  "activeRowsSourceNames": [
+   "default",
+   "stored",
+   "damaged"
+  ],
+  "patternBlockMax": 184,
+  "rangeMax": 6,
+  "samplesMax": 26,
+  "samplesLatest": 4294967295,
+  "streamBlockBytes": {
+   "GS2": 53,
+   "GS16": 203
+  },
+  "modeOpenLoop": 2,
+  "panelDisplayNames": [
+   "one-shot",
+   "persistent",
+   "triggered",
+   "gated"
+  ],
+  "pdStateNames": [
+   "USB-C default power",
+   "waiting for the source",
+   "requested",
+   "accepted",
+   "contract",
+   "no answer from the source",
+   "rejected by the source",
+   "bus error"
+  ],
+  "dioRoleNames": [
+   "off",
+   "in_trigger",
+   "out_programmable",
+   "out_debug_framescan"
+  ],
+  "dio34ModeNames": [
+   "inputs",
+   "outputs"
+  ],
+  "analogCalVersion": 2
+ },
+ "groups": [
+  {
+   "name": "page simulated controller, panel 8 absent",
+   "source": "js/g6-studio-sim.js",
+   "exchanges": [
+    {
+     "request": "01 c2",
+     "reply": "0f 00 c2 01 e3 04 e9 e5 51 10 10 04 df ff 03 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeControllerInfo",
+     "js_decoded": {
+      "version": 1,
+      "capability": 227,
+      "capabilities": [
+       "g6_mode",
+       "v2_local_storage",
+       "io_ext",
+       "ai_cal",
+       "health"
+      ],
+      "mac": "04:E9:E5:51:10:10",
+      "featureBits": 262111,
+      "features": [
+       "panel_inventory",
+       "qwiic_i2c",
+       "ai_sampler",
+       "panel_reply_check",
+       "mode4_input",
+       "panel_diag",
+       "ai_cal_short_span",
+       "panel_tail",
+       "dio34_pwm",
+       "boot_scan_flag",
+       "pattern_block_read"
+      ],
+      "featuresTruncated": false
+     }
+    },
+    {
+     "request": "01 cb",
+     "reply": "30 00 cb 02 02 0a a4 35 31 61 30 63 30 64 65 32 30 32 36 2d 31 32 2d 32 31 73 69 6d 75 6c 61 74 65 64 2d 63 6f 6e 74 72 6f 6c 6c 65 72 00 00 00 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeFirmwareVersion",
+     "js_decoded": {
+      "ver": 2,
+      "rows": 2,
+      "cols": 10,
+      "flags": 164,
+      "dirty": false,
+      "debug": false,
+      "telemetry": true,
+      "crashReport": false,
+      "freeRunningTimer": false,
+      "sdFastPath": true,
+      "sdDiag": false,
+      "dio34": true,
+      "rowsSetting": true,
+      "sha": "51a0c0de",
+      "date": "2026-12-21",
+      "branch": "simulated-controller",
+      "arena": "2x10",
+      "label": "51a0c0de 2x10 2026-12-21 simulated-controller sdfast"
+     }
+    },
+    {
+     "request": "01 d1",
+     "reply": "78 00 d1 01 14 0b 00 14 05 00 0b 0b 00 40 01 00 38 18 00 00 01 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 01 00 00 00 00 03 05 00 0b 0b 03 05 00 0b 0b 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodePanelInventory",
+     "js_decoded": {
+      "version": 1,
+      "panelCount": 20,
+      "flags": 11,
+      "flagNames": [
+       "PRESENCE_VALID",
+       "FP_VALID",
+       "REF_PRESENT"
+      ],
+      "first": 0,
+      "n": 20,
+      "refCrc32": 185270277,
+      "fpLen": 81920,
+      "ageMs": 6200,
+      "scanId": 1,
+      "entries": [
+       {
+        "panel": 1,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 2,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 3,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 4,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 5,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 6,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 7,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 8,
+        "status": 1,
+        "statusName": "absent",
+        "crc32": 0
+       },
+       {
+        "panel": 9,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 10,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 11,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 12,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 13,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 14,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 15,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 16,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 17,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 18,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 19,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 20,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       }
+      ]
+     }
+    },
+    {
+     "request": "01 ca",
+     "reply": "8e 00 ca 06 01 c8 19 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 00 08 02 1e 00 0a 00 14 00 00 00 14 00 0a 00 20 cb 00 00 e8 03 07 00 00 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeHealth",
+     "js_decoded": {
+      "ver": 6,
+      "flags": 1,
+      "sdMounted": true,
+      "patternOpen": false,
+      "displayActive": false,
+      "breadcrumbValid": false,
+      "uptimeMs": 6600,
+      "loopCount": 0,
+      "loopMaxUs": 0,
+      "loopMax1sUs": 0,
+      "sdReads": 0,
+      "sdReadMaxUs": 0,
+      "sdErr": 0,
+      "sdErrData": 0,
+      "framesSent": 0,
+      "isrCount": 0,
+      "cmd70Count": 0,
+      "state": 0,
+      "curFrame": 0,
+      "resetCause": 0,
+      "prevBreadcrumb": 0,
+      "prevBreadcrumbUs": 0,
+      "prevBreadcrumbOp": "idle",
+      "prevBreadcrumbArg": 0,
+      "prevSlowOp": 0,
+      "prevSlowUs": 0,
+      "slowOp": 0,
+      "slowUs": 0,
+      "prevSlowOpName": "idle",
+      "slowOpName": "idle",
+      "prevIsrLast": 0,
+      "prevIsrLastName": "none",
+      "prevIsrCount": 0,
+      "prevWdogPc": 0,
+      "prevWdogLr": 0,
+      "wdogFlags": 0,
+      "isrLast": 0,
+      "isrLastName": "none",
+      "wdogKicks": 0,
+      "wdogArmed": false,
+      "prevResetWasWatchdog": false,
+      "prevPcCaptured": false,
+      "wdogCompiledIn": false,
+      "wdogSuspended": false,
+      "wdogStarving": false,
+      "wdogConfigFailed": false,
+      "prevWdogPcHex": null,
+      "prevWdogLrHex": null,
+      "wdogCsBoot": 0,
+      "wdogCsNow": 0,
+      "wdogCsBootHex": "0x0",
+      "wdogCsNowHex": "0x0",
+      "wdogHwEnabled": false,
+      "wdogHwInt": false,
+      "wdogHwUpdate": false,
+      "wdogHwRcs": false,
+      "wdogHwCmd32": false,
+      "wdogTickHz": 0,
+      "wdogTovalNow": 0,
+      "wdogVerify": 0,
+      "wdogTimeoutS": null,
+      "wdogVerifyRcsTimeout": false,
+      "wdogVerifyEnMismatch": false,
+      "wdogVerifyTovalMismatch": false,
+      "wdogVerifyTickFallback": false,
+      "wdogVerifyKeyRetry": false,
+      "wdogCntBeforeMax": 0,
+      "wdogCntAfterMin": 0,
+      "wdogCntAfterMax": 0,
+      "wdogCntNow": 0,
+      "load": {
+       "busyPermille": 65,
+       "busyPermilleMax": 520,
+       "isrPermille": 30,
+       "sectionPermille": {
+        "input": 10,
+        "commands": 20,
+        "display": 0,
+        "background": 20,
+        "output": 10
+       },
+       "loopsPerS": 52000,
+       "windowMs": 1000,
+       "windows": 7,
+       "windowsDropped": 0
+      }
+     }
+    },
+    {
+     "request": "01 d4",
+     "reply": "6f 00 d4 01 01 14 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodePanelReplySummary",
+     "js_decoded": {
+      "ver": 1,
+      "checkOn": true,
+      "panels": 20,
+      "panelsMax": 20,
+      "checked": 0,
+      "match": 0,
+      "empty": 0,
+      "none": 0,
+      "mismatch": 0,
+      "psramEmpty": 0,
+      "psramNone": 0,
+      "psramMismatch": 0,
+      "absent": 0,
+      "unchecked": 0,
+      "shift": [
+       0,
+       0,
+       0
+      ],
+      "lastBadPanel": null,
+      "lastBadClass": null,
+      "lastBadRawHex": "00 00 00 00",
+      "lastBadExpHex": "00 00 00",
+      "lastBadMs": 0,
+      "badPerPanel": [
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ]
+     }
+    },
+    {
+     "request": "01 d8",
+     "reply": "56 00 d8 01 01 0a 14 3c 01 00 05 42 01 00 05 48 01 00 05 4e 01 00 05 54 01 00 05 5a 01 00 05 36 01 00 05 ff ff ff ff 42 01 00 05 48 01 00 05 4e 01 00 05 54 01 00 05 5a 01 00 05 36 01 00 05 3c 01 00 05 42 01 00 05 48 01 00 05 4e 01 00 05 54 01 00 05 5a 01 00 05",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodePanelTailTable",
+     "js_decoded": {
+      "ver": 1,
+      "checkOn": true,
+      "logging": false,
+      "tempPeriod": 10,
+      "panels": 20,
+      "panelsMax": 20,
+      "rows": [
+       {
+        "panel": 1,
+        "tempC": 31.6,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 2,
+        "tempC": 32.2,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 3,
+        "tempC": 32.8,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 4,
+        "tempC": 33.4,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 5,
+        "tempC": 34,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 6,
+        "tempC": 34.6,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 7,
+        "tempC": 31,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 8,
+        "tempC": null,
+        "flags": null,
+        "flagNames": [],
+        "tempAgeS": null
+       },
+       {
+        "panel": 9,
+        "tempC": 32.2,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 10,
+        "tempC": 32.8,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 11,
+        "tempC": 33.4,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 12,
+        "tempC": 34,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 13,
+        "tempC": 34.6,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 14,
+        "tempC": 31,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 15,
+        "tempC": 31.6,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 16,
+        "tempC": 32.2,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 17,
+        "tempC": 32.8,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 18,
+        "tempC": 33.4,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 19,
+        "tempC": 34,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       },
+       {
+        "panel": 20,
+        "tempC": 34.6,
+        "flags": 0,
+        "flagNames": [],
+        "tempAgeS": 0.5
+       }
+      ]
+     }
+    },
+    {
+     "request": "01 1e",
+     "reply": "12 00 1e 02 00 00 00 90 01 00 00 40 1f 14 00 0a 00 06 02",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodeOperatingMode",
+     "js_decoded": {
+      "version": 2,
+      "versionKnown": true,
+      "mode": 0,
+      "custom": false,
+      "label": "Standard",
+      "selected": 0,
+      "selectedLabel": "Standard",
+      "panelDisplay": 0,
+      "panelDisplayName": "one-shot",
+      "refreshHz": 400,
+      "tickSource": 0,
+      "running": false,
+      "darkOnError": false,
+      "metronomeHz": 8000,
+      "ticksPerFrame": 20,
+      "pairsPerFrame": 10,
+      "allOnRange": 0,
+      "rangeMax": 6,
+      "boardId": 2,
+      "boardName": "10-10 v2"
+     }
+    },
+    {
+     "request": "01 95",
+     "reply": "36 00 95 01 02 40 1f 14 00 0a 00 40 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 30 c0 00 00 08 20 00 00 00 00 00 00 08 20 00 00 00 00 00 00 26 00 00 00",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodeMetronome",
+     "js_decoded": {
+      "version": 1,
+      "sending": false,
+      "supplySampled": true,
+      "analogPaused": false,
+      "metronomeHz": 8000,
+      "ticksPerFrame": 20,
+      "pairsPerFrame": 10,
+      "lostTicks": 0,
+      "ticks": 65600,
+      "frames": 0,
+      "lateSlots": 0,
+      "skippedSlots": 0,
+      "skippedFrames": 0,
+      "conversions": 49200,
+      "conversionsSkipped": 8200,
+      "conversionsMissed": 0,
+      "samples": 8200,
+      "samplesHeld": 0,
+      "tickIsrMaxUs": 38,
+      "frameSendUs": 0
+     }
+    },
+    {
+     "request": "01 9b",
+     "reply": "1e 00 9b 01 7f 04 01 03 91 f2 06 b6 00 88 13 88 13 01 01 0c 00 00 00 00 00 00 61 2c 91 01 00",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodePowerInput",
+     "js_decoded": {
+      "version": 1,
+      "flags": 127,
+      "chip": true,
+      "powerGood": true,
+      "currentFresh": true,
+      "vbusOk": true,
+      "contract": true,
+      "pdOn": true,
+      "pdState": 4,
+      "pdStateName": "contract",
+      "supplyMa": 182,
+      "contractMv": 5000,
+      "contractMa": 5000,
+      "hardResets": 0,
+      "powerGoodDrops": 0,
+      "sources": [
+       102700
+      ]
+     }
+    },
+    {
+     "request": "01 de",
+     "reply": "0c 00 de 01 00 14 00 00 00 00 00 00 00",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodeIdentitySummary",
+     "js_decoded": {
+      "version": 1,
+      "completed": false,
+      "running": false,
+      "panelCount": 20,
+      "panelsRead": 0,
+      "sweepId": 0,
+      "panelInProgress": 0,
+      "ageMs": 0
+     }
+    },
+    {
+     "request": "02 d0 02",
+     "reply": "78 00 d0 01 14 0b 00 14 05 00 0b 0b 00 40 01 00 b8 24 00 00 01 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 03 05 00 0b 0b 01 00 00 00 00 03 05 00 0b 0b 03 05 00 0b 0b 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a 04 04 ce 11 0a",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodePanelInventory",
+     "js_decoded": {
+      "version": 1,
+      "panelCount": 20,
+      "flags": 11,
+      "flagNames": [
+       "PRESENCE_VALID",
+       "FP_VALID",
+       "REF_PRESENT"
+      ],
+      "first": 0,
+      "n": 20,
+      "refCrc32": 185270277,
+      "fpLen": 81920,
+      "ageMs": 9400,
+      "scanId": 1,
+      "entries": [
+       {
+        "panel": 1,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 2,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 3,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 4,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 5,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 6,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 7,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 8,
+        "status": 1,
+        "statusName": "absent",
+        "crc32": 0
+       },
+       {
+        "panel": 9,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 10,
+        "status": 3,
+        "statusName": "fw_match",
+        "crc32": 185270277
+       },
+       {
+        "panel": 11,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 12,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 13,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 14,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 15,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 16,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 17,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 18,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 19,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       },
+       {
+        "panel": 20,
+        "status": 4,
+        "statusName": "fw_differs",
+        "crc32": 168939012
+       }
+      ]
+     }
+    },
+    {
+     "request": "01 de",
+     "reply": "0c 00 de 01 01 14 13 01 00 00 00 00 00",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodeIdentitySummary",
+     "js_decoded": {
+      "version": 1,
+      "completed": true,
+      "running": false,
+      "panelCount": 20,
+      "panelsRead": 19,
+      "sweepId": 1,
+      "panelInProgress": 0,
+      "ageMs": 0
+     }
+    },
+    {
+     "request": "02 de 01",
+     "reply": "40 00 de 0f 01 01 09 01 14 1e ac 26 e4 3e 24 2c ff 00 00 00 00 00 00 00 00 02 09 00 07 0a e4 0c f7 14 b7 0e ff 00 00 00 00 00 00 00 00 03 01 e6 61 38 52 83 00 25 01 00 00 00 00 00 00 00 00 59 46",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodePanelIdentity",
+     "js_decoded": {
+      "state": 15,
+      "asked": true,
+      "wrongFormat": false,
+      "panelStatus": false,
+      "stale": false,
+      "sweepId": 1,
+      "scan": {
+       "flags": 9,
+       "applied": true,
+       "activeEqualsStored": false,
+       "activeIsBuildDefault": true,
+       "storeFailed": false,
+       "activeMode": 1,
+       "activeWindows": [
+        7700,
+        9900,
+        16100,
+        11300
+       ],
+       "storedMode": null,
+       "storedWindows": null
+      },
+      "trig": {
+       "flags": 9,
+       "applied": true,
+       "tableSet": false,
+       "activeEqualsStored": false,
+       "storeFailed": false,
+       "risingEdge": false,
+       "windows": [
+        2567,
+        3300,
+        5367,
+        3767
+       ],
+       "storedRisingEdge": null,
+       "storedWindows": null
+      },
+      "id": {
+       "flags": 1,
+       "chipId": "E661385283002501",
+       "hasLabel": false,
+       "type": null,
+       "serial": null,
+       "dateIso": null,
+       "checksum": 18009,
+       "checksumHex": "4659"
+      }
+     }
+    },
+    {
+     "request": "02 de 08",
+     "reply": "40 00 de 08 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodePanelIdentity",
+     "js_decoded": {
+      "state": 8,
+      "asked": true,
+      "wrongFormat": false,
+      "panelStatus": false,
+      "stale": false,
+      "sweepId": 1,
+      "scan": null,
+      "trig": null,
+      "id": null
+     }
+    },
+    {
+     "request": "02 de 14",
+     "reply": "40 00 de 0f 01 01 09 01 80 0c 94 11 d8 27 cc 74 ff 00 00 00 00 00 00 00 00 02 09 00 2b 04 dc 05 48 0d ef 26 ff 00 00 00 00 00 00 00 00 03 01 e6 61 38 52 83 00 e4 14 00 00 00 00 00 00 00 00 89 ff",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodePanelIdentity",
+     "js_decoded": {
+      "state": 15,
+      "asked": true,
+      "wrongFormat": false,
+      "panelStatus": false,
+      "stale": false,
+      "sweepId": 1,
+      "scan": {
+       "flags": 9,
+       "applied": true,
+       "activeEqualsStored": false,
+       "activeIsBuildDefault": true,
+       "storeFailed": false,
+       "activeMode": 1,
+       "activeWindows": [
+        3200,
+        4500,
+        10200,
+        29900
+       ],
+       "storedMode": null,
+       "storedWindows": null
+      },
+      "trig": {
+       "flags": 9,
+       "applied": true,
+       "tableSet": false,
+       "activeEqualsStored": false,
+       "storeFailed": false,
+       "risingEdge": false,
+       "windows": [
+        1067,
+        1500,
+        3400,
+        9967
+       ],
+       "storedRisingEdge": null,
+       "storedWindows": null
+      },
+      "id": {
+       "flags": 1,
+       "chipId": "E66138528300E414",
+       "hasLabel": false,
+       "type": null,
+       "serial": null,
+       "dateIso": null,
+       "checksum": 65417,
+       "checksumHex": "FF89"
+      }
+     }
+    },
+    {
+     "request": "06 97 ff ff ff ff 05",
+     "reply": "30 00 97 01 07 88 2c 00 00 83 2c 00 00 05 fd ff 8d 0e ae 00 00 00 00 85 0e b3 00 00 fd ff 7a 0e b7 00 00 03 00 71 0e af 00 00 fe ff 68 0e b2 00 00",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodeAnalogSamples",
+     "js_decoded": {
+      "version": 1,
+      "ai1Calibrated": true,
+      "ai2Calibrated": true,
+      "supplyPresent": true,
+      "next": 11400,
+      "first": 11395,
+      "count": 5,
+      "samples": [
+       {
+        "ai1Mv": -3,
+        "ai2Mv": 3725,
+        "supplyMa": 174,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 0,
+        "ai2Mv": 3717,
+        "supplyMa": 179,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -3,
+        "ai2Mv": 3706,
+        "supplyMa": 183,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 3,
+        "ai2Mv": 3697,
+        "supplyMa": 175,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -2,
+        "ai2Mv": 3688,
+        "supplyMa": 178,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       }
+      ]
+     }
+    },
+    {
+     "request": "06 97 ec 13 00 00 1a",
+     "reply": "c3 00 97 01 07 18 2e 00 00 18 1e 00 00 1a 00 00 49 02 b6 00 00 ff ff 45 02 b5 00 00 02 00 41 02 af 00 00 ff ff 3b 02 b2 00 00 fd ff 39 02 b1 00 00 02 00 36 02 ae 00 00 fd ff 32 02 b8 00 00 02 00 32 02 b8 00 00 02 00 2e 02 b5 00 00 01 00 28 02 b6 00 00 fe ff 2a 02 b2 00 00 00 00 27 02 b3 00 00 00 00 24 02 b9 00 00 00 00 1e 02 b3 00 00 02 00 1d 02 af 00 00 01 00 1d 02 b8 00 00 fe ff 15 02 b5 00 00 03 00 16 02 b8 00 00 03 00 10 02 b0 00 00 02 00 0f 02 af 00 00 ff ff 0f 02 b6 00 00 01 00 0c 02 ba 00 00 03 00 0b 02 b8 00 00 fd ff 0b 02 b7 00 00 01 00 08 02 b9 00 00 fe ff 07 02 b2 00 00",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodeAnalogSamples",
+     "js_decoded": {
+      "version": 1,
+      "ai1Calibrated": true,
+      "ai2Calibrated": true,
+      "supplyPresent": true,
+      "next": 11800,
+      "first": 7704,
+      "count": 26,
+      "samples": [
+       {
+        "ai1Mv": 0,
+        "ai2Mv": 585,
+        "supplyMa": 182,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -1,
+        "ai2Mv": 581,
+        "supplyMa": 181,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 2,
+        "ai2Mv": 577,
+        "supplyMa": 175,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -1,
+        "ai2Mv": 571,
+        "supplyMa": 178,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -3,
+        "ai2Mv": 569,
+        "supplyMa": 177,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 2,
+        "ai2Mv": 566,
+        "supplyMa": 174,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -3,
+        "ai2Mv": 562,
+        "supplyMa": 184,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 2,
+        "ai2Mv": 562,
+        "supplyMa": 184,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 2,
+        "ai2Mv": 558,
+        "supplyMa": 181,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 1,
+        "ai2Mv": 552,
+        "supplyMa": 182,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -2,
+        "ai2Mv": 554,
+        "supplyMa": 178,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 0,
+        "ai2Mv": 551,
+        "supplyMa": 179,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 0,
+        "ai2Mv": 548,
+        "supplyMa": 185,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 0,
+        "ai2Mv": 542,
+        "supplyMa": 179,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 2,
+        "ai2Mv": 541,
+        "supplyMa": 175,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 1,
+        "ai2Mv": 541,
+        "supplyMa": 184,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -2,
+        "ai2Mv": 533,
+        "supplyMa": 181,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 3,
+        "ai2Mv": 534,
+        "supplyMa": 184,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 3,
+        "ai2Mv": 528,
+        "supplyMa": 176,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 2,
+        "ai2Mv": 527,
+        "supplyMa": 175,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -1,
+        "ai2Mv": 527,
+        "supplyMa": 182,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 1,
+        "ai2Mv": 524,
+        "supplyMa": 186,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 3,
+        "ai2Mv": 523,
+        "supplyMa": 184,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -3,
+        "ai2Mv": 523,
+        "supplyMa": 183,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": 1,
+        "ai2Mv": 520,
+        "supplyMa": 185,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       },
+       {
+        "ai1Mv": -2,
+        "ai2Mv": 519,
+        "supplyMa": 178,
+        "ai1Held": false,
+        "ai2Held": false,
+        "supplyHeld": false,
+        "ai1AtEnd": false,
+        "ai2AtEnd": false
+       }
+      ]
+     }
+    },
+    {
+     "request": "01 72",
+     "reply": "06 00 72 00 00 00 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeFramePosition",
+     "js_decoded": {
+      "index": 0,
+      "frameCount": 0
+     }
+    }
+   ]
+  },
+  {
+   "name": "page simulated controller, 2 of 4 rows active, default card",
+   "source": "js/g6-studio-sim.js",
+   "exchanges": [
+    {
+     "request": "01 d2",
+     "reply": "06 00 d2 02 04 0a 01",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeActiveRows",
+     "js_decoded": {
+      "rows": 2,
+      "buildRows": 4,
+      "cols": 10,
+      "source": 1,
+      "sourceName": "stored",
+      "stored": true
+     }
+    },
+    {
+     "request": "01 80",
+     "reply": "04 00 80 04 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeFileCount",
+     "js_decoded": 4
+    },
+    {
+     "request": "03 82 02 00",
+     "reply": "12 00 82 0f 30 30 32 5f 62 61 72 5f 34 70 78 2e 70 61 74",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodePatternFilename",
+     "js_decoded": "002_bar_4px.pat"
+    },
+    {
+     "request": "03 88 02 00",
+     "reply": "0f 00 88 10 00 02 02 0a 00 00 32 fe 00 00 02 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodePatternInfo",
+     "js_decoded": {
+      "frameCount": 16,
+      "gsVal": 2,
+      "rows": 2,
+      "cols": 10,
+      "arenaId": 0,
+      "observerId": 0,
+      "fileSize": 65074,
+      "dutyCycle": 2,
+      "stretch": 2
+     }
+    },
+    {
+     "request": "03 88 02 00",
+     "reply": "0f 00 88 10 00 02 02 0a 00 00 32 fe 00 00 02 00",
+     "ok": true,
+     "js_decoder": "G6StudioWire.decodePatternInfoFlags",
+     "js_decoded": {
+      "storedByte": 2,
+      "flags": 0,
+      "oldFile": false
+     }
+    },
+    {
+     "request": "08 8c 02 00 10 00 00 00 64",
+     "reply": "72 00 8c 32 fe 00 00 10 00 00 00 01 00 02 00 00 f7 46 52 00 00 01 30 ff ff 00 00 00 00 00 00 00 00 ff ff 00 00 00 00 00 00 00 00 ff ff 00 00 00 00 00 00 00 00 ff ff 00 00 00 00 00 00 00 00 ff ff 00 00 00 00 00 00 00 00 ff ff 00 00 00 00 00 00 00 00 ff ff 00 00 00 00 00 00 00 00 ff ff 00 00 00 00 00 00 00 00 ff ff 00 00 00 00 00 00 00 00 ff ff",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodePatternBlock",
+     "js_decoded": {
+      "ok": true,
+      "status": 0,
+      "fileSize": 65074,
+      "offset": 16,
+      "generation": 1,
+      "index": 2,
+      "data": [
+       0,
+       247,
+       70,
+       82,
+       0,
+       0,
+       1,
+       48,
+       255,
+       255,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       255,
+       255,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       255,
+       255,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       255,
+       255,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       255,
+       255,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       255,
+       255,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       255,
+       255,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       255,
+       255,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       255,
+       255,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       255,
+       255
+      ],
+      "message": ""
+     }
+    },
+    {
+     "request": "01 b0",
+     "reply": "03 00 b0 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeI2cScan",
+     "js_decoded": {
+      "ok": true,
+      "status": 0,
+      "statusText": "ok",
+      "message": "",
+      "noJack": false,
+      "addresses": []
+     }
+    },
+    {
+     "request": "03 82 63 00",
+     "reply": "11 01 82 4e 6f 20 73 75 63 68 20 70 61 74 74 65 72 6e",
+     "ok": false,
+     "js_decoder": "ArenaWireG6.decodePatternFilename",
+     "js_decoded": null
+    },
+    {
+     "request": "03 88 63 00",
+     "reply": "11 01 88 4e 6f 20 73 75 63 68 20 70 61 74 74 65 72 6e",
+     "ok": false,
+     "js_decoder": "ArenaWireG6.decodePatternInfo",
+     "js_decoded": null
+    }
+   ]
+  },
+  {
+   "name": "bring-up simulated controller with the test kit",
+   "source": "rig/bringup/sim_server.js",
+   "setup": [
+    {
+     "request": "03 ae 00 00",
+     "reply": "02 00 ae"
+    },
+    {
+     "request": "03 ac 02 01",
+     "reply": "02 00 ac"
+    },
+    {
+     "request": "03 ac 01 02",
+     "reply": "02 00 ac"
+    },
+    {
+     "request": "03 aa 01 01",
+     "reply": "02 00 aa"
+    },
+    {
+     "request": "03 a0 d2 04",
+     "reply": "02 00 a0"
+    }
+   ],
+   "exchanges": [
+    {
+     "request": "01 a1",
+     "reply": "08 00 a1 d2 04 00 00 00 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeAoVoltage",
+     "js_decoded": 1234
+    },
+    {
+     "request": "01 a4",
+     "reply": "07 00 a4 d2 04 d0 04 07",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeAnalogIn",
+     "js_decoded": {
+      "ain1Mv": 1234,
+      "ain2Mv": 1232,
+      "flags": 7,
+      "cal1": true,
+      "cal2": true,
+      "bits12": true,
+      "over1": false,
+      "over2": false
+     }
+    },
+    {
+     "request": "01 a7",
+     "reply": "24 00 a7 02 0c 00 41 03 43 81 00 00 e4 c1 88 13 00 00 00 9b 35 6b 03 43 81 00 00 e4 c1 88 13 00 00 00 9b 35 6b",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeAnalogCal",
+     "js_decoded": {
+      "version": 2,
+      "adcBits": 12,
+      "source": 0,
+      "flags": 65,
+      "sdCopyWritten": true,
+      "oneGoodCopy": false,
+      "channels": [
+       {
+        "valid": true,
+        "method": 3,
+        "rawA": 2068.1875,
+        "mvA": 0,
+        "rawB": 3102.25,
+        "mvB": 5000,
+        "deadbandMv": 0,
+        "unixTime": 1798675200,
+        "heldA": false,
+        "heldB": false
+       },
+       {
+        "valid": true,
+        "method": 3,
+        "rawA": 2068.1875,
+        "mvA": 0,
+        "rawB": 3102.25,
+        "mvB": 5000,
+        "deadbandMv": 0,
+        "unixTime": 1798675200,
+        "heldA": false,
+        "heldB": false
+       }
+      ]
+     }
+    },
+    {
+     "request": "01 ad",
+     "reply": "06 00 ad 02 01 01 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeDioRole",
+     "js_decoded": [
+      {
+       "port": 1,
+       "role": "out_programmable",
+       "roleCode": 2,
+       "level": 1
+      },
+      {
+       "port": 2,
+       "role": "in_trigger",
+       "roleCode": 1,
+       "level": 0
+      }
+     ]
+    },
+    {
+     "request": "01 af",
+     "reply": "09 00 af 01 00 00 01 00 00 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeDio34",
+     "js_decoded": {
+      "flags": 1,
+      "present": true,
+      "recording": false,
+      "modeCode": 0,
+      "mode": "inputs",
+      "edges": 0,
+      "edge3": "off",
+      "edge4": "off",
+      "reservedEdgeBits": 0,
+      "level3": 1,
+      "level4": 0,
+      "overflowEpisodes": 0
+     }
+    },
+    {
+     "request": "01 93",
+     "reply": "12 00 93 01 01 00 00 00 00 e8 03 00 00 00 00 00 00 0a 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeDio34Pwm",
+     "js_decoded": {
+      "ver": 1,
+      "present": true,
+      "outputs": false,
+      "running": false,
+      "duty3": 0,
+      "duty4": 0,
+      "periodUs": 1000,
+      "periods": 0,
+      "timedOut": false,
+      "timeoutS": 10,
+      "timeouts": 0
+     }
+    },
+    {
+     "request": "01 cc",
+     "reply": "82 00 cc 0b 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 cd ab 00 60 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeCrashReport",
+     "js_decoded": {
+      "len": 11,
+      "ipsr": 3,
+      "cfsr": 0,
+      "hfsr": 0,
+      "mmfar": 0,
+      "bfar": 0,
+      "retAddr": 1610656717,
+      "xpsr": 0,
+      "tempC": 0,
+      "time": 0,
+      "crc": 0,
+      "rawHex": "0b0000000300000000000000000000000000000000000000cdab006000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "present": true,
+      "faultName": "HardFault",
+      "retAddrHex": "0x6000abcd",
+      "pjrcBreadcrumbMask": 0,
+      "pjrcBreadcrumbs": [
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ]
+     }
+    },
+    {
+     "request": "01 cd",
+     "reply": "20 00 cd 01 07 03 20 00 24 b7 03 00 80 00 00 03 00 00 53 49 4d 33 32 00 00 00 00 00 00 00 00 ff 00",
+     "ok": true,
+     "js_decoder": "ArenaWireG6.decodeSdInfo",
+     "js_decoded": {
+      "ver": 1,
+      "flags": 7,
+      "mounted": true,
+      "cidValid": true,
+      "csdValid": true,
+      "cardType": 3,
+      "cardTypeName": "SDHC/SDXC",
+      "fatType": 32,
+      "fatTypeName": "FAT32",
+      "sectors": 62333952,
+      "capacityGB": 31.91,
+      "bytesPerCluster": 32768,
+      "sectorsPerCluster": 64,
+      "cidHex": "03000053494d33320000000000000000",
+      "mid": 3,
+      "manufacturer": "SanDisk",
+      "oid": "",
+      "pnm": "SIM32",
+      "prv": "0.0",
+      "psn": 0,
+      "mdtYear": 2000,
+      "mdtMonth": 0,
+      "sdStatusMaint": 255,
+      "sdDiag": 0,
+      "legacySeek": false,
+      "noSameIndexSkip": false,
+      "legacySeekApplied": false,
+      "psnHex": "00000000",
+      "label": "SanDisk SIM32 0.0 sn 00000000 (2000-00) 31.91 GB SDHC/SDXC FAT32 32 KiB clusters"
+     }
+    }
+   ]
+  }
+ ]
+}
