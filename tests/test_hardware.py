@@ -58,9 +58,11 @@ def dev() -> Iterator[Device]:
     try:
         yield dev
     finally:
-        if dev.is_open:
-            _remove_temp_patterns(dev)
-        dev.close()
+        try:
+            if dev.is_open:
+                _remove_temp_patterns(dev)
+        finally:
+            dev.close()
 
 
 def _remove_temp_patterns(dev: Device) -> None:
@@ -332,11 +334,29 @@ def _assert_timing(report: PlaybackReport, lateness: list[float] | None = None) 
         assert sum(v < 0.002 for v in lateness) >= 0.95 * len(lateness)
 
 
+LONG_FRAMES = 100
+
+
 def _long_pattern(dev: Device) -> int:
-    for entry in dev.patterns:
-        if dev.patterns.info(entry.pattern_id).frame_count >= 100:
-            return entry.pattern_id
-    pytest.skip("needs a pattern with at least 100 frames on the SD card")
+    """The id of a temporary pattern of 100 frames, uploaded if not there.
+
+    The same pattern on every rig: what the card happens to hold (old files,
+    other arena shapes, other gray levels) does not enter the timing. It has
+    the name of the other temporary patterns and is removed with them when
+    the tests end.
+    """
+    dev.patterns.cache = False
+    found = dev.patterns.find(TEMP_NAME)
+    if found is not None and dev.patterns.info(found).frame_count == LONG_FRAMES:
+        return found
+    h, w = dev.arena.pixel_shape
+    frames = np.zeros((LONG_FRAMES, h, w), dtype=np.uint8)
+    for f in range(LONG_FRAMES):
+        frames[f, :, f % w] = 15  # one bright column that moves
+    dev.all_off()
+    return dev.patterns.upload(
+        TEMP_NAME, Pattern.from_frames(frames, brightness_range=4), overwrite=True
+    )
 
 
 def test_play_frames_timing_and_display(dev: Device) -> None:
