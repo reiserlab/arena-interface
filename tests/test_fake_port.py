@@ -8,7 +8,7 @@ import logging
 import struct
 import time
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 
 import pytest
@@ -1293,6 +1293,81 @@ def test_programming_a_panel_voids_its_identity_record(link: Transport) -> None:
     stale = m.decode_panel_identity(ok(link, m.get_panel_identity(3)))
     assert stale.stale and stale.asked and not stale.read and stale.label is None
     assert m.decode_panel_identity(ok(link, m.get_panel_identity(4))).read
+
+
+def test_a_command_that_stays_incomplete_is_dropped(ctrl: FakeController) -> None:
+    """As the controller: 250 ms after its last byte, and without a reply."""
+    whole = m.get_controller_info().frame
+    cut_off = m.set_refresh_rate(400).frame[:-1]
+    wait = _own_clock(ctrl)
+    assert ctrl.feed(cut_off) == b""
+    wait(0.3)
+    assert ctrl.feed(whole)[2] == Opcode.GET_CONTROLLER_INFO  # a new command
+    assert ctrl.received[-1] == whole
+    # In time, the next bytes are taken for the rest of it.
+    hasty = FakeController()
+    wait = _own_clock(hasty)
+    assert hasty.feed(cut_off) == b""
+    wait(0.25)
+    assert hasty.feed(whole[:1])[2] == Opcode.SET_REFRESH_RATE
+    assert hasty.received[-1] == cut_off + whole[:1]
+    # Each byte starts the time anew: bytes that trickle in keep it alive.
+    slow = FakeController()
+    wait = _own_clock(slow)
+    for byte in cut_off:
+        assert slow.feed(bytes([byte])) == b""
+        wait(0.2)
+    assert slow.feed(whole[:1])[2] == Opcode.SET_REFRESH_RATE
+    # A stream frame that was cut off goes the same way.
+    frame = m.stream_frame(bytes(stream_frame_size(20, GrayLevel.GS2))).frame
+    cut = FakeController()
+    wait = _own_clock(cut)
+    assert cut.feed(frame[:-5]) == b""
+    wait(0.3)
+    assert cut.feed(whole)[2] == Opcode.GET_CONTROLLER_INFO
+
+
+def _own_clock(ctrl: FakeController) -> Callable[[float], None]:
+    """Give the controller's receive timing a clock that the test moves."""
+    now = [time.monotonic()]
+    ctrl._clock = lambda: now[0]
+
+    def wait(seconds: float) -> None:
+        now[0] += seconds
+
+    return wait
+
+
+def test_input_is_ignored_for_a_moment_after_a_drop(ctrl: FakeController) -> None:
+    """The rest of a broken command must not be read as commands."""
+    whole = m.get_controller_info().frame
+    wait = _own_clock(ctrl)
+    assert ctrl.feed(b"\xf0") == b""  # no command starts with this byte
+    wait(0.015)
+    assert ctrl.feed(whole) == b""  # ignored: too soon after it
+    wait(0.015)
+    assert ctrl.feed(whole) == b""  # and each byte starts the quiet time anew
+    assert ctrl.received == []
+    wait(0.025)
+    assert ctrl.feed(whole)[2] == Opcode.GET_CONTROLLER_INFO
+    # The same after a command that stayed incomplete: dropped at 250 ms,
+    # so input 10 ms after that is still ignored.
+    late = FakeController()
+    wait = _own_clock(late)
+    late.feed(m.set_refresh_rate(400).frame[:-1])
+    wait(0.26)
+    assert late.feed(whole) == b""
+    wait(0.025)
+    assert late.feed(whole)[2] == Opcode.GET_CONTROLLER_INFO
+
+
+def test_an_upload_is_not_dropped_as_a_command_is(ctrl: FakeController) -> None:
+    """The bytes of a file are not held by the command parser."""
+    data = make_test_pattern(2, 10, 1)
+    wait = _own_clock(ctrl)
+    assert ctrl.feed(m.set_pattern_file(0, data).frame + data[:-4]) == b""
+    wait(0.3)
+    assert ctrl.feed(data[-4:])[2] == Opcode.SET_PATTERN_FILE  # the file is whole
 
 
 def test_programming_a_panel_restarts_it(link: Transport) -> None:

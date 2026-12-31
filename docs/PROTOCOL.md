@@ -552,6 +552,11 @@ running trial at that frame.
 | Stream frame of wrong (but bufferable) size | ALL_OFF, status 1 |
 | 0x83 with `name_len` 0 or ≥ 64 (opcode-first) | Receive buffer discarded, no reply |
 | Binary command with wrong parameter count | Status 1 with "Expected […]" message (per handler) |
+| Command or stream frame still incomplete 250 ms after its last byte | Dropped, no reply → host timeout |
+
+After input it discards or drops, the device ignores what arrives until 20 ms
+have passed without a byte, so the rest of a broken command is not read as
+commands.
 
 ### Recovery
 
@@ -592,17 +597,29 @@ While part of a reply is held, no marker is sent: its answer would be read
 as the rest of that reply. A request number in the reply would make
 all of this unnecessary.
 
-Waiting does not help when the device holds a request it received only in
-part (it takes the next bytes as the rest), or when raw bytes of a file are
+A request the device received only in part stays with it for 250 ms after
+its last byte; until then it takes the next bytes as the rest. The quiet
+time above is longer, so a marker is not taken for the rest of a request
+that was cut short. Waiting does not help when raw bytes of a file are
 still on their way (they can look like replies). The same holds for a
 reply of which only a part has come: the library keeps that part and reads
 the rest with it when it comes, but when nothing follows within the quiet
 time, the rest could later be read as replies of its own. After a write
 that timed out, a bulk transfer that failed, or such a part of a reply,
-this library closes the port and sends nothing more. Connecting again repeats GET_CONTROLLER_INFO until it is
-answered, which completes a binary command that was cut short (at most 50
-bytes); it does not complete a stream frame or an upload that was cut short
-(the device gives up on an upload after its own timeout).
+this library closes the port and sends nothing more. Connecting again
+sends nothing for 0.3 s first. A device whose main loop runs has by then
+dropped a command or stream frame that was cut short, so the first request,
+GET_CONTROLLER_INFO, is not taken for its last bytes, which for a command
+that stores something are values. The request is repeated until it is
+answered (a device that is starting, or one that holds stray bytes it
+received in the meantime). The wait lowers the risk and is no proof: a
+device that is busy for longer than that (one step of a panel sweep can take
+3.4 s) reads the new bytes before it looks at the time, and bytes of the
+old request that reach it late start the time anew. A reply to a command
+the library did not send is logged as a stale response; after a connection
+that logs one, read back what the command that was cut short would have
+stored. An upload that was cut short is not covered at all: the next bytes
+become the rest of the file, until the device gives up on the upload.
 
 ## Timing
 

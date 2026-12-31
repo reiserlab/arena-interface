@@ -84,6 +84,12 @@ _RANGE_REFUSED = "range must be 0 to 6 (0 = full, each step half): not sent"
 _FOOTER_SIZE = 32
 _MAX_PATTERNS = 256
 _ERROR_HOLD_S = 0.750
+#: Seconds after the last byte of a command that is not whole, after which
+#: the controller drops it (SerialManager: partial_cmd_timeout_ms).
+_PARTIAL_COMMAND_S = 0.250
+#: Seconds without a byte after which the controller reads commands again,
+#: once it dropped input (SerialManager: resync_quiet_ms).
+_RESYNC_QUIET_S = 0.020
 _TELEMETRY_RECORD_BUDGET = 178
 _DEFAULT_FLAGS = (
     FirmwareFlag.TELEMETRY
@@ -582,6 +588,9 @@ class FakeController:
         self.panels_without_pages: set[int] = set()
         self.panel_store_fails: set[int] = set()
         self.panel_writes_lost: set[int] = set()
+        # The clock of the receive timing (a command that stays incomplete,
+        # the quiet time after a drop): a test can put its own in.
+        self._clock: Callable[[], float] = time.monotonic
         self.panels_not_applying: set[int] = set()
         # What each panel holds (the panels are not restarted with the
         # controller): made when a panel is first asked.
@@ -792,6 +801,8 @@ class FakeController:
         # keeps both in memory that a reset leaves alone).
         self._dropped = 0
         self._parse_buf = bytearray()
+        self._parse_time = now  # when the last byte from the host came
+        self._resync_from: float | None = None  # input is ignored since then
         self._upload: _Upload | None = None
         self._record_state(1, 0, 0)  # STATE(boot)
 
@@ -1057,6 +1068,26 @@ class FakeController:
             self._tick()
             if data:  # a command, a streamed frame, bytes of a transfer
                 self._host_heard_from()
+            now = self._clock()
+            if (
+                self._parse_buf
+                and self._upload is None
+                and now - self._parse_time > _PARTIAL_COMMAND_S
+            ):
+                # A command that stayed incomplete was dropped then,
+                # without a reply.
+                self._start_resync(self._parse_time + _PARTIAL_COMMAND_S)
+            if self._resync_from is not None:
+                # After input it dropped, the controller ignores what comes
+                # until no byte came for a while: the rest of a broken
+                # command is not read as commands.
+                if now - self._resync_from < _RESYNC_QUIET_S:
+                    if data:
+                        self._resync_from = now
+                    return b""
+                self._resync_from = None
+            if data:
+                self._parse_time = now
             self._parse_buf += data
             out = bytearray()
             while True:
@@ -1089,7 +1120,7 @@ class FakeController:
                 3 + length
                 > 3 + stream_frame_size(self.panel_count, GrayLevel.GS16) + 16
             ):
-                buf.clear()
+                self._start_resync()
                 return b""
             if len(buf) < 3 + length:
                 return None
@@ -1112,7 +1143,7 @@ class FakeController:
                 return None
             name_len = buf[3]
             if name_len == 0 or name_len >= 64:
-                buf.clear()
+                self._start_resync()
                 return b""
             total = 4 + name_len
             if len(buf) < total:
@@ -1136,8 +1167,18 @@ class FakeController:
                 return self._reply(_resp(first, 1, "Empty upload not supported"))
             self._upload = _Upload(first, pattern_id, size)
             return b""
-        buf.clear()  # unknown leading byte: resync
+        self._start_resync()  # unknown leading byte
         return b""
+
+    def _start_resync(self, since: float | None = None) -> None:
+        """Drop the input held, and ignore what comes until the host is quiet.
+
+        As SerialManager::startResync. No reply is sent; with the event log
+        on, a record says which byte the dropped input began with.
+        """
+        self._record_state(6, 0xED, self._parse_buf[0])
+        self._parse_buf.clear()
+        self._resync_from = self._clock() if since is None else since
 
     def _reply(self, response: bytes) -> bytes:
         if self.muted:

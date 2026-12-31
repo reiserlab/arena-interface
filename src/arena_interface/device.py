@@ -152,6 +152,14 @@ _I2C_SETTLE_WAIT = 0.03
 
 #: Reply timeout (s) used when probing candidate ports.
 PROBE_TIMEOUT = 0.5
+#: Seconds before the first request of a connection, in which nothing is
+#: sent. The controller drops a command it holds in part 250 ms after the
+#: last byte of it, and then ignores what comes until 20 ms have passed
+#: without a byte. A controller that is not busy is at the start of a
+#: command after this wait, so the first request does not become the rest
+#: of a command that was cut off. Every connection and every port that is
+#: probed takes this much longer.
+CONNECT_QUIET = 0.3
 #: Quick extra tries of the first request when it goes unanswered. Each sends
 #: 2 bytes, so 26 tries complete the longest binary command (50 bytes) the
 #: controller may be holding from stray input it received before we connected.
@@ -1849,10 +1857,23 @@ def _raw_frame_opcode(frame: bytes) -> int:
 def _hello(link: Transport, timeout: float) -> Response:
     """Ask for the controller info, first clearing junk the controller may hold.
 
-    Bytes the controller received before we connected (for example its own
-    start-up text echoed back by the computer's serial driver) can leave it
-    holding the start of a command that never completed; it then takes our
-    request as the rest of that command and does not answer. Sending the
+    A command that was cut off (a write that failed halfway, a program that
+    was stopped) stays with the controller for 250 ms after its last byte.
+    In that time the controller would take our request as the rest of that
+    command: as the last values of a command that stores something, if it
+    was one. So nothing is sent for ``CONNECT_QUIET`` seconds first; a
+    controller whose main loop runs has dropped such a command by then.
+    This lowers the risk and proves nothing: a controller that is busy for
+    longer (a step of a panel sweep can take 3.4 s) reads our bytes before
+    it looks at the time, and an upload that was cut off takes the next
+    bytes as the rest of its file. A reply to a command we did not send is
+    logged as a stale response.
+
+    Bytes the controller receives after that and before our request (for
+    example its own start-up text echoed back by the computer's serial
+    driver) can still leave it holding the start of a command; it then
+    takes our request as the rest of that command and does not answer.
+    Sending the
     request again a few more times completes the stray command (which the
     controller answers or rejects; the reply is discarded) and gets ours
     answered. Leftover bytes of these requests are harmless: each is either a
@@ -1862,6 +1883,7 @@ def _hello(link: Transport, timeout: float) -> Response:
         DeviceTimeout: If the controller answers none of the tries.
     """
     req = m.get_controller_info()
+    time.sleep(CONNECT_QUIET)
     link.discard_input()
     try:
         return link.request(req.frame, expect=req.opcode, timeout=timeout)

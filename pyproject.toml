@@ -33,6 +33,7 @@ packages = ["src/arena_interface"]
 include = [
     "/src",
     "/tests",
+    "/conftest.py",
     "/examples",
     "/scripts",
     "/docs",
@@ -96,7 +97,10 @@ ci = { depends-on = ["check", "format-check", "typecheck", "test", "docs", "buil
 [tool.pytest.ini_options]
 testpaths = ["tests", "src"]
 addopts = "-m 'not hardware' --doctest-modules"
-markers = ["hardware: requires a connected device (run with -m hardware)"]
+markers = [
+    "hardware: requires a connected device (run with -m hardware)",
+    "connect_wait: connects with the library's wait before the first request",
+]
 
 [tool.ruff]
 target-version = "py311"

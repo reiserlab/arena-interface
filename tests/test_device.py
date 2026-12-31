@@ -2393,7 +2393,9 @@ def quick_resync(monkeypatch: pytest.MonkeyPatch) -> None:
     from arena_interface import messages
 
     monkeypatch.setattr(messages, "DEFAULT_TIMEOUT", 0.1)
-    monkeypatch.setattr(device_module, "RESYNC_TIMEOUT", 0.01)
+    # Longer than the 20 ms for which a controller ignores input after a
+    # byte it cannot read: tries that follow faster would all be ignored.
+    monkeypatch.setattr(device_module, "RESYNC_TIMEOUT", 0.03)
 
 
 @pytest.mark.parametrize(
@@ -2424,6 +2426,38 @@ def test_open_without_stray_input_needs_no_retries(
     with Device.open(simulate=ctrl):
         pass
     assert "extra request" not in caplog.text
+
+
+@pytest.mark.connect_wait  # the wait as the library has it
+@pytest.mark.usefixtures("quick_resync")
+def test_open_does_not_complete_a_command_that_was_cut_off(
+    ctrl: FakeController,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The first request must not become the last bytes of a stored write."""
+    day = datetime.date(2027, 1, 5)
+    cut_off = m.set_panel_info(1, 6, 123456, day).frame[:-2]
+    ctrl.feed(cut_off)
+    caplog.set_level("INFO", logger="arena_interface")
+    with Device.open(simulate=ctrl) as dev:
+        # The controller dropped the command during the wait.
+        assert dev.panels.label(1).serial == 1001
+    assert "extra request" not in caplog.text and "stale" not in caplog.text
+    assert not any(frame[1] == Opcode.SET_PANEL_INFO for frame in ctrl.received)
+    # What the wait prevents: without it the request, 01 C2, is taken for
+    # the date, and the label is stored. The log shows a reply nobody asked
+    # for.
+    monkeypatch.setattr(device_module, "CONNECT_QUIET", 0.0)
+    hasty = FakeController()
+    started = time.monotonic()
+    hasty._clock = lambda: started  # however long this test is held up
+    hasty.feed(cut_off)
+    caplog.clear()
+    with Device.open(simulate=hasty) as dev:
+        label = dev.panels.label(1)
+        assert label.serial == 123456 and label.date not in (None, day)
+    assert "skipping stale response for 0xd9" in caplog.text
 
 
 @pytest.mark.usefixtures("quick_resync")
