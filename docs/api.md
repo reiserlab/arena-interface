@@ -93,6 +93,7 @@ The modules are listed here only to group the reference by topic.
         - AnalogSample
         - AnalogCal
         - AnalogCalChannel
+        - AnalogCalSample
         - DioPort
         - Dio34Status
         - Dio34Pwm
@@ -138,6 +139,8 @@ The modules are listed here only to group the reference by topic.
         - Dio34Mode
         - DioEdge
         - AoMode
+        - AnalogCalPoint
+        - AnalogCalMethod
         - AoLutMode
         - Capability
         - Feature

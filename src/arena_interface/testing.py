@@ -30,6 +30,7 @@ simple frames-sent estimate.
 from __future__ import annotations
 
 import io
+import math
 import struct
 import threading
 import time
@@ -134,6 +135,14 @@ _MODE_CUSTOM = 0xFF
 #: record holds them: A at 0 V, B at 5 V (12-bit converter, -10 V to +10 V).
 _AIN_CAL_A, _AIN_CAL_B = 0x8143, 0xC1E4
 _AIN_COUNTS_0V = _AIN_CAL_A / 16
+#: One input's stored calibration as the record holds it: method, point A
+#: and point B (counts times 16, millivolts), deadband, time. The stored one
+#: was taken from Analog Out (method 3) at 0 V and 5 V.
+_AIN_CAL_STORED = (3, _AIN_CAL_A, 0, _AIN_CAL_B, 5000, 0, 1798675200)
+_AIN_CAL_NONE = (0, 0, 0, 0, 0, 0, 0)
+#: A calibration sample this close to an end of the converter's range is
+#: refused, in counts.
+_AIN_CLIP_GUARD = 64
 #: What the simulated USB-C source offers: fixed supplies of 5, 9, 15 and
 #: 20 V at 3 A, as Power Delivery source objects.
 _PD_OFFERS = [(mv // 50) << 10 | 300 for mv in (5000, 9000, 15000, 20000)]
@@ -143,6 +152,44 @@ _AIN_COUNTS_PER_MV = (_AIN_CAL_B - _AIN_CAL_A) / 16 / 5000
 _REFRESH_REFUSED = (
     "refresh rate must divide the metronome rate and leave one tick per panel pair"
 )
+_AIN_BAD_METHOD = (
+    "method must be 1 (driven), 2 (Analog Out, meter) or 3 (Analog Out, commanded)"
+)
+
+
+def _ain_pair_problem(a: tuple[int, int], b: tuple[int, int], method: int) -> str:
+    """Why the firmware refuses two calibration points; "" when it takes them.
+
+    A point is (counts times 16, millivolts). The pair must span enough of
+    the range and give a gain and a zero near the circuit's nominal values
+    (-10 V to +10 V on a 12-bit converter through a divider of 6).
+    """
+    short_span = method != 1
+    span_mv = b[1] - a[1]
+    if abs(span_mv) < (3000 if short_span else 8000):
+        volts = 3 if short_span else 8
+        return f"points too close: need at least {volts} V between them"
+    if b[0] == a[0]:
+        return "both points read the same counts"
+    mv_per_count = span_mv * 16 / (b[0] - a[0])
+    nominal = 19800 / 4095
+    tolerance = 0.05 if method == 3 else 0.03
+    if not nominal * (1 - tolerance) <= mv_per_count <= nominal * (1 + tolerance):
+        if method == 3:
+            return (
+                "gain off nominal by more than 5 %: wrong cable or output, "
+                "or board fault"
+            )
+        return (
+            "gain off nominal by more than 3 %: voltage mistyped, leads not "
+            "swapped, or board fault"
+        )
+    zero_mv = a[1] + mv_per_count * (10000 / 19800 * 4095 - a[0] / 16)
+    if abs(zero_mv) > 300:
+        return "zero off nominal by more than 300 mV: voltage mistyped or board fault"
+    return ""
+
+
 #: Commands the firmware only implements in builds advertising these bits.
 _GATES: dict[int, Requirement] = {
     Opcode.SET_AO_MODE: Capability.IO_EXT,
@@ -164,6 +211,7 @@ _GATES: dict[int, Requirement] = {
     Opcode.GET_ANALOG_IN_CONFIG: Feature.AI_SAMPLER,
     Opcode.GET_ANALOG_SAMPLES: Feature.MODES,
     Opcode.GET_ANALOG_IN_RAW: Capability.AI_CAL,
+    Opcode.SET_ANALOG_CAL: Capability.AI_CAL,
     Opcode.GET_ANALOG_CAL: Capability.AI_CAL,
     Opcode.SET_DIO34: FirmwareFlag.DIO34,
     Opcode.GET_DIO34: FirmwareFlag.DIO34,
@@ -459,7 +507,8 @@ class FakeController:
         self.sweep_reads = 0
         self.pd_source = "accepts"
         self._panel_crc: dict[int, int] = {}  # firmware each panel runs
-        self.analog_calibrated: tuple[bool, bool] = (True, True)
+        self._ain_cal = [list(_AIN_CAL_STORED), list(_AIN_CAL_STORED)]
+        self._ain_cal_saved = True  # a record is in the EEPROM
         self.dio_inputs: list[bool] = [False, False]
         self.dio34_present = True
         self.dio34_inputs: list[bool] = [False, False]
@@ -554,6 +603,12 @@ class FakeController:
         now = time.monotonic()
         self._boot_time = now
         self._state = ArenaState.ALL_OFF
+        # Calibration points taken and not yet stored, for each input:
+        # point number -> (counts times 16, millivolts).
+        self._ain_held: list[dict[int, tuple[int, int]]] = [{}, {}]
+        # Whether the last save of the calibration also reached the SD card:
+        # not known after a start.
+        self._ain_cal_mirror = False
         # The analog sampler: no input active, nothing logged.
         self._ain_mask = 0
         self._ain_log_hz = 0
@@ -1608,6 +1663,22 @@ class FakeController:
             ain1 = max(-10000, min(10000, round(gain * code * 5000 / 4095 + offset)))
         return ain1, ain2
 
+    @property
+    def analog_calibrated(self) -> tuple[bool, bool]:
+        """Whether Analog In 1 and 2 have stored calibration points.
+
+        Setting it stores the simulation's own points (0 V and 5 V) or
+        erases the points, and sets the deadband to 0.
+        """
+        return self._ain_cal[0][0] != 0, self._ain_cal[1][0] != 0
+
+    @analog_calibrated.setter
+    def analog_calibrated(self, value: tuple[bool, bool]) -> None:
+        for cal, calibrated in zip(self._ain_cal, value, strict=True):
+            cal[:] = _AIN_CAL_STORED if calibrated else _AIN_CAL_NONE
+        self._ain_cal_saved = any(value)
+        self._ain_cal_mirror = self._ain_cal_saved and self.sd_card
+
     def _analog_cal_flags(self) -> int:
         if Capability.AI_CAL not in self.capabilities:
             return 0
@@ -1747,19 +1818,97 @@ class FakeController:
         header = struct.pack("<BBIIB", 1, flags, next_number, first, count)
         return _resp(op, 0, header + samples)
 
-    def _analog_cal(self, p: bytes) -> bytes:
+    def _analog_cal_record(self) -> bytes:
         # Version 2, a 12-bit converter; source 1 = the EEPROM, 0 = nothing
-        # stored; flags bit 0 = the SD copy is written.
-        stored = any(self.analog_calibrated)
-        record = bytes([2, 12, 1 if stored else 0, 0x01 if stored else 0])
-        for calibrated in self.analog_calibrated:
-            if calibrated:  # two points: 0 V and 5 V, method 3
-                record += struct.pack(
-                    "<BHhHhHI", 3, _AIN_CAL_A, 0, _AIN_CAL_B, 5000, 0, 1798675200
+        # stored; flags bit 0 = the last save also reached the SD card, bits
+        # 1 to 4 = the points held for a commit (input 1 A and B, input 2 A
+        # and B).
+        flags = 0x01 if self._ain_cal_mirror else 0
+        for i, held in enumerate(self._ain_held):
+            flags |= ((0 in held) | (1 in held) << 1) << (1 + 2 * i)
+        record = bytes([2, 12, 1 if self._ain_cal_saved else 0, flags])
+        for cal in self._ain_cal:
+            record += struct.pack("<BHhHhHI", *cal)
+        return record
+
+    def _analog_cal(self, p: bytes) -> bytes:
+        return _resp(Opcode.GET_ANALOG_CAL, 0, self._analog_cal_record())
+
+    def _set_analog_cal(self, p: bytes) -> bytes:
+        op = Opcode.SET_ANALOG_CAL
+        if len(p) < 2:
+            return _resp(op, 1, "Expected [len A6 ch action args]")
+        if self._display_running():
+            return _resp(
+                op, ErrorCode.DISPLAY_ACTIVE, "Stop display before analog calibration"
+            )
+        channel, action, args = p[0], p[1], p[2:]
+        if channel not in (1, 2):
+            return _resp(op, 1, "ch must be 1 or 2")
+        cal, held = self._ain_cal[channel - 1], self._ain_held[channel - 1]
+        if action in (0, 1):  # sample point A or B
+            if len(args) < 2:
+                return _resp(op, 1, "sample needs the applied voltage [mv_lo mv_hi]")
+            # A refused sample leaves no point held: an older one cannot be
+            # committed by mistake.
+            held.pop(action, None)
+            volts = self._analog_now()[channel - 1]
+            counts = max(0.0, min(4095.0, _AIN_COUNTS_0V + volts * _AIN_COUNTS_PER_MV))
+            low, high = math.floor(counts), math.ceil(counts)
+            if low < _AIN_CLIP_GUARD or high > 4095 - _AIN_CLIP_GUARD:
+                return _resp(
+                    op,
+                    1,
+                    f"input clipped (min {low} max {high} counts): point not taken",
                 )
-            else:
-                record += bytes(15)
-        return _resp(Opcode.GET_ANALOG_CAL, 0, record)
+            part = counts - low  # the share of the readings one count higher
+            mean, sd = round(counts * 16), round(16 * math.sqrt(part * (1 - part)))
+            held[action] = (mean, int.from_bytes(args[:2], "little", signed=True))
+            return _resp(
+                op,
+                0,
+                struct.pack("<BBHHHHH", channel, action, mean, sd, low, high, 1024),
+            )
+        if action == 2:  # the deadband: stored at once
+            if len(args) < 2:
+                return _resp(op, 1, "deadband needs [mv_lo mv_hi]")
+            deadband = int.from_bytes(args[:2], "little")
+            if deadband > 2000:
+                return _resp(op, 1, "deadband must be 0..2000 mV")
+            cal[5] = deadband
+        elif action == 3:  # commit: nothing, [time u32] or [time u32, method]
+            if len(args) not in (0, 4, 5):
+                return _resp(
+                    op, 1, "commit takes nothing, [time u32] or [time u32, method]"
+                )
+            # A build without the feature bit does not read the method byte.
+            named = len(args) == 5 and Feature.AI_CAL_SHORT_SPAN in self.features
+            method = args[4] if named else 1
+            if method not in (1, 2, 3):
+                return _resp(op, 1, _AIN_BAD_METHOD)
+            if set(held) != {0, 1}:
+                return _resp(op, 1, "commit needs both points sampled (A and B)")
+            problem = _ain_pair_problem(held[0], held[1], method)
+            if problem:
+                return _resp(op, 1, problem)
+            when = int.from_bytes(args[:4], "little") if args else 0
+            cal[:] = [method, *held[0], *held[1], cal[5], when]
+            held.clear()
+        elif action == 4:  # discard the held points
+            held.clear()
+        elif action == 0xFF:  # erase the stored points; the deadband stays
+            cal[:] = [0, 0, 0, 0, 0, cal[5], 0]
+            held.clear()
+        else:
+            return _resp(
+                op,
+                1,
+                "action: 0/1 sample A/B, 2 deadband, 3 commit, 4 discard, 0xFF clear",
+            )
+        if action != 4:  # saved: in the EEPROM, and on the card if there is one
+            self._ain_cal_saved = True
+            self._ain_cal_mirror = self.sd_card
+        return _resp(op, 0, self._analog_cal_record())
 
     def _dio_level(self, port: int) -> bool:
         if self._dio_role[port] in (2, 3):
@@ -2878,6 +3027,7 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.SET_ANALOG_IN_CONFIG: FakeController._set_analog_in_config,
     Opcode.GET_ANALOG_IN_CONFIG: FakeController._analog_in_config,
     Opcode.GET_ANALOG_SAMPLES: FakeController._analog_samples,
+    Opcode.SET_ANALOG_CAL: FakeController._set_analog_cal,
     Opcode.GET_ANALOG_CAL: FakeController._analog_cal,
     Opcode.SET_DIO34: FakeController._set_dio34,
     Opcode.GET_DIO34: FakeController._get_dio34,

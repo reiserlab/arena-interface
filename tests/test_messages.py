@@ -11,6 +11,8 @@ from arena_interface.protocol import (
     I2C_WRITE_MAX,
     MANIFEST_BIN_INDEX,
     PATTERN_BLOCK_MAX,
+    AnalogCalMethod,
+    AnalogCalPoint,
     AoLutMode,
     AoMode,
     ArenaState,
@@ -696,6 +698,93 @@ def test_power_delivery_requests() -> None:
             m.stop_power_delivery(force=force)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="positional"):
         m.stop_power_delivery(True)  # type: ignore[misc]
+
+
+def test_analog_calibration_requests() -> None:
+    sample = m.sample_analog_cal(1, AnalogCalPoint.A, -5000)
+    assert sample.frame == bytes([0x05, 0xA6, 1, 0, 0x78, 0xEC])
+    assert m.sample_analog_cal(2, 1, 5000).frame == bytes(
+        [0x05, 0xA6, 2, 1, 0x88, 0x13]
+    )
+    deadband = m.set_analog_deadband(1, 20)
+    assert deadband.frame == bytes([0x05, 0xA6, 1, 2, 20, 0])
+    # A commit sends its time, and the method only when it is not the default.
+    undated = m.commit_analog_cal(1)
+    assert undated.frame == bytes([0x07, 0xA6, 1, 3, 0, 0, 0, 0])
+    driven = m.commit_analog_cal(1, unix_time=1798675200, method=AnalogCalMethod.DRIVEN)
+    assert driven.frame == bytes([0x07, 0xA6, 1, 3]) + struct.pack("<I", 1798675200)
+    commanded = m.commit_analog_cal(
+        2, unix_time=1798675200, method=AnalogCalMethod.AO_COMMANDED
+    )
+    assert commanded.frame == bytes([0x08, 0xA6, 2, 3]) + struct.pack(
+        "<IB", 1798675200, 3
+    )
+    discard, clear = m.discard_analog_cal(1), m.clear_analog_cal(2)
+    assert discard.frame == bytes([0x03, 0xA6, 1, 4])
+    assert clear.frame == bytes([0x03, 0xA6, 2, 0xFF])
+    for request in (sample, deadband, undated, driven, discard, clear):
+        assert request.requires is Capability.AI_CAL
+    # The method byte is read by firmware with the feature bit only.
+    assert commanded.requires is Feature.AI_CAL_SHORT_SPAN
+    assert (
+        m.commit_analog_cal(1, unix_time=0, method=2).requires
+        is Feature.AI_CAL_SHORT_SPAN
+    )
+    # The requests that write the record wait for the SD card.
+    assert sample.timeout == discard.timeout == m.DEFAULT_TIMEOUT
+    assert deadband.timeout == undated.timeout == clear.timeout == m.SD_TIMEOUT
+    for channel in (0, 3):
+        for build in (
+            lambda ch: m.sample_analog_cal(ch, 0, 0),
+            lambda ch: m.set_analog_deadband(ch, 0),
+            lambda ch: m.commit_analog_cal(ch),
+            m.discard_analog_cal,
+            m.clear_analog_cal,
+        ):
+            with pytest.raises(ValueError, match="channel must be 1..2"):
+                build(channel)
+    with pytest.raises(ValueError, match="point must be one of A=0, B=1"):
+        m.sample_analog_cal(1, 2, 0)
+    for mv in (-10001, 10001):
+        with pytest.raises(ValueError, match="applied_mv must be -10000..10000"):
+            m.sample_analog_cal(1, 0, mv)
+    with pytest.raises(TypeError, match="applied_mv must be an int"):
+        m.sample_analog_cal(1, 0, 2.5)  # type: ignore[arg-type]
+    for band in (-1, 2001):
+        with pytest.raises(ValueError, match="deadband_mv must be 0..2000"):
+            m.set_analog_deadband(1, band)
+    for method in (0, 4):
+        with pytest.raises(ValueError, match="method must be one of DRIVEN=1"):
+            m.commit_analog_cal(1, unix_time=0, method=method)
+    # True is 1 and 1.0 is 1 for an enumeration: a mistake, not a choice.
+    for wrong in (True, False, 1.0, "DRIVEN", None):
+        with pytest.raises(TypeError, match="AnalogCalMethod or an int"):
+            m.commit_analog_cal(1, unix_time=0, method=wrong)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="AnalogCalPoint or an int"):
+            m.sample_analog_cal(1, wrong, 0)  # type: ignore[arg-type]
+    for when in (-1, 1 << 32):
+        with pytest.raises(ValueError, match="unix_time"):
+            m.commit_analog_cal(1, unix_time=when)
+
+
+def test_decode_analog_cal_sample() -> None:
+    payload = struct.pack("<BBHHHHH", 2, 1, 0xC1E4, 9, 3101, 3103, 1024)
+    assert m.decode_analog_cal_sample(payload) == m.AnalogCalSample(
+        channel=2,
+        point=AnalogCalPoint.B,
+        mean=0xC1E4 / 16,
+        sd=9 / 16,
+        minimum=3101,
+        maximum=3103,
+        conversions=1024,
+    )
+    # The calibration record (34 bytes) is the reply to the other actions.
+    for other in (payload[:-1], payload + b"\x00", bytes(34), b""):
+        with pytest.raises(ProtocolError, match="expected 12"):
+            m.decode_analog_cal_sample(other)
+    for head in (bytes([0, 0]), bytes([3, 0]), bytes([1, 2])):
+        with pytest.raises(ProtocolError, match="channel"):
+            m.decode_analog_cal_sample(head + payload[2:])
 
 
 def test_decode_active_rows() -> None:

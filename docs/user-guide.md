@@ -507,8 +507,89 @@ panel modes; the controller refuses to drive it until its role is changed.
 stored in the controller) and whether an input is at an end of its range.
 `io.analog_calibration()` reads the stored calibration and
 `io.read_analog_in_raw()` the converter's counts before calibration (firmware
-with `Capability.AI_CAL`); the library does not take a calibration. Example 23
-shows a loopback check.
+with `Capability.AI_CAL`). Example 23 shows a loopback check.
+
+### Calibrating an analog input
+
+A calibration is two points, A and B. For each point, put a steady voltage
+that you know on the input and give it to the controller, which reads the
+input for 200 ms and holds the point. The commit checks the two points and
+stores them in the controller, where they stay over a restart. Stop the
+display first: the controller refuses every step while one runs.
+
+A commit replaces the stored points, and the controller keeps no history.
+Read the record first and keep it as a note: there is no command that writes
+points back, so the way back to an earlier calibration is to calibrate
+again. The held points belong to the controller, not to a program:
+calibrate with one program connected, from one thread, and keep every other
+program off the controller meanwhile. The library commits only points that
+it sampled itself on this connection; points left from an earlier connection,
+or changed with `send_raw`, are refused with `DeviceError` before anything
+is sent (sample both again). It cannot see a point that another program
+replaced in the controller: it then finds out from the record after the
+commit, and raises `ProtocolError` when the points are already stored.
+
+```python
+import time
+
+from arena_interface import AnalogCalMethod, AnalogCalPoint, AoMode
+
+io = dev.io
+print(io.analog_calibration().channels[0])    # what is stored now: keep it
+io.discard_analog_calibration(1)              # no point left from an earlier try
+# A BNC cable from Analog Out to Analog In 1: the output's set value is the voltage.
+io.set_analog_out_mode(AoMode.PROGRAMMABLE)   # the output follows analog_out
+try:
+    io.analog_out = 500
+    time.sleep(0.1)                           # let the output settle
+    a = io.sample_analog_calibration(1, AnalogCalPoint.A, 500)
+    io.analog_out = 4500
+    time.sleep(0.1)
+    b = io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+    print(a.mean, a.sd, b.mean, b.sd)         # counts; a large sd: not steady
+    cal = io.commit_analog_calibration(1, method=AnalogCalMethod.AO_COMMANDED)
+    print(cal.channels[0])
+finally:
+    io.analog_out = 0                         # do not leave 4.5 V on the cable
+```
+
+The method says how the points were taken, and with it what the controller
+accepts. It is stored with the points:
+
+| Method | The voltage is | Points apart | Gain within |
+|---|---|---|---|
+| `DRIVEN` (the default) | a source on the input, read with a meter | 8 V or more | 3 % of nominal |
+| `AO_METER` | Analog Out, read with a meter | 3 V or more | 3 % |
+| `AO_COMMANDED` | Analog Out, its set value | 3 V or more | 5 % |
+
+For each method the zero must be within 300 mV of nominal. A pair outside
+these limits is a mistyped voltage, the wrong cable or a board fault: the
+commit raises `CommandError`, and the stored calibration and the held points
+stay as they were, so take the wrong point again and commit. A sample is
+refused when the input is at an end of the converter's range (an open input,
+or more than about 9.5 V); a new sample first drops the point it replaces, so
+no point is then held for it. The two Analog Out methods need firmware with
+`Feature.AI_CAL_SHORT_SPAN`.
+
+The Analog Out methods are less exact than a driven source (`AO_COMMANDED`
+is about 2 % off in gain). `commit_analog_calibration` therefore refuses,
+with `DeviceError`, to replace a stored `DRIVEN` calibration with one of
+them; pass `replace_driven=True` when that is what you want.
+
+Readings in millivolts follow the calibration in force when they are read.
+This also holds for the samples the controller took before a commit: read
+what you need before you change the calibration.
+
+`io.discard_analog_calibration(channel)` forgets the held points, and a
+restart of the controller does too. `io.clear_analog_calibration(channel)`
+erases the stored points: the input then reads with the nominal values of
+the circuit and reports itself as not calibrated.
+`io.set_analog_deadband(channel, mv)` sets the band around 0 V that
+closed-loop control reads as 0 (0 to 2000 mV); it is stored at once, with or
+without points. Closed-loop control uses the deadband of Analog In 1; the
+one of Analog In 2 is stored and not used. Each of these returns the
+calibration record, and each checks that the record shows what was asked for
+(`ProtocolError` if it does not).
 
 ### Samples the controller takes by itself
 

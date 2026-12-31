@@ -46,7 +46,7 @@ Decisions that differ from upstream on purpose:
 
 ## Firmware commands
 
-Covered: 74 commands, which is every command of the firmware's `commands.h` except those
+Covered: 77 commands, which is every command of the firmware's `commands.h` except those
 below. "Covered" means: a function that builds the request, a decoder where the reply is a
 record, a `Device` method, a reply from the simulated controller, and tests against it. It
 does not mean tried on a controller. The 42 commands the bring-up test uses (list of
@@ -56,9 +56,6 @@ Not covered:
 
 | Opcode | Command | Why |
 |---|---|---|
-| 0x9A | SET_POWER_INPUT | not yet done (changes the USB-C supply; wants care) |
-| 0xA6 | SET_ANALOG_CAL | not yet done (writes calibration to EEPROM) |
-| 0xD3 | SET_ACTIVE_ROWS | not yet done (stored setting) |
 | 0xD9 | SET_PANEL_INFO | not yet done (writes panel labels) |
 | 0xDC, 0xDD, 0xDF | panel bank and trigger windows | not yet done (0xDC reads; 0xDD and 0xDF write panel settings) |
 | 0xD7 | PANEL_RAW | left out: bench builds only |
@@ -117,12 +114,38 @@ tests deselected), `uv run ruff check .`,
 
 Transport and device:
 
-- A reply later than 0.3 s after a timeout can still be taken for the reply to the next
-  request with the same opcode: the protocol has no request number, and one step of a panel
-  sweep can hold a reply for 3.4 s. `dev.resync(quiet=3.5, limit=10)` waits that long
-  (`limit` must not be shorter than `quiet`); it still cannot prove that no reply is on
-  its way. A real fix needs a request number in the firmware, or the library keeping count
-  of the replies it is owed.
+- The protocol has no request number, so a reply that comes after its time limit could be
+  taken for the reply to a later request with the same opcode. After a timeout the library
+  now waits for a quiet line and then for the answer to a request of its own, the marker
+  (up to 5 s): the controller answers in order, so that answer proves the earlier replies
+  have come. A `Device` has two markers, GET_FIRMWARE_VERSION and GET_HEALTH (both leave
+  an LED scan running), and sends the one whose command did not time out itself, so the
+  answer cannot be the late reply. If a marker is not answered, the next command sends
+  the other one (a controller that was away for a moment never saw the first). What
+  remains: with both markers unanswered every command fails until one is answered or
+  until `reconnect()` (`stop()` is sent all the same, and so is ALL_OFF at closing; a
+  marker sent before such a command proves nothing about it, so another follows); when
+  part of a reply came and the rest does not follow, the connection is closed, because
+  that rest could later be read as replies; firmware that does not report
+  its version has one marker only (GET_CONTROLLER_INFO), and so has a `Transport` given
+  one `marker=`: when no marker can serve, the quiet line is all the library goes by, as
+  before (and that marker stays out of use from then on, since a late reply of its
+  command would pass for its answer), and so it is for a `Transport` without any; a recovery takes 0.3 s and more, in
+  which other threads wait; any command, the marker too, renews the PWM host timeout and
+  ends a block read. The write commands for active rows and the analog calibration also
+  check their own reply against what was asked. A request number in the firmware would
+  still be the better fix.
+- The analog calibration has no owner in the controller: it holds one pair of points for
+  each input, and a commit stores what is held. The library commits only points it
+  sampled on its own connection, but a second connection or program can replace a point
+  between the sample and the commit; the library then sees
+  it only in the record after the commit, when the points are stored. Calibrate with one
+  program connected. A commit that carries the counts it expects would close this in the
+  firmware. A stored calibration cannot be put back (no command writes points).
+- A controller that lost its power starts its event log anew, and the library cannot tell
+  that from a reset: the program must call `telemetry.restart()` after the reconnect and
+  before any read of the log. A boot number in the telemetry reply would let the library
+  do it by itself.
 - A timeout on a set command leaves the outcome unknown.
 - A write that times out, and a file transfer that breaks off after it was started (not
   one the controller refuses), close the connection: the next bytes could not be
@@ -165,11 +188,18 @@ this; the tests are what a clone can run.
 Simulated controller: no edge records (kind 15); loopback samples use the present output
 level; the PWM host timeout is evaluated at the next byte from the host; an SD transfer does
 not refuse 0xD0 and 0x8C; QWIIC is off by default (a board without the jack), and the
-analog calibration capability because 0xA6 is not simulated; a logged analog sample is
+analog calibration capability is too (a test turns it on); the simulated readings in
+millivolts do not follow a stored calibration (they are the voltages a test sets), and a
+simulated calibration sample has no noise; a logged analog sample is
 the input at the start of its interval, not a mean, and samples are counted as lost only
 after 2000 intervals with no byte from the host; a simulated I2C device is a file of 256
 registers (an invention: it answers at once and never stretches a transfer); the simulated panel diagnostics record is built with the layout
-the decoder reads (no record captured from a panel yet).
+the decoder reads (no record captured from a panel yet); the simulated USB-C negotiation
+follows the firmware's states (the reply is the status of the moment, a further request is
+refused while one runs), but the source has always answered by the next read of the power
+input (`pd_source`: accepts, rejects, silent), and a hard reset does not restart the
+simulated arena (`power_cycle()` does); SET_ACTIVE_ROWS and SET_ANALOG_CAL are not refused
+during an SD transfer.
 
 Commits: the I/O commit (`c5bec7d`) covers five command families and could be split before
 it is offered upstream.

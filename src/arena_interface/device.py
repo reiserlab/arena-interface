@@ -46,6 +46,7 @@ from .framing import MAX_BINARY_LENGTH, STREAM_FRAME_OPCODE, Response
 from .messages import (
     ActiveRows,
     AnalogCal,
+    AnalogCalSample,
     AnalogInConfig,
     AnalogInputs,
     AnalogOutStatus,
@@ -92,6 +93,8 @@ from .protocol import (
     MANIFEST_TXT_INDEX,
     PATTERN_BLOCK_MAX,
     RANGE_MAX,
+    AnalogCalMethod,
+    AnalogCalPoint,
     AoLutMode,
     AoMode,
     Capability,
@@ -221,6 +224,11 @@ class Device:
         # A command that changes the active rows was sent and its outcome
         # is not known: read the setting before the shape is used.
         self._rows_stale = False
+        # The calibration points sampled through this object on this
+        # connection, which the controller still holds:
+        # {input: {point: (sample, applied mV)}}; and that connection.
+        self._cal_points: dict[int, dict[int, tuple[AnalogCalSample, int]]] = {}
+        self._cal_link: Transport | None = None
         if transport.marker is None:
             transport.marker = _MARKER
         self.patterns = PatternLibrary(self)
@@ -589,6 +597,11 @@ class Device:
                 # It may change the grid, and it closes the pattern.
                 self._rows_stale = True
                 self._frame_count = 0
+            elif expect == Opcode.SET_ANALOG_CAL:
+                # It may replace or drop a held point of its input: the ones
+                # this object sampled are no longer known to be the
+                # controller's.
+                self.io._forget_cal_points(frame[2] if len(frame) > 2 else None)
             reply = self._transport.request(frame, expect=expect, timeout=timeout)
             if sets_rows and not reply.ok:
                 # Refused: the rows and the pattern are as they were.
@@ -2324,6 +2337,36 @@ class IO:
         self._i2c_unsettled = False
 
     @property
+    def _cal_points(self) -> dict[int, dict[int, tuple[AnalogCalSample, int]]]:
+        """The calibration points sampled on this connection (kept by the device)."""
+        return self._dev._cal_points
+
+    def _forget_cal_points(self, channel: int | None = None) -> None:
+        """The held points are no longer known to be the ones sampled here.
+
+        Those of one input, or of all (None, or no such input).
+        """
+        if channel in self._cal_points:
+            self._cal_points[channel].clear()
+        else:
+            for points in self._cal_points.values():
+                points.clear()
+
+    def _cal_ready(self, request: m.Request) -> None:
+        """Before a command that changes the calibration (call with the lock).
+
+        The first one on a connection reads the record first: an older
+        firmware has the same command with other actions, which store at
+        once, and its record has another version, which the read refuses.
+        """
+        self._dev._require(Capability.AI_CAL, request.opcode.name)
+        self._dev._gate(request)
+        if self._dev._cal_link is not self._dev._transport:
+            self.analog_calibration()
+            self._dev._cal_points = {1: {}, 2: {}}
+            self._dev._cal_link = self._dev._transport
+
+    @property
     def analog_out(self) -> int:
         """Analog output in millivolts (0-5000), as read back from the DAC.
 
@@ -2409,6 +2452,280 @@ class IO:
                 (``Capability.AI_CAL``).
         """
         return m.decode_analog_cal(self._dev._send(m.get_analog_cal()).payload)
+
+    def sample_analog_calibration(
+        self, channel: int, point: AnalogCalPoint | int, applied_mv: int
+    ) -> AnalogCalSample:
+        """Take one point of an analog input's calibration.
+
+        Put a steady, known voltage on the input first. The controller
+        reads the input for 200 ms and holds the mean with ``applied_mv``;
+        nothing is stored before ``commit_analog_calibration``. A new
+        sample of a point replaces the held one. The held points are lost
+        when the controller restarts.
+
+        The controller holds one pair of points for each input, whoever
+        took them: calibrate from one program and one thread at a time.
+
+        Args:
+            channel: Analog In 1 or 2.
+            point: Point A or B (``AnalogCalPoint``).
+            applied_mv: The voltage on the input now, in millivolts (-10000
+                to 10000): what a meter reads, or what Analog Out is set to.
+
+        Returns:
+            What the converter read. A large ``sd`` means the voltage was
+            not steady.
+
+        Raises:
+            UnsupportedCommand: The firmware has no calibration
+                (``Capability.AI_CAL``).
+            CommandError: A display runs (stop it first), or the input is at
+                an end of the converter's range (an open input, or more than
+                about 9.5 V). After the second, no point is held for
+                ``point``; after either, this object counts none as its own:
+                sample again.
+        """
+        request = m.sample_analog_cal(channel, point, applied_mv)
+        asked = (channel, AnalogCalPoint(point))
+        with self._dev._lock:
+            self._cal_ready(request)
+            # The controller drops the held point before it reads the input.
+            # A request it refuses before that leaves the point, which this
+            # object then no longer counts as its own: sample again.
+            self._cal_points[channel].pop(asked[1], None)
+            try:
+                sample = m.decode_analog_cal_sample(self._dev._send(request).payload)
+                if (sample.channel, sample.point) != asked:
+                    raise ProtocolError(
+                        f"analog calibration sample: asked for channel {channel} "
+                        f"point {asked[1].name}, got channel {sample.channel} "
+                        f"point {sample.point.name}"
+                    )
+            except ProtocolError:
+                # The reply of an earlier calibration action. The reply to
+                # this sample may still come: not for the next command.
+                self._dev._drop_late()
+                raise
+            self._cal_points[channel][asked[1]] = (sample, applied_mv)
+        return sample
+
+    def commit_analog_calibration(
+        self,
+        channel: int,
+        *,
+        method: AnalogCalMethod | int = AnalogCalMethod.DRIVEN,
+        unix_time: int | None = None,
+        replace_driven: bool = False,
+    ) -> AnalogCal:
+        """Check the two held points of an input and store them.
+
+        The controller refuses a pair that is too close together (8 V for
+        ``DRIVEN``, 3 V for the Analog Out methods), or whose gain or zero
+        is far from the circuit's nominal values: a mistyped voltage, the
+        wrong cable or a board fault. The stored calibration and the held
+        points then stay as they were.
+
+        A commit replaces the stored points, whatever made them, and the
+        controller keeps no history: read ``analog_calibration()`` first
+        and keep the record. The Analog Out methods are less exact than a
+        driven source (``AO_COMMANDED`` is about 2 % off in gain), so this
+        method refuses to replace a ``DRIVEN`` calibration with one of them
+        unless ``replace_driven`` is True.
+
+        Readings in millivolts follow the calibration in force when they
+        are read, also the samples the controller took before the commit:
+        read what you need first.
+
+        Args:
+            channel: Analog In 1 or 2.
+            method: How the points were taken (``AnalogCalMethod``); stored
+                with the points.
+            unix_time: When the calibration was taken (seconds since 1970);
+                None for this computer's time now, 0 for no time.
+            replace_driven: Replace a stored ``DRIVEN`` calibration also by
+                an Analog Out method.
+
+        Returns:
+            The calibration record after the commit.
+
+        The controller stores the points it holds. This method sends the
+        commit only for points this object sampled on this connection, but
+        it cannot see a point that another program replaced meanwhile
+        (through the other connection, or with ``send_raw``): the
+        controller stores that point, and the record in the reply then
+        differs from the samples. Keep every other program off the
+        controller while you calibrate.
+
+        Raises:
+            UnsupportedCommand: The firmware has no calibration
+                (``Capability.AI_CAL``), or does not take a method other
+                than ``DRIVEN`` (``Feature.AI_CAL_SHORT_SPAN``).
+            ProtocolError: The record in the reply is not the one asked
+                for: a reply of another calibration action, or points that
+                another program took. Read ``analog_calibration()`` to see
+                what is stored now.
+            DeviceError: The input holds a ``DRIVEN`` calibration, the
+                method is another, and ``replace_driven`` is False. Nothing
+                was sent to change it.
+            CommandError: A display runs, a point is missing, the pair is
+                refused, or the record could not be written.
+        """
+        if not isinstance(replace_driven, bool):
+            raise TypeError(
+                f"replace_driven must be True or False, got {replace_driven!r}"
+            )
+        when = int(time.time()) if unix_time is None else unix_time
+        request = m.commit_analog_cal(channel, unix_time=when, method=method)
+        how = AnalogCalMethod(method)
+        with self._dev._lock:
+            # The method byte is gated on its feature bit (the request says
+            # so); the command itself needs the calibration all the same.
+            self._cal_ready(request)
+            points = self._cal_points[channel]
+            if set(points) != {AnalogCalPoint.A, AnalogCalPoint.B}:
+                # Points the controller holds from another program, or from
+                # before this connection, are not this calibration's.
+                raise DeviceError(
+                    f"Analog In {channel}: sample point A and point B with "
+                    "this connection before the commit (a point the "
+                    "controller still holds may be from another attempt)"
+                )
+            if how is not AnalogCalMethod.DRIVEN and not replace_driven:
+                stored = self.analog_calibration().channels[channel - 1]
+                if stored.method == AnalogCalMethod.DRIVEN:
+                    raise DeviceError(
+                        f"Analog In {channel} holds a calibration from a driven "
+                        f"source; {how.name} is less exact. Pass "
+                        "replace_driven=True to replace it."
+                    )
+
+            (a, mv_a), (b, mv_b) = points[AnalogCalPoint.A], points[AnalogCalPoint.B]
+
+            def stored_as_asked(cal: AnalogCal) -> bool:
+                now = cal.channels[channel - 1]
+                return (
+                    now.method == how
+                    and now.unix_time == when
+                    and not (now.held_a or now.held_b)
+                    and (now.raw_a, now.mv_a) == (a.mean, mv_a)
+                    and (now.raw_b, now.mv_b) == (b.mean, mv_b)
+                )
+
+            try:
+                cal = self._analog_cal_action(request, stored_as_asked)
+            except CommandError:
+                raise  # refused: the controller keeps the held points
+            except BaseException:
+                points.clear()  # what the controller holds now is not known
+                raise
+            points.clear()  # the controller holds none any more
+            return cal
+
+    def _analog_cal_action(
+        self, request: m.Request, as_asked: Callable[[AnalogCal], bool]
+    ) -> AnalogCal:
+        """Send a calibration action that is answered with the record.
+
+        Every such action is answered with the same record, so the reply
+        to an earlier one would pass for the reply to this one. The record
+        must therefore show what this action does.
+        """
+        with self._dev._lock:
+            self._cal_ready(request)
+            try:
+                cal = m.decode_analog_cal(self._dev._send(request).payload)
+                if not as_asked(cal):
+                    raise ProtocolError(
+                        "analog calibration: the record in the reply does not "
+                        "show what was asked for; read analog_calibration()"
+                    )
+            except ProtocolError:
+                # The reply of an earlier action. The reply to this action
+                # may still come: not for the next command.
+                self._dev._drop_late()
+                raise
+        return cal
+
+    def discard_analog_calibration(self, channel: int) -> AnalogCal:
+        """Forget the held points of an input; the stored calibration stays.
+
+        Returns:
+            The calibration record.
+
+        Raises:
+            UnsupportedCommand: The firmware has no calibration
+                (``Capability.AI_CAL``).
+            CommandError: A display runs.
+        """
+        request = m.discard_analog_cal(channel)
+        index = channel - 1
+
+        def none_held(cal: AnalogCal) -> bool:
+            return not (cal.channels[index].held_a or cal.channels[index].held_b)
+
+        with self._dev._lock:
+            try:
+                return self._analog_cal_action(request, none_held)
+            finally:
+                self._cal_points.get(channel, {}).clear()
+
+    def clear_analog_calibration(self, channel: int) -> AnalogCal:
+        """Erase the stored calibration points of an input.
+
+        The input then reads with the circuit's nominal values, and
+        ``read_analog_in`` reports it as not calibrated. The deadband stays;
+        held points are forgotten.
+
+        Returns:
+            The calibration record after the change.
+
+        Raises:
+            UnsupportedCommand: The firmware has no calibration
+                (``Capability.AI_CAL``).
+            CommandError: A display runs, or the record could not be written.
+        """
+        request = m.clear_analog_cal(channel)
+        index = channel - 1
+
+        def erased(cal: AnalogCal) -> bool:
+            now = cal.channels[index]
+            return not (now.valid or now.held_a or now.held_b)
+
+        with self._dev._lock:
+            try:
+                return self._analog_cal_action(request, erased)
+            finally:
+                self._cal_points.get(channel, {}).clear()
+
+    def set_analog_deadband(self, channel: int, deadband_mv: int) -> AnalogCal:
+        """Set an input's deadband around 0 V.
+
+        Closed-loop control reads an input inside the band as 0. It uses
+        the deadband of Analog In 1, also when it follows the difference of
+        the two inputs; the deadband of Analog In 2 is stored and not used.
+
+        Stored at once, with or without calibration points.
+
+        Args:
+            channel: Analog In 1 or 2.
+            deadband_mv: Half width of the band in millivolts, 0-2000.
+
+        Returns:
+            The calibration record after the change.
+
+        Raises:
+            UnsupportedCommand: The firmware has no calibration
+                (``Capability.AI_CAL``).
+            CommandError: A display runs, or the record could not be written.
+        """
+        request = m.set_analog_deadband(channel, deadband_mv)
+        index = channel - 1
+
+        def band_set(cal: AnalogCal) -> bool:
+            return cal.channels[index].deadband_mv == deadband_mv
+
+        return self._analog_cal_action(request, band_set)
 
     def set_digital_out(self, port: int, high: bool) -> None:
         """Drive a Digital IO port high or low.

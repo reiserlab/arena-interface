@@ -14,6 +14,8 @@ import numpy as np
 import pytest
 
 from arena_interface import (
+    AnalogCalMethod,
+    AnalogCalPoint,
     AnalogLogSample,
     AoMode,
     ArenaState,
@@ -48,6 +50,7 @@ from arena_interface import (
 from arena_interface import device as device_module
 from arena_interface import messages as m
 from arena_interface._crc import crc16_ccitt_false
+from arena_interface.device import IO
 from arena_interface.protocol import GrayLevel, Opcode, PdState, stream_frame_size
 from arena_interface.testing import FakeController, FakePort, make_test_pattern
 from arena_interface.transport import Transport
@@ -473,6 +476,44 @@ def test_reply_later_than_the_quiet_time_keeps_its_place_in_line(
         # Another command: its reply comes after the late one, which is skipped.
         assert dev.frame_position.frame_count == 0
         assert dev.refresh_rate == before
+
+
+def test_late_reply_to_a_write_is_not_taken_for_the_next_one() -> None:
+    """Commands whose replies look alike: each gets its own after a timeout."""
+    plain = FakeController()
+    ctrl = FakeController(
+        rows=4,
+        cols=10,
+        capabilities=plain.capabilities | Capability.AI_CAL,
+        features=plain.features | Feature.POWER_INPUT,
+    )
+
+    def lost(dev: Device, request: m.Request) -> None:
+        """The controller carries the request out; its reply comes 0.6 s late."""
+        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(request.frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+
+    with Device.open(simulate=ctrl) as dev:
+        # The record of a discard (of the other input) is not the answer to
+        # a commit: that record would show the points as still held.
+        ctrl.analog_in = (-4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, -4500)
+        ctrl.analog_in = (4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        lost(dev, m.discard_analog_cal(2))
+        stored = dev.io.commit_analog_calibration(1, unix_time=1).channels[0]
+        assert (stored.mv_a, stored.mv_b, stored.unix_time) == (-4500, 4500, 1)
+        assert ctrl.received[-2] == m.get_firmware_version().frame  # the marker
+        # Two rows stored; the reply to the erase says four.
+        lost(dev, m.set_active_rows(2))
+        assert dev.clear_active_rows().rows == 4
+        assert dev.arena_shape == (4, 10)
+        # The status after a request is not the answer to a stop that is refused.
+        lost(dev, m.request_power_source(1, 2000))
+        with pytest.raises(CommandError, match="add A5 to force"):
+            dev.diagnostics.stop_power_delivery()
 
 
 @pytest.mark.parametrize("read", ["reply_counts", "tail_record"])
@@ -1591,6 +1632,330 @@ def test_analog_calibration_needs_the_capability() -> None:
         cal = dev.io.analog_calibration()
         assert cal.adc_bits == 12 and all(ch.valid for ch in cal.channels)
         assert dev.io.read_analog_in().calibrated1
+
+
+def test_analog_calibration_from_analog_out() -> None:
+    plain = FakeController()
+    ctrl = FakeController(
+        capabilities=plain.capabilities | Capability.AI_CAL,
+        features=plain.features | Feature.AI_CAL_SHORT_SPAN,
+    )
+    ctrl.analog_loopback = (1.0, 0.0)  # a cable from Analog Out to Analog In 1
+    ctrl.analog_calibrated = (False, True)
+    with Device.open(simulate=ctrl) as dev:
+        dev.io.analog_out = 500
+        a = dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 500)
+        dev.io.analog_out = 4500
+        b = dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        assert (a.point, b.point) == (AnalogCalPoint.A, AnalogCalPoint.B)
+        assert b.mean - a.mean == pytest.approx(4000 * 4095 / 19800, abs=1)
+        assert not dev.io.read_analog_in().calibrated1
+        earliest = int(time.time())
+        cal = dev.io.commit_analog_calibration(1, method=AnalogCalMethod.AO_COMMANDED)
+        first = cal.channels[0]
+        assert first.method == AnalogCalMethod.AO_COMMANDED
+        assert (first.mv_a, first.mv_b) == (500, 4500)
+        assert earliest <= first.unix_time <= time.time()
+        assert dev.io.read_analog_in().calibrated1
+        assert dev.io.analog_calibration() == cal
+        # A time given is stored as given; 0 means no time.
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 4500)
+        dev.io.analog_out = 500
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 500)
+        dated = dev.io.commit_analog_calibration(
+            1, method=AnalogCalMethod.AO_METER, unix_time=0
+        )
+        assert dated.channels[0].unix_time == 0 and dated.channels[0].mv_a == 4500
+        assert dev.io.set_analog_deadband(1, 50).channels[0].deadband_mv == 50
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 500)
+        assert dev.io.analog_calibration().channels[0].held_a
+        assert not dev.io.discard_analog_calibration(1).channels[0].held_a
+        sent = len(ctrl.received)
+        with pytest.raises(DeviceError, match="sample point A and point B"):
+            dev.io.commit_analog_calibration(1)
+        assert len(ctrl.received) == sent
+        erased = dev.io.clear_analog_calibration(1).channels[0]
+        assert not erased.valid and erased.deadband_mv == 50
+        assert not dev.io.read_analog_in().calibrated1
+        # 4 V apart is not enough for a driven source.
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 500)
+        dev.io.analog_out = 4500
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        with pytest.raises(CommandError, match="at least 8 V"):
+            dev.io.commit_analog_calibration(1)
+        # Not while a display runs.
+        dev.all_on()
+        with pytest.raises(CommandError, match="Stop display") as refused:
+            dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 500)
+        assert refused.value.status == ErrorCode.DISPLAY_ACTIVE
+        dev.all_off()
+        # A wrong value sends nothing.
+        sent = len(ctrl.received)
+        with pytest.raises(ValueError, match="channel must be 1..2"):
+            dev.io.sample_analog_calibration(3, AnalogCalPoint.A, 0)
+        with pytest.raises(ValueError, match="deadband_mv must be 0..2000"):
+            dev.io.set_analog_deadband(1, 5000)
+        with pytest.raises(ValueError, match="method"):
+            dev.io.commit_analog_calibration(1, method=7)
+        with pytest.raises(TypeError, match="positional"):
+            dev.io.commit_analog_calibration(1, AnalogCalMethod.AO_METER)  # type: ignore[misc]
+        for flag in (1, "yes", None):
+            with pytest.raises(TypeError, match="replace_driven"):
+                dev.io.commit_analog_calibration(
+                    1,
+                    method=AnalogCalMethod.AO_METER,
+                    replace_driven=flag,  # type: ignore[arg-type]
+                )
+        assert len(ctrl.received) == sent
+
+
+def test_analog_calibration_reply_of_an_earlier_action() -> None:
+    """A late reply of another calibration action is not taken for this one.
+
+    The check of the reply by itself, without the transport's marker request.
+    """
+    plain = FakeController()
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    with Device.open(simulate=ctrl) as dev:
+        dev._transport.marker = dev._transport.marker_alt = None
+        dev.io.discard_analog_calibration(1)  # the record was read before it
+        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.sample_analog_cal(2, 0, 0).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        with pytest.raises(ProtocolError, match="asked for channel 1 point A"):
+            dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 0)
+        # The reply to that sample was dropped: the next action gets its own.
+        cal = dev.io.discard_analog_calibration(1)
+        assert not cal.channels[0].held_a and cal.channels[1].held_a
+        # A sample's reply where the record is expected, and the reverse.
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.sample_analog_cal(1, 1, 0).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        with pytest.raises(ProtocolError, match="analog calibration"):
+            dev.io.discard_analog_calibration(2)
+        assert dev.io.analog_calibration().channels[1].held_a is False
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.discard_analog_cal(1).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        with pytest.raises(ProtocolError, match="expected 12"):
+            dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 0)
+        assert dev.io.discard_analog_calibration(1).channels[0].held_b is False
+
+
+def test_analog_calibration_needs_its_bits() -> None:
+    plain = FakeController()
+    with Device.open(simulate=plain) as dev:  # a build without the commands
+        sent = len(plain.received)
+        for call in (
+            lambda: dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 0),
+            lambda: dev.io.commit_analog_calibration(1),
+            lambda: dev.io.discard_analog_calibration(1),
+            lambda: dev.io.clear_analog_calibration(1),
+            lambda: dev.io.set_analog_deadband(1, 20),
+        ):
+            with pytest.raises(UnsupportedCommand, match="AI_CAL"):
+                call()
+        assert len(plain.received) == sent
+    old = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    with Device.open(simulate=old) as dev:  # a build without the method byte
+        old.analog_in = (-4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, -4500)
+        old.analog_in = (4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        sent = len(old.received)
+        with pytest.raises(UnsupportedCommand, match="AI_CAL_SHORT_SPAN"):
+            dev.io.commit_analog_calibration(1, method=AnalogCalMethod.AO_METER)
+        assert len(old.received) == sent
+        cal = dev.io.commit_analog_calibration(1)
+        assert cal.channels[0].method == AnalogCalMethod.DRIVEN
+
+
+def test_loopback_calibration_does_not_replace_a_driven_one() -> None:
+    plain = FakeController()
+    ctrl = FakeController(
+        capabilities=plain.capabilities | Capability.AI_CAL,
+        features=plain.features | Feature.AI_CAL_SHORT_SPAN,
+    )
+    ctrl.analog_calibrated = (False, False)
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.analog_in = (-4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, -4500)
+        ctrl.analog_in = (4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        before = dev.io.commit_analog_calibration(1, unix_time=5)
+        assert before.channels[0].method == AnalogCalMethod.DRIVEN
+        ctrl.analog_loopback = (1.0, 0.0)  # now a cable from Analog Out
+
+        def sample_both() -> None:
+            dev.io.analog_out = 500
+            dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 500)
+            dev.io.analog_out = 4500
+            dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+
+        sample_both()
+        sent = len(ctrl.received)
+        with pytest.raises(DeviceError, match="replace_driven=True") as kept:
+            dev.io.commit_analog_calibration(1, method=AnalogCalMethod.AO_METER)
+        assert type(kept.value) is DeviceError
+        # Only the record was read; the points are held and nothing changed.
+        assert ctrl.received[sent:] == [m.get_analog_cal().frame]
+        now = dev.io.analog_calibration().channels[0]
+        assert now.held_a and now.held_b
+        assert (
+            dataclasses.replace(now, held_a=False, held_b=False) == before.channels[0]
+        )
+        cal = dev.io.commit_analog_calibration(
+            1, method=AnalogCalMethod.AO_METER, replace_driven=True
+        )
+        assert cal.channels[0].method == AnalogCalMethod.AO_METER
+        # A loopback calibration is replaced by another without the flag,
+        # and a driven one replaces anything.
+        sample_both()
+        again = dev.io.commit_analog_calibration(1, method=AnalogCalMethod.AO_COMMANDED)
+        assert again.channels[0].method == AnalogCalMethod.AO_COMMANDED
+        ctrl.analog_loopback = None  # the cable is off again
+        ctrl.analog_in = (-4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, -4500)
+        ctrl.analog_in = (4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        driven = dev.io.commit_analog_calibration(1)
+        assert driven.channels[0].method == AnalogCalMethod.DRIVEN
+
+
+def test_calibration_points_of_another_connection_are_not_committed() -> None:
+    plain = FakeController()
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    ctrl.analog_calibrated = (False, False)
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.analog_in = (-4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, -4500)
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.analog_in = (4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        held = dev.io.analog_calibration().channels[0]
+        assert held.held_a and held.held_b  # the controller would take them
+        sent = len(ctrl.received)
+        with pytest.raises(DeviceError, match="sample point A and point B"):
+            dev.io.commit_analog_calibration(1)
+        assert len(ctrl.received) == sent
+        # A sample the controller refuses is not counted either.
+        ctrl.analog_in = (-4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, -4500)
+        ctrl.analog_in = (9900, 0)
+        with pytest.raises(CommandError, match="input clipped"):
+            dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 9900)
+        with pytest.raises(DeviceError, match="sample point A and point B"):
+            dev.io.commit_analog_calibration(1)
+        ctrl.analog_in = (4500, 0)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        assert dev.io.commit_analog_calibration(1, unix_time=9).channels[0].valid
+        # The points are used up by the commit.
+        with pytest.raises(DeviceError, match="sample point A and point B"):
+            dev.io.commit_analog_calibration(1)
+
+
+def test_raw_calibration_command_voids_the_points_sampled() -> None:
+    """A commit must not store a point that this object did not sample."""
+    plain = FakeController()
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    with Device.open(simulate=ctrl) as dev:
+        before = dev.io.analog_calibration().channels[0]
+        ctrl.analog_in = (-4500, -4500)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, -4500)
+        dev.io.sample_analog_calibration(2, AnalogCalPoint.A, -4500)
+        ctrl.analog_in = (4500, 4500)
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        dev.io.sample_analog_calibration(2, AnalogCalPoint.B, 4500)
+        # Another point A of Analog In 1, taken past this object's methods.
+        ctrl.analog_in = (-4200, 0)
+        assert dev.send_raw(m.sample_analog_cal(1, 0, -4200).frame).ok
+        sent = len(ctrl.received)
+        with pytest.raises(DeviceError, match="sample point A and point B"):
+            dev.io.commit_analog_calibration(1)
+        assert len(ctrl.received) == sent  # refused before anything is stored
+        after = dev.io.analog_calibration().channels[0]
+        assert (after.raw_a, after.mv_a, after.unix_time) == (
+            before.raw_a,
+            before.mv_a,
+            before.unix_time,
+        )
+        # The points of the other input are still this object's.
+        stored = dev.io.commit_analog_calibration(2, unix_time=5).channels[1]
+        assert (stored.mv_a, stored.mv_b, stored.unix_time) == (-4500, 4500, 5)
+
+
+def test_calibration_points_belong_to_the_device() -> None:
+    """A second ``IO`` on the device has no points of its own."""
+    plain = FakeController()
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    with Device.open(simulate=ctrl) as dev:
+        other = IO(dev)
+        ctrl.analog_in = (-4500, 0)
+        other.sample_analog_calibration(1, AnalogCalPoint.A, -4500)
+        ctrl.analog_in = (4500, 0)
+        other.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
+        dev.send_raw(m.discard_analog_cal(1).frame)
+        sent = len(ctrl.received)
+        with pytest.raises(DeviceError, match="sample"):
+            other.commit_analog_calibration(1)
+        assert len(ctrl.received) == sent
+
+
+def test_calibration_of_an_older_record_version_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Firmware with record version 1 has other actions under the same opcode."""
+    plain = FakeController()
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    monkeypatch.setattr(ctrl, "_analog_cal_record", lambda: bytes([1, 12]) + bytes(32))
+    with Device.open(simulate=ctrl) as dev:
+        for call in (
+            lambda: dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 0),
+            lambda: dev.io.discard_analog_calibration(1),
+            lambda: dev.io.clear_analog_calibration(1),
+            lambda: dev.io.set_analog_deadband(1, 20),
+            lambda: dev.io.commit_analog_calibration(1),
+        ):
+            with pytest.raises(ProtocolError, match="record version 1"):
+                call()
+        assert not any(frame[1] == 0xA6 for frame in ctrl.received)
+
+
+def test_analog_calibration_record_of_an_earlier_action() -> None:
+    """A record that does not show what was asked for is not returned.
+
+    The check of the reply by itself, without the transport's marker request.
+    """
+    plain = FakeController()
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    with Device.open(simulate=ctrl) as dev:
+        dev._transport.marker = dev._transport.marker_alt = None
+        dev.io.discard_analog_calibration(2)  # the record was read before it
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.discard_analog_cal(1).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        with pytest.raises(ProtocolError, match="does not show what was asked"):
+            dev.io.set_analog_deadband(1, 77)
+        # The controller did store it; the late reply was dropped.
+        assert dev.io.analog_calibration().channels[0].deadband_mv == 77
+        assert dev.io.set_analog_deadband(1, 78).channels[0].deadband_mv == 78
+
+
+def test_short_span_bit_without_the_calibration() -> None:
+    """The method byte's bit does not stand in for the command's own bit."""
+    plain = FakeController()
+    ctrl = FakeController(features=plain.features | Feature.AI_CAL_SHORT_SPAN)
+    with Device.open(simulate=ctrl) as dev:
+        sent = len(ctrl.received)
+        with pytest.raises(UnsupportedCommand, match="AI_CAL"):
+            dev.io.commit_analog_calibration(
+                1, method=AnalogCalMethod.AO_METER, replace_driven=True
+            )
+        assert len(ctrl.received) == sent
 
 
 def test_analog_counts_need_the_capability() -> None:

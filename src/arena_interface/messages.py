@@ -22,6 +22,7 @@ from typing import TypeVar
 from .errors import CommandError, ProtocolError
 from .framing import Response, encode_binary, encode_stream
 from .protocol import (
+    ANALOG_DEADBAND_MAX_MV,
     ANALOG_LOG_RATES_HZ,
     ANALOG_SAMPLES_MAX,
     DURATION_TICK_S,
@@ -36,6 +37,8 @@ from .protocol import (
     PWM_PERIOD_MAX_US,
     PWM_PERIOD_MIN_US,
     RANGE_MAX,
+    AnalogCalMethod,
+    AnalogCalPoint,
     AoLutMode,
     AoMode,
     ArenaState,
@@ -605,6 +608,116 @@ def get_analog_in_config() -> Request:
 def get_analog_cal() -> Request:
     """Read the stored calibration of the analog inputs (GET_ANALOG_CAL)."""
     return _cmd(Opcode.GET_ANALOG_CAL, requires=Capability.AI_CAL)
+
+
+def _cal(
+    channel: int,
+    action: int,
+    args: bytes = b"",
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    requires: Requirement = Capability.AI_CAL,
+) -> Request:
+    params = _u8(channel, "channel", 1, 2) + bytes([action]) + args
+    return _cmd(Opcode.SET_ANALOG_CAL, params, timeout=timeout, requires=requires)
+
+
+def sample_analog_cal(
+    channel: int, point: AnalogCalPoint | int, applied_mv: int
+) -> Request:
+    """Take one point of an analog input's calibration (SET_ANALOG_CAL).
+
+    The controller reads the input for 200 ms and holds the mean together
+    with the voltage given here. Nothing is stored before the commit. A new
+    sample of a point replaces the held one. A sample that fails while the
+    controller reads the input (the input at an end of the converter's
+    range) leaves no point held; a request refused before that (a display
+    runs) leaves the held point. The reply gives what the converter read.
+
+    Args:
+        channel: Analog In 1 or 2.
+        point: Point A or B.
+        applied_mv: The voltage on the input now, in millivolts (-10000 to
+            10000): what a meter reads, or what Analog Out is set to.
+    """
+    which = _enum(AnalogCalPoint, point, "point")
+    millivolts = _int(applied_mv, "applied_mv", -10000, 10000)
+    return _cal(channel, which, millivolts.to_bytes(2, "little", signed=True))
+
+
+def set_analog_deadband(channel: int, deadband_mv: int) -> Request:
+    """Set an input's deadband around 0 V (SET_ANALOG_CAL).
+
+    Closed-loop control reads an input inside the band as 0. It uses the
+    deadband of Analog In 1, also when it follows the difference of the two
+    inputs; the deadband of Analog In 2 is stored and not used.
+
+    Stored at once, with or without calibration points. The reply is the
+    calibration record, as GET_ANALOG_CAL gives it. Refused while a display
+    runs.
+
+    Args:
+        channel: Analog In 1 or 2.
+        deadband_mv: Half width of the band in millivolts, 0-2000.
+    """
+    band = _u16(deadband_mv, "deadband_mv", 0, ANALOG_DEADBAND_MAX_MV)
+    return _cal(channel, 2, band, timeout=SD_TIMEOUT)
+
+
+def commit_analog_cal(
+    channel: int,
+    *,
+    unix_time: int = 0,
+    method: AnalogCalMethod | int = AnalogCalMethod.DRIVEN,
+) -> Request:
+    """Check the two held points of an input and store them (SET_ANALOG_CAL).
+
+    The controller refuses a pair that is too close together, or whose gain
+    or zero is far from the circuit's nominal values; the stored calibration
+    then stays in force. The reply is the calibration record, as
+    GET_ANALOG_CAL gives it. Refused while a display runs.
+
+    A commit replaces the stored points of the input, whatever made them;
+    the controller keeps no history.
+
+    Args:
+        channel: Analog In 1 or 2.
+        unix_time: When the calibration was taken (seconds since 1970);
+            0 for no time.
+        method: How the points were taken. It sets the limits of the check
+            and is stored with the points. A method other than DRIVEN needs
+            firmware with ``Feature.AI_CAL_SHORT_SPAN``.
+    """
+    how = _enum(AnalogCalMethod, method, "method")
+    args = _int(unix_time, "unix_time", 0, 0xFFFFFFFF).to_bytes(4, "little")
+    if how is AnalogCalMethod.DRIVEN:  # the default of a commit without the byte
+        return _cal(channel, 3, args, timeout=SD_TIMEOUT)
+    return _cal(
+        channel,
+        3,
+        args + bytes([how]),
+        timeout=SD_TIMEOUT,
+        requires=Feature.AI_CAL_SHORT_SPAN,
+    )
+
+
+def discard_analog_cal(channel: int) -> Request:
+    """Forget the held points of an input (SET_ANALOG_CAL).
+
+    The stored calibration stays. The reply is the calibration record.
+    Refused while a display runs.
+    """
+    return _cal(channel, 4)
+
+
+def clear_analog_cal(channel: int) -> Request:
+    """Erase the stored calibration points of an input (SET_ANALOG_CAL).
+
+    The input then reads with the circuit's nominal values. The deadband
+    stays; held points are forgotten. The reply is the calibration record.
+    Refused while a display runs.
+    """
+    return _cal(channel, 0xFF, timeout=SD_TIMEOUT)
 
 
 def set_digital_out(channel: int, high: bool) -> Request:
@@ -1830,6 +1943,58 @@ def decode_analog_cal(payload: bytes) -> AnalogCal:
         one_good_copy=bool(flags & 0x20),
         ch2_repeat=bool(flags & 0x40),
         channels=(channels[0], channels[1]),
+    )
+
+
+@dataclass(frozen=True)
+class AnalogCalSample:
+    """Reply to a calibration sample: what the converter read for the point.
+
+    Attributes:
+        channel: Analog In 1 or 2.
+        point: Point A or B.
+        mean: Mean reading, in counts.
+        sd: Standard deviation of the readings, in counts.
+        minimum: Lowest reading, in counts.
+        maximum: Highest reading, in counts.
+        conversions: Number of readings.
+    """
+
+    channel: int
+    point: AnalogCalPoint
+    mean: float
+    sd: float
+    minimum: int
+    maximum: int
+    conversions: int
+
+
+def decode_analog_cal_sample(payload: bytes) -> AnalogCalSample:
+    """Decode the reply to a calibration sample (12 bytes).
+
+    Raises:
+        ProtocolError: The reply is not 12 bytes (the calibration record,
+            the reply to every other action, is 34), or it names no channel
+            or point.
+    """
+    if len(payload) != 12:
+        raise ProtocolError(
+            f"analog calibration sample: {len(payload)} bytes, expected 12"
+        )
+    c = _Cursor(payload, "analog calibration sample")
+    channel, point = c.u8(), c.u8()
+    if channel not in (1, 2) or point not in (0, 1):
+        raise ProtocolError(
+            f"analog calibration sample: channel {channel}, point {point}"
+        )
+    return AnalogCalSample(
+        channel=channel,
+        point=AnalogCalPoint(point),
+        mean=c.u16() / 16,
+        sd=c.u16() / 16,
+        minimum=c.u16(),
+        maximum=c.u16(),
+        conversions=c.u16(),
     )
 
 

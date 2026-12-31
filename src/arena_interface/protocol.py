@@ -14,6 +14,8 @@ __all__ = [
     "PATTERN_BLOCK_MAX",
     "MANIFEST_BIN_INDEX",
     "MANIFEST_TXT_INDEX",
+    "AnalogCalMethod",
+    "AnalogCalPoint",
     "AoLutMode",
     "AoMode",
     "ArenaState",
@@ -69,6 +71,9 @@ I2C_WRITE_MAX = 45
 I2C_READ_MAX = 64
 #: Most 1 ms samples in one GET_ANALOG_SAMPLES reply.
 ANALOG_SAMPLES_MAX = 26
+#: Widest band around 0 V that closed-loop control can read as 0, in
+#: millivolts (SET_ANALOG_CAL).
+ANALOG_DEADBAND_MAX_MV = 2000
 #: 1 ms samples the controller keeps (about 4 s).
 ANALOG_SAMPLES_KEPT = 4096
 #: Largest PWM duty of Digital IO 3 and 4, in thousandths (always high).
@@ -129,6 +134,7 @@ class Opcode(IntEnum):
     SET_AO_MODE = 0xA3
     GET_ANALOG_IN = 0xA4
     GET_ANALOG_IN_RAW = 0xA5
+    SET_ANALOG_CAL = 0xA6
     GET_ANALOG_CAL = 0xA7
     SET_TELEMETRY = 0xA8
     GET_TELEMETRY_BLOCK = 0xA9
@@ -356,6 +362,25 @@ class AoMode(IntEnum):
     """Set by SET_AO_VOLTAGE or a lookup table."""
     FRAME_NUMBER = 1
     """Tracks the pattern frame index, 0 V (first) to 5 V (last)."""
+
+
+class AnalogCalPoint(IntEnum):
+    """The two points of an analog input's calibration."""
+
+    A = 0
+    B = 1
+
+
+class AnalogCalMethod(IntEnum):
+    """How the two points of an analog input's calibration were taken."""
+
+    DRIVEN = 1
+    """A source on the input, read with a meter: points at least 8 V apart."""
+    AO_METER = 2
+    """Analog Out on the input, read with a meter: at least 3 V apart."""
+    AO_COMMANDED = 3
+    """Analog Out on the input, its set value taken as the voltage: at
+    least 3 V apart, and a wider limit for the gain."""
 
 
 class AoLutMode(IntEnum):

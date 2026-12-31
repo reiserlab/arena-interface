@@ -19,6 +19,8 @@ from arena_interface.framing import Response
 from arena_interface.protocol import (
     MANIFEST_BIN_INDEX,
     MANIFEST_TXT_INDEX,
+    AnalogCalMethod,
+    AnalogCalPoint,
     AoMode,
     ArenaState,
     Capability,
@@ -1843,6 +1845,240 @@ def test_analog_calibration_record() -> None:
         ctrl.analog_calibrated = (False, False)
         none = m.decode_analog_cal(ok(link, m.get_analog_cal()))
         assert none.source == 0 and not any(ch.valid for ch in none.channels)
+
+
+def _calibration_controller() -> FakeController:
+    plain = FakeController()
+    return FakeController(
+        capabilities=plain.capabilities | Capability.AI_CAL,
+        features=plain.features | Feature.AI_CAL_SHORT_SPAN,
+    )
+
+
+def _sample(link: Transport, ctrl: FakeController, point: int, volts: int) -> bytes:
+    """Put a voltage on Analog In 1 and take it as a calibration point."""
+    ctrl.analog_in = (volts, 0)
+    return ok(link, m.sample_analog_cal(1, point, volts))
+
+
+def test_set_analog_calibration() -> None:
+    ctrl = _calibration_controller()
+    ctrl.analog_calibrated = (False, False)
+    with Transport(FakePort(ctrl)) as link:
+        a = m.decode_analog_cal_sample(_sample(link, ctrl, AnalogCalPoint.A, -4500))
+        assert (a.channel, a.point, a.conversions) == (1, AnalogCalPoint.A, 1024)
+        assert a.minimum <= a.mean <= a.maximum <= a.minimum + 1
+        assert a.mean == pytest.approx(2068.2 - 4500 * 4095 / 19800, abs=0.1)
+        # Held, not stored: nothing reads as calibrated yet.
+        record = m.decode_analog_cal(ok(link, m.get_analog_cal()))
+        assert record.source == 0 and not record.sd_copy_written
+        first = record.channels[0]
+        assert first.held_a and not first.held_b and not first.valid
+        assert not m.decode_analog_in(ok(link, m.get_analog_in())).calibrated1
+        refused = raw(link, m.commit_analog_cal(1).frame)
+        assert (refused.status, refused.payload) == (
+            1,
+            b"commit needs both points sampled (A and B)",
+        )
+        b = m.decode_analog_cal_sample(_sample(link, ctrl, AnalogCalPoint.B, 4500))
+        assert b.point is AnalogCalPoint.B and b.mean > a.mean
+        cal = m.decode_analog_cal(
+            ok(link, m.commit_analog_cal(1, unix_time=1798675200))
+        )
+        first, second = cal.channels
+        assert first.method == AnalogCalMethod.DRIVEN
+        assert (first.raw_a, first.mv_a) == (a.mean, -4500)
+        assert (first.raw_b, first.mv_b) == (b.mean, 4500)
+        assert first.unix_time == 1798675200
+        assert not first.held_a and not first.held_b and not second.valid
+        assert cal.source == 1 and cal.sd_copy_written
+        ain = m.decode_analog_in(ok(link, m.get_analog_in()))
+        assert (ain.calibrated1, ain.calibrated2) == (True, False)
+        # The reply of a commit is the record GET_ANALOG_CAL gives.
+        assert m.decode_analog_cal(ok(link, m.get_analog_cal())) == cal
+        # The deadband is stored by itself, for an input without points too.
+        band = m.decode_analog_cal(ok(link, m.set_analog_deadband(2, 150)))
+        assert band.channels[1].deadband_mv == 150 and not band.channels[1].valid
+        assert band.channels[0] == first
+        # A held point is forgotten by a discard; the stored points stay.
+        _sample(link, ctrl, AnalogCalPoint.A, -4000)
+        assert m.decode_analog_cal(ok(link, m.get_analog_cal())).channels[0].held_a
+        kept = m.decode_analog_cal(ok(link, m.discard_analog_cal(1)))
+        assert kept.channels[0] == first
+        # A restart forgets the held points and keeps the record.
+        _sample(link, ctrl, AnalogCalPoint.B, 4000)
+        ok(link, m.system_reset())
+    with Transport(FakePort(ctrl)) as link:
+        # The copy on the SD card is unknown until the next save.
+        started = m.decode_analog_cal(ok(link, m.get_analog_cal()))
+        assert band.sd_copy_written and not started.sd_copy_written
+        assert replace(started, sd_copy_written=True) == band
+        # Erasing the points leaves the deadband.
+        ok(link, m.set_analog_deadband(1, 30))
+        _sample(link, ctrl, AnalogCalPoint.A, 0)
+        erased = m.decode_analog_cal(ok(link, m.clear_analog_cal(1))).channels[0]
+        assert not erased.valid and not erased.held_a
+        assert (erased.raw_a, erased.mv_b, erased.unix_time) == (0, 0, 0)
+        assert erased.deadband_mv == 30
+        assert not m.decode_analog_in(ok(link, m.get_analog_in())).calibrated1
+
+
+def test_analog_calibration_without_a_card() -> None:
+    """The record is stored in the controller; the card holds a copy only."""
+    ctrl = _calibration_controller()
+    ctrl.sd_card = False
+    with Transport(FakePort(ctrl)) as link:
+        band = m.decode_analog_cal(ok(link, m.set_analog_deadband(1, 40)))
+        assert band.source == 1 and not band.sd_copy_written
+        assert band.channels[0].deadband_mv == 40
+        ctrl.sd_card = True
+        saved = m.decode_analog_cal(ok(link, m.set_analog_deadband(1, 41)))
+        assert saved.source == 1 and saved.sd_copy_written
+
+
+def test_analog_calibration_pair_checks() -> None:
+    ctrl = _calibration_controller()
+    with Transport(FakePort(ctrl)) as link:
+        stored = ok(link, m.get_analog_cal())
+
+        def refused(request: m.Request) -> bytes:
+            reply = raw(link, request.frame)
+            assert reply.status == 1
+            return reply.payload
+
+        def held() -> tuple[bool, bool]:
+            first = m.decode_analog_cal(ok(link, m.get_analog_cal())).channels[0]
+            return first.held_a, first.held_b
+
+        # 4 V apart: too close for a driven source, enough for Analog Out.
+        _sample(link, ctrl, AnalogCalPoint.A, 500)
+        _sample(link, ctrl, AnalogCalPoint.B, 4500)
+        assert refused(m.commit_analog_cal(1)) == (
+            b"points too close: need at least 8 V between them"
+        )
+        assert held() == (True, True)  # a refused commit keeps the points
+        _sample(link, ctrl, AnalogCalPoint.B, 3400)
+        for method in (AnalogCalMethod.AO_METER, AnalogCalMethod.AO_COMMANDED):
+            assert refused(m.commit_analog_cal(1, unix_time=0, method=method)) == (
+                b"points too close: need at least 3 V between them"
+            )
+        # A voltage typed 10 % wrong: the gain is off for every method.
+        _sample(link, ctrl, AnalogCalPoint.A, -4500)
+        ctrl.analog_in = (4500, 0)
+        ok(link, m.sample_analog_cal(1, AnalogCalPoint.B, 5400))
+        assert refused(m.commit_analog_cal(1)).startswith(
+            b"gain off nominal by more than 3 %"
+        )
+        assert refused(
+            m.commit_analog_cal(1, unix_time=0, method=AnalogCalMethod.AO_COMMANDED)
+        ).startswith(b"gain off nominal by more than 5 %")
+        # Within 5 % and not within 3 %: taken from Analog Out's set value only.
+        ctrl.analog_in = (500, 0)
+        ok(link, m.sample_analog_cal(1, AnalogCalPoint.A, 500))
+        ctrl.analog_in = (4500, 0)
+        ok(link, m.sample_analog_cal(1, AnalogCalPoint.B, 4660))
+        assert refused(
+            m.commit_analog_cal(1, unix_time=0, method=AnalogCalMethod.AO_METER)
+        ).startswith(b"gain off nominal by more than 3 %")
+        # Both voltages typed 0.5 V high: the zero is off.
+        ctrl.analog_in = (-4500, 0)
+        ok(link, m.sample_analog_cal(1, AnalogCalPoint.A, -4000))
+        ctrl.analog_in = (4500, 0)
+        ok(link, m.sample_analog_cal(1, AnalogCalPoint.B, 5000))
+        assert refused(m.commit_analog_cal(1)) == (
+            b"zero off nominal by more than 300 mV: voltage mistyped or board fault"
+        )
+        # The source was not changed between the points.
+        ok(link, m.sample_analog_cal(1, AnalogCalPoint.A, -4500))
+        assert refused(m.commit_analog_cal(1)) == b"both points read the same counts"
+        # An input at an end of the converter's range: the point is dropped.
+        assert held() == (True, True)
+        ctrl.analog_in = (9800, 0)
+        assert refused(m.sample_analog_cal(1, AnalogCalPoint.B, 9800)).startswith(
+            b"input clipped (min 4094 max 4095 counts)"
+        )
+        assert held() == (True, False)
+        ctrl.analog_in = (-10000, 0)
+        assert b"input clipped (min 0 max 1 counts)" in refused(
+            m.sample_analog_cal(1, AnalogCalPoint.A, -10000)
+        )
+        assert held() == (False, False)
+        # Nothing was stored by any of this.
+        assert ok(link, m.get_analog_cal()) == stored
+        # The points of the simulation's own record pass with their method.
+        _sample(link, ctrl, AnalogCalPoint.A, 0)
+        _sample(link, ctrl, AnalogCalPoint.B, 5000)
+        cal = m.decode_analog_cal(
+            ok(
+                link,
+                m.commit_analog_cal(1, unix_time=7, method=AnalogCalMethod.AO_METER),
+            )
+        )
+        assert cal.channels[0].method == AnalogCalMethod.AO_METER
+        assert cal.channels[0].unix_time == 7 and cal.channels[1].method == 3
+
+
+def test_analog_calibration_refusals() -> None:
+    ctrl = _calibration_controller()
+    ctrl.analog_calibrated = (True, True)
+    with Transport(FakePort(ctrl)) as link:
+        stored = ok(link, m.get_analog_cal())
+        for frame, text in (
+            (bytes([0x02, 0xA6, 1]), b"Expected [len A6 ch action args]"),
+            (bytes([0x03, 0xA6, 3, 4]), b"ch must be 1 or 2"),
+            (bytes([0x03, 0xA6, 0, 4]), b"ch must be 1 or 2"),
+            (
+                bytes([0x03, 0xA6, 1, 0]),
+                b"sample needs the applied voltage [mv_lo mv_hi]",
+            ),
+            (bytes([0x04, 0xA6, 1, 2, 20]), b"deadband needs [mv_lo mv_hi]"),
+            (bytes([0x05, 0xA6, 1, 2, 0xD1, 0x07]), b"deadband must be 0..2000 mV"),
+            (
+                bytes([0x05, 0xA6, 1, 3, 0, 0]),
+                b"commit takes nothing, [time u32] or [time u32, method]",
+            ),
+            (
+                bytes([0x08, 0xA6, 1, 3, 0, 0, 0, 0, 4]),
+                b"method must be 1 (driven), 2 (Analog Out, meter) "
+                b"or 3 (Analog Out, commanded)",
+            ),
+            (
+                bytes([0x03, 0xA6, 1, 9]),
+                b"action: 0/1 sample A/B, 2 deadband, 3 commit, 4 discard, 0xFF clear",
+            ),
+        ):
+            reply = raw(link, frame)
+            assert (reply.status, reply.payload) == (1, text), frame.hex()
+        # A commit without a time is taken (the library always sends one).
+        _sample(link, ctrl, AnalogCalPoint.A, -4500)
+        _sample(link, ctrl, AnalogCalPoint.B, 4500)
+        undated = m.decode_analog_cal(raw(link, bytes([0x03, 0xA6, 1, 3])).payload)
+        assert undated.channels[0].method == 1 and undated.channels[0].unix_time == 0
+        ctrl.analog_calibrated = (True, True)
+        # Not while a display runs: the calibration reads the loop's input.
+        ok(link, m.all_on())
+        for request in (
+            m.sample_analog_cal(1, AnalogCalPoint.A, 0),
+            m.set_analog_deadband(1, 20),
+            m.commit_analog_cal(1),
+            m.discard_analog_cal(1),
+            m.clear_analog_cal(1),
+        ):
+            reply = raw(link, request.frame)
+            assert reply.status == ErrorCode.DISPLAY_ACTIVE
+            assert reply.payload == b"Stop display before analog calibration"
+        ok(link, m.all_off())
+        assert ok(link, m.get_analog_cal()) == stored
+    # A build without the method byte takes every commit as a driven one.
+    plain = FakeController()
+    old = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    with Transport(FakePort(old)) as link:
+        _sample(link, old, AnalogCalPoint.A, 500)
+        _sample(link, old, AnalogCalPoint.B, 4500)
+        reply = raw(link, bytes([0x08, 0xA6, 1, 3, 0, 0, 0, 0, 3]))
+        assert reply.payload == b"points too close: need at least 8 V between them"
+    with Transport(FakePort(plain)) as link:  # a build without the commands
+        assert raw(link, bytes([0x03, 0xA6, 1, 4])).status == ErrorCode.UNKNOWN_CMD
 
 
 def test_analog_counts() -> None:

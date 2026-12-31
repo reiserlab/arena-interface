@@ -34,6 +34,7 @@ from .messages import (
     ActiveRows,
     AnalogCal,
     AnalogCalChannel,
+    AnalogCalSample,
     AnalogInConfig,
     AnalogInputs,
     AnalogOutStatus,
@@ -76,6 +77,8 @@ from .messages import (
 from .pattern import Pattern
 from .playback import LatePolicy, Pacer, Playback, PlaybackReport, Tick
 from .protocol import (
+    AnalogCalMethod,
+    AnalogCalPoint,
     AoLutMode,
     AoMode,
     ArenaState,
@@ -122,6 +125,9 @@ __all__ = [
     "AnalogInConfig",
     "AnalogLogSample",
     "AnalogCalChannel",
+    "AnalogCalMethod",
+    "AnalogCalPoint",
+    "AnalogCalSample",
     "AnalogInputs",
     "AnalogOutStatus",
     "AnalogRaw",
