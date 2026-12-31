@@ -1,11 +1,15 @@
 import dataclasses
 import datetime
+import inspect
+import json
+import random
 import struct
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
-from arena_interface import CommandError, ProtocolError, testing
+from arena_interface import CommandError, ProtocolError, telemetry, testing
 from arena_interface import messages as m
 from arena_interface.framing import MAX_BINARY_PARAMS, Response
 from arena_interface.protocol import (
@@ -439,10 +443,11 @@ def test_decode_analog_in_signed() -> None:
     assert m.decode_analog_in(payload) == m.AnalogInputs(
         -9876, 1234, calibrated1=True, calibrated2=True, bits12=True, at_end2=True
     )
-    # Firmware older than the flags byte: the readings alone, no flag set.
-    assert m.decode_analog_in(payload[:4]) == m.AnalogInputs(-9876, 1234)
-    with pytest.raises(ProtocolError):
-        m.decode_analog_in(payload[:3])
+    # Without the flags byte (older firmware, or a reply that was cut) nothing
+    # says whether a reading is calibrated: not read.
+    for length in range(5):
+        with pytest.raises(ProtocolError, match="analog inputs"):
+            m.decode_analog_in(payload[:length])
 
 
 def test_analog_in_config_requests() -> None:
@@ -553,12 +558,35 @@ def test_decode_controller_info() -> None:
 def test_decode_controller_info_without_mac() -> None:
     info = m.decode_controller_info(bytes([1, 0x01]))
     assert info.mac is None
-    assert info.features == Feature(0)
+    assert info.features == Feature(0) and info.feature_bytes is None
 
 
 def test_decode_controller_info_without_feature_list() -> None:
     info = m.decode_controller_info(bytes([1, 0xA3, 4, 0xE9, 0xE5, 0x12, 0x34, 0x56]))
-    assert info.features == Feature(0)
+    assert info.features == Feature(0) and info.feature_bytes is None
+
+
+def test_controller_info_tells_no_feature_list_from_an_empty_one() -> None:
+    """Three replies with no feature: no list, a list of no bytes, zero bits."""
+    head = bytes([1, 0xE3]) + bytes(6)
+    none = m.decode_controller_info(head)
+    empty = m.decode_controller_info(head + bytes([0]))
+    zero = m.decode_controller_info(head + bytes([4, 0, 0, 0, 0]))
+    assert none.features == empty.features == zero.features == Feature(0)
+    assert (none.feature_bytes, empty.feature_bytes, zero.feature_bytes) == (
+        None,
+        0,
+        4,
+    )
+    # Read from the payload, which is not compared: the three read the same.
+    assert none == empty == zero
+    for info in (none, empty, zero):
+        assert not m.meets(Feature.RANGE, info)
+    # A record made by hand, as before this property: the fifth value is the
+    # payload, and without one nothing is said about a list.
+    by_hand = m.ControllerInfo(1, Capability(0xE3), None, Feature(0), head + b"\x02")
+    assert (by_hand.raw, by_hand.feature_bytes) == (head + b"\x02", 2)
+    assert m.ControllerInfo(1, Capability(0xE3), None).feature_bytes is None
 
 
 def test_decode_controller_info_features() -> None:
@@ -645,6 +673,54 @@ def test_decode_firmware_version() -> None:
     assert FirmwareFlag.DIO34 not in v.flags
     v2 = m.decode_firmware_version(bytes([2, 2, 10, 0xA4]) + payload[4:])
     assert v2.version == 2 and FirmwareFlag.DIO34 in v2.flags
+
+
+@pytest.mark.parametrize(
+    ("field", "text"),
+    [
+        (b"main".ljust(24), "main"),
+        (b"main".ljust(24, b"\0"), "main"),
+        (b"main\0junk".ljust(24), "main"),  # a zero byte ends the text
+        (b"ma\x07in\r\n\x1b[0m".ljust(24), "ma?in???[0m"),  # no control characters
+        (b"ma\xffin\x7f\x80".ljust(24), "ma?in??"),  # nothing above 0x7E
+        (b"  feat/a b ".ljust(24), "feat/a b"),
+        (b"\0" * 24, ""),
+        (b"\xff" * 24, "?" * 24),
+    ],
+)
+def test_text_fields_are_printing_ascii(field: bytes, text: str) -> None:
+    """Version texts go into reports and records: no control characters."""
+    payload = bytes([2, 2, 10, 0]) + b"06a6f25 " + b"2026-09-12" + field
+    version = m.decode_firmware_version(payload)
+    assert version.branch == text
+    assert (version.git_sha, version.build_date) == ("06a6f25", "2026-09-12")
+    assert str(version).isprintable()
+    # What was left out can still be seen: the record keeps the bytes.
+    assert version.raw == payload and "raw" not in repr(version)
+
+
+def test_firmware_image_texts_end_at_a_zero_byte() -> None:
+    payload = b"G6PF\0\x01\x02\x03" + b"1.2.3\0\xffold-text\0" + bytes(8)
+    image = m.decode_firmware_info(payload)
+    assert (image.magic, image.version) == ("G6PF", "1.2.3")
+    assert image.raw == payload
+    assert image == m.FirmwareImageInfo("G6PF", "1.2.3", 0, 0)
+
+
+def test_a_damaged_text_does_not_read_as_a_clean_one() -> None:
+    """A byte that is no text leaves a mark: the text cannot pass for another."""
+    rest = b"v1.4.2".ljust(16, b"\0") + bytes(8)
+    clean = m.decode_firmware_info(b"G6PANFW\0" + rest)
+    damaged = m.decode_firmware_info(b"G6P\xffANFW" + rest)
+    assert (clean.magic, damaged.magic) == ("G6PANFW", "G6P?ANFW")
+    assert clean != damaged
+    head = bytes([2, 2, 10, 0])
+    tail = b"2026-09-12" + b"main".ljust(24)
+    good = m.decode_firmware_version(head + b"06a6f25 " + tail)
+    bad = m.decode_firmware_version(head + b"06a\x006f25" + tail)
+    worse = m.decode_firmware_version(head + b"06a\xff6f25" + tail)
+    assert (good.git_sha, bad.git_sha, worse.git_sha) == ("06a6f25", "06a", "06a?6f25")
+    assert len({good, bad, worse}) == 3
 
 
 def test_new_identity_requests() -> None:
@@ -1090,18 +1166,54 @@ def test_decode_crash_report() -> None:
         1_700_000_000,
         0xABCD,
     )
+    assert len(words) == 44 and m.CRASH_REPORT_SIZE == 128
     report = m.decode_crash_report(words + bytes(128 - len(words)))
     assert report.present
     assert report.fault_name == "HardFault"
     assert report.return_address == 0x60001234
     assert report.temperature_c == pytest.approx(41.5)
+    assert (report.time, report.crc) == (1_700_000_000, 0xABCD)
     assert len(report.raw) == 128
+    # The firmware sends 128 bytes; less is a reply that was cut, also when
+    # the fault record at its head is whole.
+    for length in (0, 40, 43, 44, 127):
+        with pytest.raises(ProtocolError, match="crash report"):
+            m.decode_crash_report(report.raw[:length])
+    assert m.decode_crash_report(report.raw + b"\x01") == dataclasses.replace(
+        report, raw=report.raw + b"\x01"
+    )
 
 
 def test_decode_crash_report_empty() -> None:
     report = m.decode_crash_report(bytes(128))
     assert not report.present
     assert report.fault_name is None
+
+
+def test_crash_fault_names() -> None:
+    assert [m.crash_fault_name(n) for n in range(8)] == [
+        None,
+        "exception_1",
+        "exception_2",
+        "HardFault",
+        "MemManage",
+        "BusFault",
+        "UsageFault",
+        "exception_7",
+    ]
+    # The record names its fault only when one is recorded; the number can be
+    # named whatever the record's length word says.
+    record = struct.pack("<8IfII", 0, 7, 0, 0, 0, 0, 0, 0, 0.0, 0, 0) + bytes(84)
+    report = m.decode_crash_report(record)
+    assert not report.present and report.fault_name is None
+    assert m.crash_fault_name(report.ipsr) == "exception_7"
+    whole = m.decode_crash_report(struct.pack("<I", 11) + record[4:])
+    assert whole.present and whole.fault_name == "exception_7"
+    # A record made by hand, as before the check word was a field.
+    by_hand = m.CrashReport(bytes(128), 11, 3, 0, 0, 0, 0, 0, 0, 0.0, 0)
+    assert by_hand.crc is None and by_hand.fault_name == "HardFault"
+    decoded = m.decode_crash_report(struct.pack("<II", 11, 3) + bytes(120))
+    assert decoded.crc == 0 and dataclasses.replace(by_hand, raw=decoded.raw) == decoded
 
 
 def test_decode_sd_info() -> None:
@@ -2271,16 +2383,16 @@ def test_records_keep_their_bytes_and_do_not_compare_them() -> None:
         (m.get_dio34(), m.decode_dio34),
         (m.get_sd_info(), m.decode_sd_info),
         (m.get_health(), m.decode_health),
+        (m.get_firmware_version(), m.decode_firmware_version),
     ]:
         data = payload(request)
         record = decode(data)
         assert record.raw == data and data, request.opcode.name
-    # Whether a feature list came, and how long: the payload says.
-    none = m.decode_controller_info(bytes([1, 0xE3]) + bytes(6))
-    empty = m.decode_controller_info(bytes([1, 0xE3]) + bytes(6) + bytes([0]))
-    assert none.features == empty.features and none == empty
-    assert (len(none.raw), len(empty.raw)) == (8, 9)
-    assert "raw" not in repr(none)
+    # The bytes are not compared: two replies that read the same are equal.
+    short = m.decode_controller_info(bytes([1, 0xE3]) + bytes(6) + bytes([1, 3]))
+    long = m.decode_controller_info(bytes([1, 0xE3]) + bytes(6) + bytes([1, 3, 9]))
+    assert short == long and short.raw != long.raw
+    assert "raw" not in repr(short)
 
 
 def test_operating_modes_table_is_what_the_simulated_controller_sets() -> None:
@@ -2296,3 +2408,133 @@ def test_operating_modes_table_is_what_the_simulated_controller_sets() -> None:
             status.tick_source,
             status.dark_on_error,
         )
+
+
+# -- every decoder, any reply -------------------------------------------------
+
+
+def _decoders() -> list[Callable[[bytes], object]]:
+    found = [
+        fn
+        for name, fn in sorted(vars(m).items())
+        if name.startswith("decode_") and inspect.isfunction(fn)
+    ]
+    return [*found, telemetry.decode_telemetry_block]
+
+
+def _simulated_replies(ctrl: testing.FakeController) -> dict[str, bytes]:
+    """The payload of every read without arguments that ``ctrl`` answers."""
+    replies = {}
+    for name, build in sorted(vars(m).items()):
+        if not name.startswith("get_") or not inspect.isfunction(build):
+            continue
+        parameters = inspect.signature(build).parameters.values()
+        if any(p.default is p.empty for p in parameters):
+            continue
+        request = build()
+        if request.exchange is not m.Exchange.COMMAND:
+            continue
+        reply = ctrl.feed(request.frame)
+        if len(reply) >= 3 and reply[1] == 0 and reply[0] == len(reply) - 1:
+            replies[name] = bytes(reply[3:])
+    return replies
+
+
+def _shared_replies() -> list[bytes]:
+    """The reply payloads of the vectors shared with the JavaScript tools."""
+    path = Path(__file__).parent / "data" / "wire_vectors.json"
+    vectors = json.loads(path.read_text())
+    return [
+        bytes.fromhex(exchange["reply"])[3:]
+        for group in vectors["groups"]
+        for exchange in group["exchanges"]
+    ]
+
+
+def test_a_decoder_raises_protocol_error_and_nothing_else() -> None:
+    """Whatever bytes a decoder is given, it reads them or raises ProtocolError.
+
+    A program that reads replies with these decoders (the lab's bring-up test)
+    relies on it: any other exception would be a fault of the library, not of
+    the reply. The bytes are replies of two simulated controllers (the default
+    one, and one with every capability, flag and feature) and of the vectors
+    shared with the JavaScript tools, cut at every length, with a byte changed
+    and with bytes added, given to every decoder (also to the ones they are
+    not for), and runs of zeros, of 0xFF and of random bytes.
+
+    This is about the kind of exception only: what a decoder reads from a
+    reply is checked by the tests of each decoder.
+    """
+    everything = testing.FakeController(
+        capabilities=~Capability(0),
+        firmware_flags=~FirmwareFlag(0),
+        features=~Feature(0),
+    )
+    simulated = _simulated_replies(everything)
+    # The reads this test is known to cover; one that stops being answered
+    # (a gate that moved, a renamed request) must not go unnoticed.
+    assert set(simulated) >= {
+        "get_active_rows",
+        "get_analog_cal",
+        "get_analog_in",
+        "get_analog_in_config",
+        "get_analog_in_raw",
+        "get_analog_samples",
+        "get_ao_voltage",
+        "get_controller_info",
+        "get_crash_report",
+        "get_digital_out",
+        "get_dio34",
+        "get_dio34_pwm",
+        "get_dio_role",
+        "get_firmware_version",
+        "get_frame_position",
+        "get_health",
+        "get_i2c_scan",
+        "get_metronome",
+        "get_operating_mode",
+        "get_panel_identity",
+        "get_panel_inventory",
+        "get_panel_reply_stats",
+        "get_panel_tail",
+        "get_power_input",
+        "get_sd_info",
+        "get_telemetry_block",
+    }
+    shared = _shared_replies()
+    assert len(shared) >= 30
+    replies = [
+        *simulated.values(),
+        *_simulated_replies(testing.FakeController()).values(),
+        *shared,
+        # No simulated controller answers this one without an upload.
+        b"G6PANEL\0" + b"v1.4.2".ljust(16, b"\0") + bytes(8),
+    ]
+    rng = random.Random(391)
+    cases = set()
+    for payload in replies:
+        cases.update(payload[:n] for n in range(len(payload) + 1))
+        cases.update({payload + b"\0", payload + b"\xff" * 7})
+        for _ in range(40 if payload else 0):
+            changed = bytearray(payload)
+            changed[rng.randrange(len(changed))] = rng.choice(
+                [0, 1, 2, 3, 0x7F, 0x80, 0xFF, rng.randrange(256)]
+            )
+            cases.add(bytes(changed))
+    for n in range(140):
+        cases.update({bytes(n), b"\xff" * n, rng.randbytes(n)})
+    decoders = _decoders()
+    assert len(decoders) >= 44
+    # Some simulated replies hold a time, so the cases differ a little from
+    # run to run: a failure names its bytes.
+    ordered = sorted(cases)
+    failed = {}
+    for decode in decoders:
+        for case in ordered:
+            try:
+                decode(case)
+            except ProtocolError:
+                pass
+            except Exception as exc:
+                failed.setdefault(decode.__name__, f"{exc!r} for {case.hex()}")
+    assert not failed

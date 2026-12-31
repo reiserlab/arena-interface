@@ -454,6 +454,9 @@ def _crash_report(payload: bytes, js: Js) -> None:
         js["hfsr"],
     )
     assert (report.mmfar, report.bfar) == (js["mmfar"], js["bfar"])
+    assert (report.crc, report.present) == (js["crc"], js["present"])
+    # The JavaScript names the number whatever the record's length word says.
+    assert m.crash_fault_name(report.ipsr) == js["faultName"]
     assert (report.return_address, report.xpsr) == (js["retAddr"], js["xpsr"])
     assert report.raw.hex() == js["rawHex"]
 

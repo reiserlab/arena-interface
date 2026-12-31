@@ -79,6 +79,7 @@ from .messages import (
     SdInfo,
     WatchdogStatus,
     WatchdogTimer,
+    crash_fault_name,
 )
 from .pattern import Pattern
 from .playback import LatePolicy, Pacer, Playback, PlaybackReport, Tick
@@ -181,6 +182,7 @@ __all__ = [
     "PanelCheck",
     "OperatingMode",
     "OPERATING_MODES",
+    "crash_fault_name",
     "OperatingModeSettings",
     "OperatingModeStatus",
     "PanelDisplayMode",

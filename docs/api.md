@@ -132,6 +132,7 @@ write `record.raw.hex()` where the result goes to JSON.
         - HealthOp
         - IsrId
         - CrashReport
+        - crash_fault_name
         - SdInfo
         - FirmwareImageInfo
 

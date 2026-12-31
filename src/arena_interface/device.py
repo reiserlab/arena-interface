@@ -807,7 +807,8 @@ class Device:
             # The controller closed the pattern when the rows changed. (Its
             # GET_FRAME_POSITION still gives the frame count of that
             # pattern, so the count is set here, not asked for.)
-            self.firmware = replace(self.firmware, rows=active.rows)
+            # No longer the reply as it came, so it does not keep its bytes.
+            self.firmware = replace(self.firmware, rows=active.rows, raw=b"")
             self._frame_count = 0
 
     def set_active_rows(self, rows: int) -> ActiveRows:

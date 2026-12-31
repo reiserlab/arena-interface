@@ -1856,7 +1856,17 @@ class _Cursor:
         return out
 
     def text(self, n: int) -> str:
-        return self.raw(n).decode("ascii", errors="replace").rstrip(" \0")
+        """A fixed-width text field as printing ASCII, up to a zero byte.
+
+        The firmware pads such a field with spaces. The text goes into
+        reports and records, so a zero byte ends it, and a control character
+        or a byte above 0x7E reads ``?``: such a reply is damaged (or the
+        text is not ASCII), and a text that lost the byte without a mark
+        could pass for another, valid one. The record keeps the bytes as
+        they came in its ``raw``.
+        """
+        field = self.raw(n).split(b"\0", 1)[0]
+        return "".join(chr(b) if 0x20 <= b < 0x7F else "?" for b in field).strip(" ")
 
 
 # -- simple decoders ---------------------------------------------------------
@@ -2179,15 +2189,17 @@ class AnalogInputs:
 
 
 def decode_analog_in(payload: bytes) -> AnalogInputs:
-    """Decode a GET_ANALOG_IN reply: two readings and a flags byte.
+    """Decode a GET_ANALOG_IN reply: two readings and a flags byte (5 bytes).
 
-    Firmware older than the flags byte sends the readings alone: all flags
-    are then False, which is what such firmware does (10 bits, no
-    calibration).
+    Raises:
+        ProtocolError: The reply is too short. That includes the 4-byte
+            reply of firmware older than the flags byte: without the byte
+            nothing says whether a reading is calibrated or at an end of
+            the range.
     """
     c = _Cursor(payload, "analog inputs")
     ain1, ain2 = c.i16(), c.i16()
-    flags = c.u8() if c.remaining else 0
+    flags = c.u8()
     return AnalogInputs(
         ain1_mv=ain1,
         ain2_mv=ain2,
@@ -2790,6 +2802,18 @@ class ControllerInfo:
     features: Feature = Feature(0)
     raw: bytes = field(default=b"", repr=False, compare=False)
 
+    @property
+    def feature_bytes(self) -> int | None:
+        """The length byte of the feature list in ``raw``.
+
+        None when the reply has no list (firmware older than the list), 0
+        for a list of no bytes. ``features`` is empty in both cases, as it is
+        for a list whose bits are all zero; this tells the three apart. It is
+        read from ``raw``: None also for a record made without the payload,
+        and, like ``raw``, no part of a comparison.
+        """
+        return self.raw[8] if len(self.raw) > 8 else None
+
 
 def decode_controller_info(payload: bytes) -> ControllerInfo:
     """Decode a GET_CONTROLLER_INFO reply.
@@ -2829,6 +2853,10 @@ class FirmwareVersion:
         branch: Git branch of the build.
         version: Version of this record. Version 2 and later have
             GET_ACTIVE_ROWS.
+        raw: The payload as it came (not compared). The three texts hold
+            printing ASCII only; the bytes they were read from are here.
+            Empty in a record that is not one reply as it came: a ``Device``
+            empties it when its record follows a change of the active rows.
     """
 
     rows: int
@@ -2838,6 +2866,7 @@ class FirmwareVersion:
     build_date: str
     branch: str
     version: int = 1
+    raw: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def panel_count(self) -> int:
@@ -2866,6 +2895,7 @@ def decode_firmware_version(payload: bytes) -> FirmwareVersion:
         build_date=c.text(10),
         branch=c.text(24),
         version=version,
+        raw=bytes(payload),
     )
 
 
@@ -3152,19 +3182,26 @@ class FirmwareImageInfo:
         version: Panel firmware version string.
         crc32: CRC-32 of the image.
         size: Image size in bytes.
+        raw: The payload as it came (not compared). The two texts hold
+            printing ASCII only; the bytes they were read from are here.
     """
 
     magic: str
     version: str
     crc32: int
     size: int
+    raw: bytes = field(default=b"", repr=False, compare=False)
 
 
 def decode_firmware_info(payload: bytes) -> FirmwareImageInfo:
     """Decode a GET_FIRMWARE_INFO reply."""
     c = _Cursor(payload, "firmware image info")
     return FirmwareImageInfo(
-        magic=c.text(8), version=c.text(16), crc32=c.u32(), size=c.u32()
+        magic=c.text(8),
+        version=c.text(16),
+        crc32=c.u32(),
+        size=c.u32(),
+        raw=bytes(payload),
     )
 
 
@@ -3570,7 +3607,8 @@ class CrashReport:
     """Last CPU fault recorded by the Teensy core (GET_CRASHREPORT).
 
     Attributes:
-        raw: The full 128-byte record.
+        raw: The reply as it came (128 bytes), of which the first 44 are
+            the fault record read here.
         length: Record length word (11 words when a fault was recorded).
         ipsr: Exception number of the fault.
         cfsr: Configurable fault status register.
@@ -3581,6 +3619,9 @@ class CrashReport:
         xpsr: Program status register.
         temperature_c: CPU temperature at the fault.
         time: RTC time of the fault.
+        crc: Check word of the record (the Teensy core's own check; this
+            library does not verify it). None only in a record that was made
+            without it. Not compared by itself: it is part of ``raw``.
     """
 
     raw: bytes = field(repr=False)
@@ -3594,6 +3635,7 @@ class CrashReport:
     xpsr: int
     temperature_c: float
     time: int
+    crc: int | None = field(default=None, compare=False)
 
     @property
     def present(self) -> bool:
@@ -3602,18 +3644,50 @@ class CrashReport:
 
     @property
     def fault_name(self) -> str | None:
-        """Name of the fault type, or None if no fault is recorded."""
-        if not self.present:
-            return None
-        names = {3: "HardFault", 4: "MemManage", 5: "BusFault", 6: "UsageFault"}
-        return names.get(self.ipsr, f"exception {self.ipsr}")
+        """Name of the fault type, or None if no fault is recorded.
+
+        ``crash_fault_name(report.ipsr)`` names the number whatever the rest
+        of the record says.
+        """
+        return crash_fault_name(self.ipsr) if self.present else None
+
+
+_FAULT_NAMES = {3: "HardFault", 4: "MemManage", 5: "BusFault", 6: "UsageFault"}
+
+CRASH_REPORT_SIZE = 128
+"""Bytes of a GET_CRASHREPORT reply (the fault record is the first 44)."""
+
+
+def crash_fault_name(ipsr: int) -> str | None:
+    """Name of the CPU exception number ``ipsr`` of a crash report.
+
+    ``"HardFault"``, ``"MemManage"``, ``"BusFault"`` and ``"UsageFault"`` for
+    3 to 6, ``"exception_N"`` for another number (the spelling of the lab's
+    JavaScript tools, so a report reads the same from both), None for 0 (no
+    exception).
+    """
+    if not ipsr:
+        return None
+    return _FAULT_NAMES.get(ipsr, f"exception_{ipsr}")
 
 
 def decode_crash_report(payload: bytes) -> CrashReport:
-    """Decode a GET_CRASHREPORT reply."""
+    """Decode a GET_CRASHREPORT reply (128 bytes; the fault record is 44).
+
+    Raises:
+        ProtocolError: The reply is shorter than the 128 bytes the firmware
+            sends: a reply that was cut, also when the fault record itself
+            is whole.
+    """
     c = _Cursor(payload, "crash report")
+    if len(payload) < CRASH_REPORT_SIZE:
+        raise ProtocolError(
+            f"crash report: payload too short ({len(payload)} bytes, the reply "
+            f"is {CRASH_REPORT_SIZE})"
+        )
     length, ipsr, cfsr, hfsr, mmfar, bfar, ret, xpsr = (c.u32() for _ in range(8))
     temperature = float(c.take("f")[0])
+    time = c.u32()
     return CrashReport(
         raw=bytes(payload),
         length=length,
@@ -3625,7 +3699,8 @@ def decode_crash_report(payload: bytes) -> CrashReport:
         return_address=ret,
         xpsr=xpsr,
         temperature_c=temperature,
-        time=c.u32(),
+        time=time,
+        crc=c.u32(),
     )
 
 

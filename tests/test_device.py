@@ -700,11 +700,15 @@ def test_set_active_rows() -> None:
     ctrl = FakeController(rows=4, cols=10)
     with Device.open(simulate=ctrl) as dev:
         assert dev.arena_shape == (4, 10) and dev.panel_count == 40
+        assert dev.firmware is not None and dev.firmware.raw[1] == 4
         rows = dev.set_active_rows(2)
         assert (rows.rows, rows.build_rows, rows.stored) == (2, 4, True)
         # The shape this object reports follows, without a new connection.
         assert dev.arena_shape == (2, 10) and dev.panel_count == 20
         assert "2x10" in dev.firmware_version
+        # The record is no longer the reply as it came: it keeps no bytes
+        # that say four rows.
+        assert dev.firmware.rows == 2 and dev.firmware.raw == b""
         assert dev.panels.inventory().present == ()  # scan again
         dev.all_on()
         with pytest.raises(CommandError, match="Stop display") as running:

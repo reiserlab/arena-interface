@@ -737,10 +737,11 @@ Firmware and JS disagree in the places below. The library follows the firmware.
 |---|---|---|---|
 | SET_AO_LUT (0xA2), SET_PATTERN_ID (0x03), PSRAM (0x3A) | Implemented | Not encoded | Implement. |
 | GET_AO_VOLTAGE meaning | DAC hardware readback (quantized) | "last commanded level" | Document as readback. |
-| GET_ANALOG_IN length | 5 bytes (4 before the flags byte) | Optional 5th flags byte | Decode the flags; a 4-byte reply has none set. |
+| GET_ANALOG_IN length | 5 bytes (4 before the flags byte) | Optional 5th flags byte | Decode the flags; a 4-byte reply is not read (`ProtocolError`). |
 | GET_PATTERN_INFO byte 11 | The stored brightness range (a duty in an old file) | `stretch` / `dutyCycle` | Name it `stored_byte`; `brightness_range` is None for an old file. |
 | GET_HEALTH size/version | ver 5, 114 bytes (code); header comment still says ver 1 / 66 B | Decodes 55 B base + tails up to v5 | Decode by length like the JS, documenting v5. |
 | GET_CRASHREPORT gate | flags bit 3 | One comment says bit 2, another bit 3 | Bit 3. |
+| GET_CONTROLLER_INFO without a feature list, or with a list of no bytes | Sends 4 feature bytes | `featureBits` null | `features` empty and `feature_bytes` None or 0: `Feature.X in info.features` needs no check for None. |
 | SET_SD_DIAG gate | flags bit 6 | Comment says bit 5 | Bit 6. |
 | GET_TELEMETRY_BLOCK max_bytes | Capped at 178 | Default 180 | Default 178. |
 | SET_SPI_CLOCK range | Clamps to 1–30, echoes applied | Throws outside 1–30 | Validate 1–30 locally (clearer errors); return the applied value. |

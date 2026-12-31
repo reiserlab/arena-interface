@@ -62,8 +62,9 @@ Decisions that differ from upstream on purpose:
   `UnsupportedCommand` on a controller without it; there is no fallback to the duty byte.
   This is a policy, not a promise that nothing works there: an older controller still
   connects, and commands that need no feature bit are sent. On firmware without the range
-  feature `stop()` only blanks the display; the outputs stay on. Two older reply layouts
-  are still read: a 4-byte GET_ANALOG_IN reply and a GET_PATTERN_INFO reply without flags.
+  feature `stop()` only blanks the display; the outputs stay on. Older reply layouts that
+  are still read: a GET_PATTERN_INFO reply without flags, and a GET_CONTROLLER_INFO reply
+  without the MAC address or without the feature list (how an older controller is known).
 - **Nothing new is sent that a build may lack.** An opcode a build does not know lights
   the error pattern and ends a display, so every command added here names the feature bit,
   capability or flag it needs. This is about the controller: an identity sweep, a panel
@@ -94,12 +95,29 @@ Changes a caller of the upstream library will notice:
 - `decode_sd_info` raises `ProtocolError` for a record version other than 1, and
   `decode_pattern_info` for a levels code other than 1 and 2 (both used to read on; an
   unknown levels code was taken for 2 levels).
+- `decode_analog_in` raises `ProtocolError` for a reply without the flags byte (the
+  4-byte reply of older firmware used to be read with no flag set), and
+  `decode_crash_report` for a reply shorter than the 128 bytes the firmware sends (40
+  bytes used to be enough).
+- The texts of `FirmwareVersion` (`git_sha`, `build_date`, `branch`) and of
+  `FirmwareImageInfo` (`magic`, `version`) hold printing ASCII only: a zero byte ends
+  the text, and any other byte that is not printing ASCII reads `?`. Control characters
+  and what followed a zero byte used to be kept, a byte above 0x7E became U+FFFD, and
+  leading spaces stayed. The record's `raw` has the bytes.
+- `CrashReport.fault_name` spells an exception without a name `exception_7` (was
+  `exception 7`), as the lab's JavaScript tools do. `CrashReport` has a new last field
+  `crc`, and `crash_fault_name` names an exception number by itself.
+- `ControllerInfo.feature_bytes` (a property, read from `raw`): None for a reply without
+  a feature list, else the list's length byte. `features` is still empty, not None, where
+  no list came, so `Feature.X in info.features` works on every reply.
 - `Device.send_raw` and `messages.raw_request_opcode` refuse `[length, opcode]` bytes
   whose opcode is a stream frame (0x32) or an upload (0x85, 0xE0): behind a length byte
   the controller does not know these and shows the error glyph.
-- Six records have a new field `raw`, the payload as bytes (`ControllerInfo`, `SdInfo`,
-  `Dio34Status`, `AnalogCal`, `AnalogInputs`, `PatternInfo`; `PowerInputStatus` and
-  `Health` had one). It is not compared and not in the `repr`, but
+- Eight records have a new last field `raw`, the payload as bytes (`ControllerInfo`,
+  `SdInfo`, `Dio34Status`, `AnalogCal`, `AnalogInputs`, `PatternInfo`, `FirmwareVersion`,
+  `FirmwareImageInfo`; `PowerInputStatus` and `Health` had one; `Device.firmware.raw` is
+  empty once the device has followed a change of the active rows). It is not compared
+  and not in the `repr`, but
   `dataclasses.asdict` gives it, and `json.dumps` of that fails on bytes (as it did
   before for `SdInfo`, whose `cid` is bytes): turn bytes fields into text (`.hex()`).
 - With the strict link commits, new names only, and nothing changed for a `Device` but
