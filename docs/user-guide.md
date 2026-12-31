@@ -67,6 +67,13 @@ text says that another program may be using it. While this program has the
 port, the system refuses others (macOS and Linux; Windows always does).
 Auto-detection passes over a port that is in use.
 
+This has limits. A program that had the port open before this one, without
+that lock (a terminal program, a page in the browser), is not noticed and
+not shut out: close it yourself. If the system does not take the request to
+refuse others, a warning is logged (and `Transport.exclusive` is `False`);
+then only programs that ask for the same lock are kept out. A program that
+runs as root gets in on macOS and Linux.
+
 ### A port object of your own
 
 `Device.open` opens a serial port by name. To talk through something else (a
@@ -361,9 +368,17 @@ possibly late, so the sequence runs long. Either way:
   per second);
 - `play_frames(..., verify=True)` reads the controller's log afterwards and
   reports how many frame changes actually reached the panels (`displayed`,
-  to compare with `changes`) and how many were replaced unseen. The last
-  frame is shown at the next refresh after its command, so the check waits
-  for its record: a few refresh periods at most.
+  to compare with `changes`) and how many were replaced unseen. A frame
+  is shown at the next refresh after its command, and its record is written
+  then. So after the last frame the check waits for that frame's own
+  record: three refresh periods and 10 ms at most. Only records that fit
+  the run are counted, in its order; the record of a frame asked for just
+  before the run (the first frame of a pattern given with `pattern=`) is
+  not one of them. A record that comes later than the wait is not counted:
+  `displayed` is then below `changes` although the frame was shown.
+  Records that the controller's log lost (a warning is logged) are missing
+  in the same way. The check says what the controller recorded; it cannot
+  show more than that.
 
 ### How fast?
 
@@ -1002,7 +1017,7 @@ All exceptions derive from `DeviceError`.
 | `CommandError` | The controller refused a command. `.status` and `.message` say why. | Check the message; `ErrorCode.DISPLAY_ACTIVE` means stop the display first. |
 | `UnsupportedCommand` | The firmware does not advertise this feature. Nothing was sent. | Check `dev.supports(...)` first, or update the firmware. |
 | `DeviceTimeout` | No answer in time. Also a `TimeoutError`. | Retry; if it persists, reset or replug. |
-| `TransferStopped` | `stop()` in another thread ended this upload or read of the card. The Stop was sent. | Start the transfer again. |
+| `TransferStopped` | `stop()` in another thread ended this upload or read of the card. The Stop was sent (`stop_error`: what it failed with, else `None`). An upload was canceled (`cancel_error`). `unanswered` is the opcode of a command that had got no reply and may have run: after a commit (`0x8B`) the file may be in place. | Start the transfer again. |
 | `DeviceDisconnected` | The connection was lost; the device is now closed. | `dev.reconnect()`. |
 | `DeviceNotFound` | No controller found, or the port could not be opened. | See [troubleshooting](getting-started.md#troubleshooting). |
 | `ProtocolError` | The device sent malformed data. | Report it; usually a firmware mismatch. |
@@ -1073,13 +1088,25 @@ panel firmware image) holds the lock from its first command to its last,
 which can be minutes. `stop()` does not wait that long: called in another
 thread, its Stop goes out before the transfer's next command, sent by the
 thread of the transfer, and the transfer ends there with `TransferStopped`.
-An upload is canceled after the Stop, and the card is as it was. An upload
-whose commit is done still gives a new file its name. The one command that
-is on the wire is waited for: milliseconds as a rule, its whole reply time
-when the controller does not answer (up to 30 s for a block of a file).
-A `close()` in another thread sends the Stop of a `stop()` that waits
-before it closes. Other operations (a panel scan, panel programming, a
-format of the card) are waited for as before.
+An upload is canceled after the Stop, and the card is as it was, with one
+exception: a commit that was sent and got no reply may have run, and the
+file is then in place (`unanswered` on the error is the commit's opcode,
+`0x8B`). An upload whose commit is done still gives a new file its name;
+the Stop goes out right after it, before the names of the card are read
+again, and a Stop that comes while they are read ends that reading (they
+are read at the next look-up). The one command that is on the wire is waited for: milliseconds as a
+rule, its whole reply time when the controller does not answer (up to 30 s
+for a block of a file). `stop()` returns when the other thread lets go of
+the device, which a transfer does right after its Stop (and the cancel of
+an upload). A `close()` in another thread sends the Stop of a `stop()` that
+waits before it closes, also of one that comes while it blanks the arena; a
+`stop()` that comes after the port is closed raises `DeviceDisconnected`.
+Other operations (a panel scan, panel programming, a format of the card)
+are waited for as before.
+
+After a `TransferStopped` with `unanswered == 0x8B`, read the file back
+(`patterns.download`) and compare it before you upload again: the
+controller no longer remembers what the commit did.
 
 ## Logging
 

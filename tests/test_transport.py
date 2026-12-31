@@ -240,8 +240,11 @@ def test_late_reply_is_not_taken_for_the_next_reply() -> None:
 def test_the_port_is_opened_for_one_program_alone() -> None:
     """A second open of the same port is refused, and says why.
 
-    This shows pyserial's lock. The system's own refusal (``TIOCEXCL``)
-    does nothing on a pseudo terminal; it needs a real port.
+    On macOS this shows pyserial's lock: the system's own refusal
+    (``TIOCEXCL``) does nothing on a pseudo terminal there and needs a real
+    port. On Linux it acts on a pseudo terminal too, and stays while this
+    test's own descriptors are open, so the close has to give it back for
+    the last open here to work.
     """
     master, slave = os.openpty()
     try:
@@ -257,6 +260,67 @@ def test_the_port_is_opened_for_one_program_alone() -> None:
     finally:
         os.close(master)
         os.close(slave)
+
+
+class _Ioctl:
+    """Stands in for ``fcntl`` in the transport module."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[int] = []
+
+    def ioctl(self, fd: int, request: int, *args: object) -> int:
+        self.calls.append(request)
+        if self.fail:
+            raise OSError(25, "Inappropriate ioctl for device")
+        return 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo terminal")
+def test_the_systems_refusal_is_asked_for_and_given_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import termios
+
+    stand_in = _Ioctl()
+    monkeypatch.setattr(transport_module, "fcntl", stand_in)
+    master, slave = os.openpty()
+    try:
+        link = Transport.open(os.ttyname(slave))
+        assert link.exclusive and stand_in.calls == [termios.TIOCEXCL]
+        link.close()
+        assert not link.exclusive
+        assert stand_in.calls == [termios.TIOCEXCL, termios.TIOCNXCL]
+        link.close()  # a second close asks for nothing
+        assert len(stand_in.calls) == 2
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo terminal")
+def test_a_port_the_system_does_not_keep_for_one_program_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The port works; ``exclusive`` and a warning say what is missing."""
+    stand_in = _Ioctl(fail=True)
+    monkeypatch.setattr(transport_module, "fcntl", stand_in)
+    master, slave = os.openpty()
+    try:
+        with (
+            caplog.at_level(logging.WARNING, logger="arena_interface"),
+            Transport.open(os.ttyname(slave)) as link,
+        ):
+            assert link.is_open and not link.exclusive
+        assert "does not keep other programs off the port" in caplog.text
+        assert len(stand_in.calls) == 1  # nothing to give back
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_a_port_object_of_your_own_is_not_called_exclusive() -> None:
+    assert not Transport(ScriptedPort(echo_handler())).exclusive
 
 
 def test_a_port_that_does_not_exist_is_not_called_busy() -> None:

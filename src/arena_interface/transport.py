@@ -42,11 +42,12 @@ from __future__ import annotations
 import errno
 import logging
 import random
+import sys
 import threading
 import time
 from collections.abc import Callable
 from types import TracebackType
-from typing import NoReturn, Protocol
+from typing import Any, NoReturn, Protocol
 
 import serial
 
@@ -174,19 +175,44 @@ def _open_error(port_name: str, exc: BaseException) -> str:
     return text
 
 
-def _keep_others_out(port: serial.Serial, port_name: str) -> None:
+def _keep_others_out(port: serial.Serial, port_name: str) -> bool:
     """Have the system refuse every later open of the port (POSIX).
 
     pyserial's lock keeps out programs that ask for the same lock. This
     keeps out the others too, a browser or a terminal program, until the
-    port is closed. Not having it is no error.
+    port is closed. It does not end an open that another program already
+    has. Not having it is no error.
+
+    Returns:
+        True if the system now refuses later opens.
     """
     if fcntl is None or not hasattr(termios, "TIOCEXCL"):
-        return
+        return False
     try:
         fcntl.ioctl(port.fileno(), termios.TIOCEXCL)
     except (OSError, ValueError, AttributeError) as exc:
-        _log.debug("%s: the port is not held exclusively: %s", port_name, exc)
+        _log.warning(
+            "%s: the system does not keep other programs off the port (%s); "
+            "only programs that ask for pyserial's lock are refused",
+            port_name,
+            exc,
+        )
+        return False
+    return True
+
+
+def _let_others_in(port: Any, port_name: str) -> None:
+    """Undo ``_keep_others_out`` before the port is closed.
+
+    The close ends it as a rule; on Linux it stays while another descriptor
+    of the same terminal is open (a child process, a pseudo terminal).
+    """
+    if fcntl is None or not hasattr(termios, "TIOCNXCL"):
+        return
+    try:
+        fcntl.ioctl(port.fileno(), termios.TIOCNXCL)
+    except (OSError, ValueError, AttributeError) as exc:
+        _log.debug("%s: TIOCNXCL failed: %s", port_name, exc)
 
 
 def _hex(data: bytes) -> str:
@@ -231,6 +257,7 @@ class Transport:
         # A new connection: old replies may still come. The port is read
         # until it is quiet before the first command.
         self._settle = True
+        self._exclusive = False  # see exclusive
         self._lock = threading.Lock()
         # The number of the request sent last. The first number is drawn, so
         # that a reply still owed to the program that had the port before
@@ -264,7 +291,10 @@ class Transport:
         would mix with this one's. A port that another program holds is
         refused, and while this one holds it the system refuses others
         (macOS and Linux: a program that runs as root still gets in;
-        Windows opens a port for one program anyway).
+        Windows opens a port for one program anyway). ``exclusive`` says
+        whether the system took that request. A program that had the port
+        open before this one, without pyserial's lock, is not noticed and
+        not shut out: close it yourself.
 
         Raises:
             DeviceNotFound: If the port does not exist or cannot be opened,
@@ -280,10 +310,22 @@ class Transport:
             )
         except (serial.SerialException, OSError, ValueError) as exc:
             raise DeviceNotFound(_open_error(port_name, exc)) from exc
-        _keep_others_out(port, port_name)
-        return cls(port, name=port_name, trace=trace)
+        link = cls(port, name=port_name, trace=trace)
+        link._exclusive = sys.platform == "win32" or _keep_others_out(port, port_name)
+        return link
 
     # -- lifecycle --------------------------------------------------------
+
+    @property
+    def exclusive(self) -> bool:
+        """True if the system refuses other programs' later opens of the port.
+
+        So after ``Transport.open`` on macOS and Linux when the system took
+        the request, and on Windows, until the port is closed. False for a
+        port object of your own, and when only pyserial's lock keeps others
+        out. It says nothing about a program that had the port open before.
+        """
+        return self._exclusive
 
     @property
     def is_open(self) -> bool:
@@ -294,6 +336,9 @@ class Transport:
         """Close the port. Safe to call more than once."""
         port, self._port = self._port, None
         if port is not None:
+            if self._exclusive:
+                _let_others_in(port, self.name)
+                self._exclusive = False
             try:
                 port.close()
             except (serial.SerialException, OSError) as exc:  # pragma: no cover

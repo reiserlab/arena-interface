@@ -172,6 +172,9 @@ CLOSE_TIMEOUT = 0.5
 #: written then. In refresh periods, plus seconds.
 LAST_FRAME_REFRESHES = 3
 LAST_FRAME_EXTRA = 0.01
+#: Times a close() sends a Stop for stop() calls that came while it sent
+#: the one before; stop() calls after that find the port closed.
+CLOSE_STOP_ROUNDS = 3
 #: Times a file is read again in blocks when the card's files changed meanwhile.
 BLOCK_READ_TRIES = 3
 
@@ -203,10 +206,11 @@ def _describe(requirement: Requirement) -> str:
 class _WaitingStop:
     """One ``stop()`` call that waits for the device."""
 
-    __slots__ = ("error",)
+    __slots__ = ("done", "error")
 
     def __init__(self) -> None:
-        self.error: DeviceError | None = None  # of the Stop sent for it
+        self.done = False  # a Stop sent for this call got its reply or failed
+        self.error: DeviceError | None = None  # of that Stop
 
 
 class Device:
@@ -457,7 +461,8 @@ class Device:
             if not self._transport.is_open:
                 return
             # A stop() of another thread that waits is not lost to the
-            # close: its Stop goes out first.
+            # close: its Stop goes out first, and once more below for one
+            # that came during the ALL_OFF.
             self._serve_stops()
             if self.all_off_on_close and self._transport.is_open:
                 req = m.all_off()
@@ -480,7 +485,16 @@ class Device:
                         self._port_name,
                         exc,
                     )
-            self._transport.close()
+            for rounds_left in range(CLOSE_STOP_ROUNDS, -1, -1):
+                # One step for a stop() in another thread: either it is on
+                # the list here and its Stop goes out, or it finds the port
+                # closed and raises DeviceDisconnected. Not for ever: calls
+                # that keep coming while a Stop is sent end up there too.
+                with self._stops_guard:
+                    if not self._waiting_stops or not rounds_left:
+                        self._transport.close()
+                        break
+                self._serve_stops()
 
     def __enter__(self) -> Device:
         """Return self."""
@@ -974,9 +988,11 @@ class Device:
         ``TransferStopped``. After the commit of an upload the rest (the
         new file's name) is still done. A transfer that begins while this
         call waits ends at its first command in the same way. A ``close()``
-        in another thread sends the Stop before it closes. This call
-        returns when the other thread lets go of the device, and raises
-        what the Stop raised.
+        in another thread sends the Stop before it closes, also for a call
+        that comes while it blanks the arena. This call returns when the
+        other thread lets go of the device, and raises what the Stop
+        raised. A call that comes after the port is closed raises
+        ``DeviceDisconnected``.
         In a transfer the command that is on the wire is waited for:
         milliseconds, or its reply time when the controller does not
         answer (up to 30 s for a block of a file).
@@ -988,6 +1004,11 @@ class Device:
             with self._lock:
                 # Mine too, unless the thread that had the device sent it.
                 self._serve_stops()
+                if not mine.done:
+                    # Taken off the list by a thread that was interrupted
+                    # before it sent the Stop.
+                    self._exchange(m.stop_display(), check=True)
+                    mine.done = True
         finally:
             with self._stops_guard:
                 if mine in self._waiting_stops:
@@ -1001,21 +1022,29 @@ class Device:
         Returns:
             The calls the Stop was sent for (none: no Stop was sent). What
             the Stop raised (a ``DeviceError``) is given to each of them,
-            not raised here.
+            not raised here. Each is marked done.
         """
         with self._stops_guard:
             waiting, self._waiting_stops = self._waiting_stops, []
         if not waiting:
             return waiting
         try:
-            self._exchange(m.stop_display(), check=True)
-        except DeviceError as exc:
+            error: DeviceError | None = None
+            try:
+                self._exchange(m.stop_display(), check=True)
+            except DeviceError as exc:
+                error = exc
             for call in waiting:
-                call.error = exc
+                call.error, call.done = error, True
         except BaseException:
-            # Not sent (an interrupt): the calls send it themselves.
+            # Not sent (an interrupt): the calls send it themselves. One
+            # that is not done and not on the list (an interrupt before
+            # this block) does so too, see stop().
+            left = [call for call in waiting if not call.done]
+            for call in left:
+                call.error = None  # of this try, not of the next
             with self._stops_guard:
-                self._waiting_stops[:0] = waiting
+                self._waiting_stops[:0] = left
             raise
         return waiting
 
@@ -1583,28 +1612,47 @@ class Device:
             )
             extra: dict[str, Any] = {"refresh_rate": refresh}
             if verify:
-                changes: int | None = None
-                sent_frames = sequence[:sent] if not schedule.skipped else None
-                if sent_frames is not None:
-                    previous = [showing, *sent_frames[:-1]]
-                    changes = extra["changes"] = sum(
-                        a != b for a, b in zip(previous, sent_frames, strict=True)
-                    )
+                # The frames the run changed to, in order (a frame equal to
+                # the one before it is no change). None: frames were
+                # skipped, and which were sent is not kept.
+                wanted: list[int] | None = None
+                if not schedule.skipped:
+                    sent_frames = sequence[:sent]
+                    previous = [showing, *sent_frames][:sent]
+                    wanted = [
+                        b for a, b in zip(previous, sent_frames, strict=True) if a != b
+                    ]
+                    extra["changes"] = len(wanted)
                 # The last frame is shown at the next refresh after its
                 # command: its record may not be written yet.
                 shown: list[FrameRecord] = []
+                at = 0  # in wanted: the first change a record can be of
                 deadline = (
                     time.monotonic() + LAST_FRAME_REFRESHES / refresh + LAST_FRAME_EXTRA
                 )
                 while True:
-                    shown += [
-                        e.record
-                        for e in self.telemetry.drain()
-                        if isinstance(e.record, FrameRecord)
-                    ]
-                    counted = len(shown) + sum(f.superseded for f in shown)
-                    if changes is not None and counted >= changes:
-                        break
+                    for event in self.telemetry.drain():
+                        record = event.record
+                        if not isinstance(record, FrameRecord):
+                            continue
+                        if wanted is None:
+                            shown.append(record)
+                            continue
+                        # A record of this run is of a change not yet
+                        # found, in the order of the run; changes between
+                        # two records were replaced unseen. Others are not
+                        # counted: above all the record of the frame asked
+                        # for just before the run (the frame on show when
+                        # it began), which is written at the next refresh.
+                        if not at and record.index == showing:
+                            continue
+                        try:
+                            at = wanted.index(record.index, at) + 1
+                        except ValueError:
+                            continue
+                        shown.append(record)
+                    if wanted is not None and at >= len(wanted):
+                        break  # the record of the last change is there
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.5 / refresh)
@@ -1775,26 +1823,41 @@ class Device:
 
     def _send(self, req: Request, *, check: bool = True) -> Response:
         with self._lock:
-            # In a file transfer a stop() of another thread goes first and
-            # ends the transfer. Outside one it waits for the lock as any
-            # command does: sent between two commands of one operation, the
-            # rest of the operation would undo it.
-            served = self._serve_stops() if self._transfer is not None else []
-            if served:
-                text = (
-                    f"{self._transfer} ended: stop() was called in another "
-                    f"thread (0x{req.opcode:02x} was not sent)"
-                )
-                failed = served[0].error
-                if failed is not None:
-                    raise TransferStopped(
-                        f"{text}. The Stop itself failed: {failed}"
-                    ) from failed
-                raise TransferStopped(text)
-            return self._exchange(req, check=check)
+            self._end_transfer_if_stopped(req)
+            return self._exchange(req, check=check, transfer=True)
 
-    def _exchange(self, req: Request, *, check: bool) -> Response:
-        """Send one command and return its reply. Call with the lock."""
+    def _end_transfer_if_stopped(self, req: Request) -> None:
+        """In a file transfer: send the Stop of a ``stop()`` that waits.
+
+        Call with the lock, before ``req`` goes out. In a file transfer a
+        stop() of another thread goes first and ends the transfer
+        (``TransferStopped``). Outside one it waits for the lock as any
+        command does: sent between two commands of one operation, the rest
+        of the operation would undo it.
+        """
+        served = self._serve_stops() if self._transfer is not None else []
+        if not served:
+            return
+        text = (
+            f"{self._transfer} ended: stop() was called in another "
+            f"thread (0x{req.opcode:02x} was not sent)"
+        )
+        failed = served[0].error
+        if failed is None:
+            raise TransferStopped(text)
+        stopped = TransferStopped(f"{text}. The Stop itself failed: {failed}")
+        stopped.stop_error = failed
+        raise stopped from failed
+
+    def _exchange(
+        self, req: Request, *, check: bool, transfer: bool = False
+    ) -> Response:
+        """Send one command and return its reply.
+
+        Callers hold the lock; it is taken again here, which costs nothing.
+        ``transfer``: the command may be one of a file transfer, which a
+        ``stop()`` that came while the rows were read ends before it.
+        """
         with self._lock:
             # Checked under the lock: a reconnect in another thread may have
             # changed what the firmware advertises.
@@ -1802,6 +1865,8 @@ class Device:
             if not self._transport.is_open:
                 raise DeviceDisconnected(f"{self._port_name} is closed")
             self._settle_rows(req.opcode)
+            if transfer:
+                self._end_transfer_if_stopped(req)
             link = self._transport
             reply = link.request(req.opcode, req.body, timeout=req.timeout)
             if reply.status == ErrorCode.UPLOAD_OPEN and not self._uploading:
@@ -1909,6 +1974,8 @@ class Device:
                     "controller ends the upload after 30 s without a chunk, "
                     "or the next command does."
                 )
+                if isinstance(failed, TransferStopped):
+                    failed.cancel_error = exc
             raise
         finally:
             self._uploading = False
@@ -1935,6 +2002,7 @@ class Device:
                 unanswered = True
             except TransferStopped as stopped:
                 if unanswered:
+                    stopped.unanswered = request.opcode
                     stopped.add_note(
                         f"0x{request.opcode:02x} had got no reply before "
                         "that: it may have run."
@@ -2304,7 +2372,10 @@ class PatternLibrary:
             UnsupportedCommand: If the firmware does not have the brightness
                 range (it would play the stored ranges as duties).
             TransferStopped: ``stop()`` was called in another thread before
-                the commit: the upload was canceled, the card is as it was.
+                the commit was answered: the upload was canceled. The card
+                is as it was, unless the commit had been sent and got no
+                reply (``unanswered`` on the error is then the commit's
+                opcode): the file may be in place.
         """
         if not name.lower().endswith(".pat"):
             raise ValueError(f"pattern file names must end in .pat, got {name!r}")
@@ -2350,7 +2421,18 @@ class PatternLibrary:
                     self._dev._upload(existing, data, same_file)
                     return existing
                 self._dev._upload(UPLOAD_TARGET_STAGING, data)
-            new_id = self.rename(0, name)
+            new_id = self._rename(0, name)
+            # A stop() that waits is not kept waiting while the names are
+            # read again (a command for each file of the card): its Stop
+            # goes out now. One that comes during that reading ends it;
+            # the names are then read at the next look-up. The upload is
+            # done either way.
+            self._dev._serve_stops()
+            try:
+                with self._dev._transfer_of("reading of the names"):
+                    self.refresh()
+            except TransferStopped:
+                self._forget_names()
             if new_id == 0:
                 # The controller lists a fixed number of patterns.
                 raise ProtocolError(
@@ -2375,13 +2457,16 @@ class PatternLibrary:
             KeyError: If no pattern has the old name.
         """
         with self._dev._lock:
-            pattern_id = self._id(pattern)
-            self._dev._frame_count = None  # as upload
-            new_id = m.decode_u16(
-                self._dev._send(m.set_pattern_filename(pattern_id, name)).payload
-            )
+            new_id = self._rename(self._id(pattern), name)
             self.refresh()
             return new_id
+
+    def _rename(self, pattern_id: int, name: str) -> int:
+        """Send the rename and return the new id. Call with the lock."""
+        self._dev._frame_count = None  # as upload
+        return m.decode_u16(
+            self._dev._send(m.set_pattern_filename(pattern_id, name)).payload
+        )
 
     def delete(self, pattern: int | str) -> None:
         """Delete a pattern; ids of later patterns move down by one.
@@ -3371,13 +3456,17 @@ class PanelFirmware:
         The controller turns every output off first, as ``stop()`` does.
         """
         reply = self._dev._send(m.verify_panel(panel_number), check=False)
-        if reply.status not in (0, 1):
+        if reply.status not in (0, 1) or reply.text.startswith(NOT_STARTED):
+            # Not a result: the check did not run (Analog Out did not
+            # answer when the outputs were turned off).
             m.check(reply)
         return PanelCheck(matches=reply.ok, message=reply.text)
 
 
 #: Times the panel inventory is read again when it changes between two pages.
 INVENTORY_TRIES = 3
+#: How a refusal begins when a command did not begin (outputs not off).
+NOT_STARTED = "Not started"
 
 
 class Panels:

@@ -80,8 +80,22 @@ class TransferStopped(DeviceError):
     was raised. If the Stop failed, the text says so, and ``stop()`` raised
     what it failed with. An upload was then canceled: the card is as it
     was, unless the commit had been sent and got no reply (a note on the
-    error says so). Nothing of a read is returned. Start the transfer again.
+    error says so, and ``unanswered`` names the commit): the file may then
+    be in place. Nothing of a read is returned. Start the transfer again.
+
+    Attributes:
+        stop_error: What the Stop failed with; None: it was answered.
+        unanswered: Opcode of a command of the transfer that had got no
+            reply before the Stop and may have run, or None. For the commit
+            of an upload (``Opcode.UPLOAD_COMMIT``) the file may be in
+            place although this was raised.
+        cancel_error: What the cancel of the upload failed with; None: the
+            cancel was answered, or there was nothing to cancel.
     """
+
+    stop_error: DeviceError | None = None
+    unanswered: int | None = None
+    cancel_error: DeviceError | None = None
 
 
 class PerformanceWarning(UserWarning):

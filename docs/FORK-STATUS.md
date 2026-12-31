@@ -31,9 +31,21 @@ system for a raw open too (`TIOCEXCL` on macOS); `stop()` in another thread duri
 upload of a new pattern of 150 frames, which ended 0.03 s after the call and left the
 card as it was. The controller's link counters afterwards: 7648 commands, no bad
 frame, no unfinished frame, no reply dropped. The same tests pass on the firmware's
-own simulator (`arena-sim-c4102ae`). Not on a controller yet: a panel firmware
-upload, the read of the whole card, a repeated commit, status 15, a reset, the
-outputs that a format or a scan turns off.
+own simulator (`arena-sim-c4102ae`).
+
+**A second run** (2026-12-31 17:20, the same controller and firmware, library at
+`043b6af`, no display, no output): the whole card in block reads (375,992 bytes as a
+zip of 11 files, 0.08 s); `stop()` in another thread during that read, which ended it
+with `TransferStopped` in 5 of 5 tries (the stop answered in 8 to 9 ms, and a read
+after it worked); an upload left open by a begin sent by hand: `ALL_OFF` got status
+15, the library canceled the upload and sent the command again, status 0; a commit
+sent again: status 0 with the CRC-32 of the file; a cancel with no upload open:
+status 0; a commit after the cancel: status 13. The test pattern was removed (9
+patterns before and after). Link counters at the end: 13,415 commands, no bad frame,
+no unfinished frame, no reply dropped, 6 refused (the status 15 and status 13 asked
+for here among them). Not on a controller yet: a panel firmware upload, a reset, the
+outputs that a format or a scan turns off, the two tests that need the cable from
+Analog Out to Analog In 1.
 
 Everything else below was shown on the library's simulated controller. It was written
 from the spec's text and then compared, by reading, with the firmware's version 2
@@ -189,8 +201,39 @@ Limits and open points of the branch:
   as any command does (a panel scan, panel programming and a format take seconds):
   sent between two commands of one operation, the rest of the operation would undo
   it.
-- `TransferStopped` after a commit that had got no reply says so in a note: the file
-  may be in place. A cancel that fails after any failed upload is a note too.
+- `TransferStopped` after a commit that had got no reply says so in a note and in
+  `unanswered` (the commit's opcode): the file may be in place. A cancel that fails
+  after any failed upload is a note too (`cancel_error` on `TransferStopped`); a Stop
+  that failed is `stop_error`.
+- A `close()` also sends the Stop of a `stop()` that comes during its `ALL_OFF`, and
+  of those that come during that Stop, three times at most; one that comes after
+  the port is closed raises `DeviceDisconnected`. A `stop()` whose entry was taken by
+  a thread that was then interrupted sends the Stop itself. `stop()` returns when it
+  has the device's lock, so after the other thread let go of it: a third thread that
+  takes the lock first delays the return of `stop()`, not the Stop.
+- A verified playback (`verify=True`) counts a frame record only when it is of a
+  change of the run that no earlier record was of, in the run's order (changes
+  between two records count as replaced unseen), and it leaves out a record of the
+  frame that was on show when the run began, while no record of the run has come:
+  that is the frame asked for just before the run, shown at the next refresh. At its
+  end it waits for the record of the last change, three refresh periods and 10 ms at
+  most. A record that comes later than that, or one the log lost, is missing from
+  `displayed`. It does not use the pattern id or the times of the records. One read
+  of the log can take longer than the wait when the controller answers slowly: the
+  wait is not a bound on the time. If the analog inputs' logging is switched on by
+  another thread while a verified playback runs, the playback reads those samples
+  and drops them (it checks only at its start). With frames skipped (`late="skip"`)
+  every frame record is counted, as before. A playback stopped before its first
+  frame reports 0 changes (it raised `ValueError`).
+- After the commit of a new file the names of the card are read again inside the
+  upload when the cache of names is on; a `stop()` in another thread ends that
+  reading, and the names are read at the next look-up.
+- `panel_firmware.verify` raises `CommandError` when the check did not begin (Analog
+  Out did not answer when the outputs were turned off); before, that read as a panel
+  that differs.
+- The port: `Transport.exclusive` says whether the system refuses later opens. A
+  program that had the port open before, without pyserial's lock, is not noticed. The
+  refusal is given back (`TIOCNXCL`) before the port is closed.
 - The request number has 255 values and says nothing about the connection. With the
   replies of one connection read in order, a late reply could be taken for the right
   one only after 255 requests in a row without a reply, and only with the same opcode.
@@ -789,10 +832,38 @@ Tests and packaging:
 Reviews: every commit of this branch up to `eb63023` had a Codex review of the working
 tree before it was made (standard and adversarial pass); what they found was fixed or is
 listed here. The five commits after it (`a923efb`, `5060bfe`, `685e5f5`, `79599b3`,
-`e7e6f5e`) had none: Codex reviews were on hold from 2026-12-31 13:10. In its place each
-had a written analysis by its author, and the stop change (`a923efb`) one independent
-read with a stress script, whose findings (all minor) were taken; an earlier Codex pass
-had reviewed the first design of that change only. A Codex round for the five is owed. The
+`e7e6f5e`) had none when they were made: Codex reviews were on hold from 2026-12-31
+13:10. In its place each had a written analysis by its author, and the stop change
+(`a923efb`) one independent read with a stress script, whose findings (all minor) were
+taken; an earlier Codex pass had reviewed the first design of that change only. One
+Codex round over the five together followed at 17:22 the same day, after they were
+pushed. Both passes asked for changes, and the commit after them makes them: a
+`stop()` that came during the `ALL_OFF` of a `close()` was lost; a `stop()` could
+return without a Stop when the thread that took its entry was interrupted; a record
+from before a verified playback could be counted as its last frame; a Stop waited
+while the rows were read, and while the names were read after a commit; a panel check
+that did not begin read as a panel that differs; the pseudo terminal test would fail
+on Linux; the notes on a stopped upload and on the port promised more than the code
+does. Raised and not changed: the 20 ms of quiet at connecting is a likelihood, not a
+boundary (a reply of an earlier connection that comes later, with the number and
+opcode that wait, is taken; the firmware has no way to mark a connection); a verified
+playback does not match each record to a frame; the simulated controller turns the
+outputs off before a long operation whenever it has the brightness range, not from
+one firmware commit on; the stop is built into `_send` and `_exchange` rather than a
+transfer object of its own. The fixes went through one more round (17:34), which
+again asked for changes: the playback check could still count a record of another
+frame when its wait ran out, and a verified playback stopped before its first frame
+raised (both from the wait this branch had put before the first frame, which is gone
+again: records are now matched to the run's changes); `stop()` took the lock in a way
+an interrupt could leave held (it takes it with `with` again and no longer returns
+before the lock is free); a Stop waited while the names were read after a rename; a
+failed Stop that an interrupt cut short stayed with its call; a `close()` could send
+Stops without end; `Transport.exclusive` could be set from outside. Those are
+changed; the changes were checked by tests and the full check run, not by a third
+round. Raised in that round and not changed: a panel check refused with status 1 for
+another reason (no image stored, no such panel) still reads as "differs"; "Not
+started" is found by its English text; the analog logging race above; `exclusive`
+says what the system was asked, not what a second program meets. The
 recovery change went through six passes; the fixes of the sixth were checked by tests and
 the full check run, not by a seventh pass. The panel settings change went through two (the
 second found that a late settings page could be taken for another panel's); the fixes of

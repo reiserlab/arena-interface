@@ -106,6 +106,23 @@ ARENA_LOOPBACK=1 pixi run hardware-test         # with an Analog Out -> In 1 cab
 | `ARENA_ALLOW_RESET=1` | Run the test that reboots the controller |
 | `ARENA_RANGE=n` | Brightness range 0 to 6 (6 is dimmest): no display the tests start is brighter, for a run with nobody at the arena |
 
+**Analog Out is driven by the default run.** One test sets Analog Out to
+programmable mode and to 0, 1.234 and 5 V, with or without `ARENA_LOOPBACK`,
+and leaves it at 0 V in programmable mode: a lookup table that was loaded is
+dropped and the mode that was set is not put back. Take equipment that must
+not see 5 V off the Analog Out connector first, or run with `ARENA_NO_DAC=1`.
+
+Three tests are skipped unless asked for:
+
+- `ARENA_LOOPBACK=1` runs two tests that need one BNC cable from Analog Out to
+  Analog In 1. They set Analog Out to levels from 0 to 5 V in programmable
+  mode, read Analog In 1 and leave Analog Out at 0 V, as the test above does.
+  Without the cable they fail.
+- `ARENA_ALLOW_RESET=1` runs the test that restarts the controller and connects
+  again (up to 20 s). This is the one test after which the refresh rate is
+  not as it was: it and everything else that is not stored go back to their
+  values after a start.
+
 The hardware tests leave the arena dark (as long as the link holds), do not
 change the refresh rate or Digital IO roles, and delete the temporary pattern
 they upload (`zz_hwtest.pat`, which one test briefly renames

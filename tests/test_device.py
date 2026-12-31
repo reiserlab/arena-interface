@@ -36,6 +36,7 @@ from arena_interface import (
     Feature,
     FirmwareFlag,
     FirmwareRecord,
+    FrameRecord,
     OperatingMode,
     PanelDisplayMode,
     PanelInventory,
@@ -2126,20 +2127,32 @@ def test_verified_playback_is_refused_while_analog_inputs_are_logged(
     }
     # Sampled but not logged, or logging off: the check runs.
     dev.io.set_analog_in_config(True, False)
-    assert dev.play_frames(range(8), fps=200, verify=True).displayed >= 7
+    # (late="send": no frame is skipped when this machine is busy.)
+    assert dev.play_frames(range(8), fps=200, late="send", verify=True).displayed >= 7
     dev.io.set_analog_in_config(False, False)
-    assert dev.play_frames([3, 4], fps=200, verify=True).displayed == 2
+    assert dev.play_frames([3, 4], fps=200, late="send", verify=True).displayed == 2
 
 
 def _late_frame_records(
-    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch, delay: float
+    ctrl: FakeController,
+    monkeypatch: pytest.MonkeyPatch,
+    delay: float,
+    keep: int | None = None,
 ) -> None:
-    """Frame records become readable ``delay`` seconds after their frame."""
+    """Frame records become readable ``delay`` seconds after their frame.
+
+    ``keep``: only the first so many frame records are written at all.
+    """
     held: list[tuple[float, tuple[Any, ...]]] = []
     record = ctrl._record
+    frames = 0
 
     def hold(rtype: int, body: bytes, t_us: int | None = None) -> None:
+        nonlocal frames
         if rtype == 2:  # a frame
+            frames += 1
+            if keep is not None and frames > keep:
+                return
             held.append((time.monotonic() + delay, (rtype, body, t_us)))
         else:
             record(rtype, body, t_us)
@@ -2169,6 +2182,60 @@ def test_verified_playback_waits_for_the_record_of_the_last_frame(
     report = dev.play_frames([1, 2, 3, 4], fps=200, verify=True)
     assert report.changes == 4
     assert report.displayed + report.superseded == 4
+
+
+def test_a_record_from_before_the_run_is_not_counted_as_one_of_its_frames(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pattern's first frame is shown, and recorded, after it is loaded."""
+    _late_frame_records(ctrl, monkeypatch, 1.5 / dev.refresh_rate)
+    report = dev.play_frames([1], fps=200, pattern=1, verify=True)
+    assert (report.changes, report.displayed, report.superseded) == (1, 1, 0)
+    time.sleep(3 / dev.refresh_rate)
+    assert not [e for e in dev.telemetry.drain() if isinstance(e.record, FrameRecord)]
+    # The run comes back to the frame that was on show: its second record
+    # is one of the run's, the first is not.
+    dev.show_frame(0)
+    report = dev.play_frames([1, 0, 2], fps=200, verify=True)
+    assert (report.changes, report.displayed, report.superseded) == (3, 3, 0)
+
+
+@pytest.mark.parametrize(
+    ("delay", "keep", "frames", "displayed"),
+    [
+        # Records of the pattern's first frame and of two frames of three.
+        (0.00375, 3, [1, 2, 3], 2),
+        # Later than the wait at the end: the only record that comes while
+        # the run looks is of the frame from before it.
+        (0.012, 1, [1], 0),
+        (0.012, 3, [1, 2, 3], 2),
+    ],
+)
+def test_a_record_from_before_the_run_does_not_stand_in_for_the_last_frame(
+    dev: Device,
+    ctrl: FakeController,
+    monkeypatch: pytest.MonkeyPatch,
+    delay: float,
+    keep: int,
+    frames: list[int],
+    displayed: int,
+) -> None:
+    _late_frame_records(ctrl, monkeypatch, delay, keep=keep)
+    report = dev.play_frames(frames, fps=100, pattern=1, verify=True)
+    assert (report.changes, report.displayed) == (len(frames), displayed)
+
+
+def test_verified_playback_that_is_stopped_before_its_first_frame(
+    dev: Device,
+) -> None:
+    dev.show_pattern(1)
+    for _ in range(5):
+        report = dev.start_frames([1, 2, 3], fps=10, verify=True).stop()
+        assert report.sent <= 1 and report.changes == report.sent
+        assert report.displayed == report.sent
+        dev.show_frame(0)
+    report = dev.play_frames([], fps=100, verify=True)
+    assert (report.sent, report.changes, report.displayed) == (0, 0, 0)
 
 
 def test_verified_playback_does_not_wait_for_ever_for_a_frame(
@@ -2304,7 +2371,7 @@ def test_sd_info_without_card() -> None:
 # -- panel firmware ---------------------------------------------------------
 
 
-def test_panel_firmware(dev: Device) -> None:
+def test_panel_firmware(dev: Device, ctrl: FakeController) -> None:
     assert dev.panel_firmware.info() is None
     image = bytes(4096) + b"G6PANEL\0" + b"v2".ljust(16, b"\0") + bytes(8)
     dev.panel_firmware.upload(image)
@@ -2312,6 +2379,12 @@ def test_panel_firmware(dev: Device) -> None:
     assert "OK" in dev.panel_firmware.program(1)
     assert dev.panel_firmware.verify(1).matches
     assert not dev.panel_firmware.verify(20 + 1).matches
+    # A check that did not begin is an error, not a panel that differs.
+    ctrl.analog_out_fault = True
+    with pytest.raises(CommandError, match="Not started: Analog Out"):
+        dev.panel_firmware.verify(1)
+    ctrl.analog_out_fault = False
+    assert dev.panel_firmware.verify(1).matches
 
 
 # -- threads ----------------------------------------------------------------
@@ -3336,6 +3409,10 @@ def test_a_stop_that_cannot_be_sent_is_named_in_both_threads(
         dev.patterns.upload("demo_gs2.pat", make_test_pattern(2, 10, 3), overwrite=True)
     assert "The Stop itself failed" in str(stopped.value)
     assert isinstance(stopped.value.__cause__, DeviceDisconnected)
+    assert stopped.value.stop_error is stopped.value.__cause__
+    # The cancel could not be sent either.
+    assert isinstance(stopped.value.cancel_error, DeviceDisconnected)
+    assert stopped.value.unanswered is None
     assert isinstance(stoppers[0].result(), DeviceDisconnected)
 
 
@@ -3360,6 +3437,168 @@ def test_close_sends_the_stop_that_waits(ctrl: FakeController) -> None:
         dev.close()
     assert isinstance(stopper.result(), type(None))
     assert _ops(ctrl, sent) == [0x30, 0x00] and ctrl._ao_mv == 0
+
+
+def test_close_sends_a_stop_that_comes_during_its_all_off(
+    ctrl: FakeController,
+) -> None:
+    """A stop() that begins to wait while close() blanks the arena."""
+    dev = Device.open(simulate=ctrl)
+    ctrl._ao_mv = 2345
+    stoppers: list[_Stopper] = []
+    sent = len(ctrl.received)
+    with _patched(0x00, _stop_arrives(dev, stoppers)):
+        dev.close()
+    assert stoppers[0].result() is None
+    assert _ops(ctrl, sent) == [0x00, 0x30] and ctrl._ao_mv == 0
+    assert not dev.is_open
+    # After the close a stop() says that it was not sent.
+    with pytest.raises(DeviceDisconnected):
+        dev.stop()
+
+
+def test_a_stop_taken_off_the_list_and_not_sent_is_sent_by_its_caller(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The thread that took it was interrupted before it sent the Stop."""
+    ctrl._ao_mv = 2345
+    sent = len(ctrl.received)
+    with dev._lock:
+        stopper = _Stopper(dev).start()
+        with dev._stops_guard:
+            dev._waiting_stops.clear()  # as _serve_stops takes them
+    stopper.thread.join(5.0)
+    assert not stopper.thread.is_alive() and stopper.error is None
+    assert _ops(ctrl, sent) == [0x30] and ctrl._ao_mv == 0
+
+
+def test_an_interrupt_in_place_of_the_stop_leaves_it_to_its_caller(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctrl._ao_mv = 2345
+    sent = len(ctrl.received)
+    exchange = dev._exchange
+
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(dev, "_exchange", exchange)
+        raise KeyboardInterrupt
+
+    with dev._lock:
+        stopper = _Stopper(dev).start()
+        monkeypatch.setattr(dev, "_exchange", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            dev._serve_stops()
+        assert len(dev._waiting_stops) == 1 and not _ops(ctrl, sent)
+    assert stopper.result() is None
+    assert _ops(ctrl, sent) == [0x30] and ctrl._ao_mv == 0
+
+
+def test_a_failed_stop_that_was_interrupted_does_not_stay_with_the_call(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Stop fails, an interrupt comes before the call is told: sent again."""
+
+    class _Interrupting:
+        """A call whose ``done`` cannot be set: an interrupt comes there."""
+
+        error: DeviceError | None = None
+
+        @property
+        def done(self) -> bool:
+            return False
+
+        @done.setter
+        def done(self, value: bool) -> None:
+            raise KeyboardInterrupt
+
+    def refuse(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x30, 1, "Analog Out did not answer")
+
+    call = _Interrupting()
+    with dev._lock:
+        dev._waiting_stops.append(call)  # type: ignore[arg-type]
+        with _patched(0x30, refuse), pytest.raises(KeyboardInterrupt):
+            dev._serve_stops()
+        assert dev._waiting_stops == [call] and call.error is None
+        dev._waiting_stops.clear()
+
+
+def test_close_does_not_wait_for_ever_for_stops_that_keep_coming(
+    ctrl: FakeController,
+) -> None:
+    """Each Stop of the close brings a new stop(): the close still ends."""
+    dev = Device.open(simulate=ctrl)
+    stoppers: list[_Stopper] = []
+
+    def one_more(self: FakeController, p: bytes, old: Any) -> Any:
+        stoppers.append(_Stopper(dev).start())
+        return old(self, p)
+
+    sent = len(ctrl.received)
+    with _patched(0x00, one_more), _patched(0x30, one_more):
+        dev.close()
+    assert not dev.is_open
+    rounds = device_module.CLOSE_STOP_ROUNDS
+    assert _ops(ctrl, sent) == [0x00] + [0x30] * rounds
+    results = []
+    for stopper in stoppers:
+        stopper.thread.join(5.0)
+        assert not stopper.thread.is_alive()
+        results.append(stopper.error)
+    # The last one came during the last Stop: it finds the port closed.
+    assert results[:-1] == [None] * rounds
+    assert isinstance(results[-1], DeviceDisconnected)
+
+
+def test_a_stop_during_the_reading_of_the_rows_ends_a_read_of_the_card(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The rows are read before a block when a row change got no reply."""
+    stoppers: list[_Stopper] = []
+    dev._rows_stale = True
+    sent = len(ctrl.received)
+    with (
+        _patched(Opcode.GET_ACTIVE_ROWS, _stop_arrives(dev, stoppers)),
+        pytest.raises(TransferStopped, match="0x8c was not sent"),
+    ):
+        dev.patterns.download(1)
+    assert stoppers[0].result() is None
+    ops = _ops(ctrl, sent)
+    assert 0x8C not in ops and ops[-2:] == [Opcode.GET_ACTIVE_ROWS, 0x30]
+
+
+@pytest.mark.parametrize("during", [0x8B, 0x83, 0x80])
+def test_stop_after_the_commit_does_not_wait_for_the_names_to_be_read(
+    dev: Device, ctrl: FakeController, during: int
+) -> None:
+    """With the cache of names on, a new file means a command for each file.
+
+    A stop() that comes during the commit or the rename is sent right
+    after the rename; one that comes while the names are read ends that
+    reading, and the names are read at the next look-up. The upload is
+    done in each case.
+    """
+    dev.patterns.cache = True
+    stoppers: list[_Stopper] = []
+    sent = len(ctrl.received)
+    arrives = _stop_arrives(dev, stoppers)
+
+    def after_the_commit(self: FakeController, p: bytes, old: Any) -> Any:
+        if 0x8B in _ops(self, sent):
+            return arrives(self, p, old)
+        return old(self, p)  # the look-up before the upload
+
+    with _patched(during, after_the_commit):
+        new_id = dev.patterns.upload("b_stripes.pat", make_test_pattern(2, 10, 3))
+    assert stoppers[0].result() is None
+    after = _ops(ctrl, sent)
+    after = after[after.index(0x8B) :]
+    if during == 0x80:  # the count of files, the first command of the reading
+        assert after == [0x8B, 0x83, 0x80, 0x30]
+    else:
+        assert after[:3] == [0x8B, 0x83, 0x30] and after[3] == 0x80
+    assert dev.patterns.find("b_stripes.pat") == new_id
+    assert dev.patterns.name(new_id) == "b_stripes.pat"
 
 
 def test_outside_a_transfer_a_stop_waits_for_the_whole_operation(
@@ -3432,13 +3671,18 @@ def test_stop_in_another_thread_does_not_wait_for_a_second_commit(
     assert stoppers[0].result() is None
     assert _ops(ctrl, sent)[-3:] == [0x8B, 0x30, 0x8D]
     assert any("0x8b had got no reply" in note for note in stopped.value.__notes__)
+    assert stopped.value.unanswered == Opcode.UPLOAD_COMMIT
+    assert stopped.value.stop_error is None and stopped.value.cancel_error is None
     assert ctrl.files["demo_gs2.pat"] == data  # it had run
 
 
 def test_stop_during_the_commit_lets_a_new_file_get_its_name(
     dev: Device, ctrl: FakeController
 ) -> None:
-    """The commit is done: the name is given, then the Stop goes out."""
+    """The commit is done: the name is given, then the Stop goes out.
+
+    The upload's thread sends it, right after the name.
+    """
     data = make_test_pattern(2, 10, 3)
     stoppers: list[_Stopper] = []
     sent = len(ctrl.received)
@@ -3447,7 +3691,7 @@ def test_stop_during_the_commit_lets_a_new_file_get_its_name(
     assert stoppers[0].result() is None
     ops = _ops(ctrl, sent)
     assert ops[ops.index(0x8B) :][:2] == [0x8B, 0x83]
-    assert ops[-1] == 0x30  # sent by stop() itself, after the upload
+    assert ops[-1] == 0x30
     assert ctrl.files["b_stripes.pat"] == data
     assert ctrl.pattern_names[new_id - 1] == "b_stripes.pat"
 
