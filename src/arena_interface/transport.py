@@ -89,6 +89,15 @@ WRITE_TIMEOUT = 5.0
 _LOG_LIMIT = 48
 #: Longest time (s) spent reading what came between two exchanges.
 _DRAIN_TIME = 0.25
+#: A new connection may still be sent replies to the requests of the program
+#: that had the port before: the system can hold a megabyte of them, and
+#: emptying the port's buffer does not remove them. Before the first command
+#: the port is read until this many seconds bring nothing (0: not at all).
+#: Not after a time-out: the late reply carries another request number, and
+#: a Stop must not wait.
+QUIET_TIME = 0.02
+#: The longest that reading lasts, for a controller that sends without end.
+QUIET_LIMIT = 1.0
 
 TraceHook = Callable[[str, bytes], None]
 """A function ``trace(kind, data)`` that is given all bytes that cross the port.
@@ -219,6 +228,9 @@ class Transport:
         """Function that is given all traffic as bytes, or None."""
         self._reader = FrameReader(on_drop=self._dropped)
         self._skipped = 0  # bytes that were no frame, not yet in the log
+        # A new connection: old replies may still come. The port is read
+        # until it is quiet before the first command.
+        self._settle = True
         self._lock = threading.Lock()
         # The number of the request sent last. The first number is drawn, so
         # that a reply still owed to the program that had the port before
@@ -428,6 +440,9 @@ class Transport:
         """
         port = self._require_port()
         try:
+            if self._settle and QUIET_TIME > 0:
+                self._read_until_quiet(port)
+            self._settle = False
             deadline = time.monotonic() + _DRAIN_TIME
             while (waiting := port.in_waiting) > 0:
                 self._reader.feed(port.read(waiting))
@@ -438,6 +453,25 @@ class Transport:
         while (frame := self._reader.next()) is not None:
             self._sort(frame, None, None)
         self._reader.clear()
+
+    def _read_until_quiet(self, port: SerialPortLike) -> None:
+        """Read until ``QUIET_TIME`` brings nothing: old replies may still come.
+
+        What is waiting in the port's buffer is not all there is. Frames
+        are taken as they come, so that the reader does not fill up.
+        """
+        start = last = time.monotonic()
+        while True:
+            waiting = port.in_waiting
+            data = port.read(waiting if waiting > 0 else 1)
+            now = time.monotonic()
+            if data:
+                last = now
+                self._reader.feed(data)
+                while (frame := self._reader.next()) is not None:
+                    self._sort(frame, None, None)
+            if now - last >= QUIET_TIME or now - start >= QUIET_LIMIT:
+                return
 
     def _sort(
         self, frame: Frame, number: int | None, opcode: int | None

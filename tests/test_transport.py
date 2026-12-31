@@ -41,6 +41,49 @@ def _numbered(monkeypatch: pytest.MonkeyPatch, last: int) -> None:
 # -- request ----------------------------------------------------------------
 
 
+def test_old_replies_that_still_come_are_read_before_the_first_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """They are not in the port's buffer at Connect: the system sends them on."""
+    _numbered(monkeypatch, 6)
+
+    def slow(data: bytes) -> bytes:
+        time.sleep(0.02)  # the old reply would be there first
+        return answer(data, payload=b"new!")
+
+    port = ScriptedPort(slow)
+    old = response(7, 0x72, 0, b"old!")  # the number the first command gets
+
+    def later() -> None:
+        time.sleep(0.008)
+        port.push(old)
+
+    t = Transport(port)
+    assert port.in_waiting == 0
+    sender = threading.Thread(target=later)
+    sender.start()
+    reply = t.request(0x72)
+    sender.join()
+    assert reply.payload == b"new!"
+    assert port.written and command(port.written[0]).request == 7
+    assert t.stale == 1
+
+
+def test_the_quiet_read_is_for_the_first_command_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a time-out the next command, a Stop say, goes at once."""
+    port = ScriptedPort()
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout):
+        t.request(0x72, timeout=0.03)
+    monkeypatch.setattr(transport_module, "QUIET_TIME", 5.0)
+    port.handler = answer
+    started = time.monotonic()
+    assert t.request(0x30).ok
+    assert time.monotonic() - started < 1.0
+
+
 def test_request_returns_matching_response() -> None:
     port = ScriptedPort(lambda data: answer(data, payload=(300).to_bytes(2, "little")))
     t = Transport(port)
@@ -395,6 +438,7 @@ def test_a_port_that_never_runs_empty_does_not_hold_a_request_for_good(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(transport_module, "_DRAIN_TIME", 0.02)
+    monkeypatch.setattr(transport_module, "QUIET_LIMIT", 0.05)
 
     class Babbling(ScriptedPort):
         @property
@@ -588,8 +632,11 @@ def test_stop_runs_behind_a_command_whose_write_was_interrupted() -> None:
 
 
 def test_interrupted_wait_for_a_reply_is_followed_by_the_next_request() -> None:
-    port = ScriptedPort()
+    port = ScriptedPort(answer)
     t = Transport(port)
+    assert t.request(0x30).ok
+    port.handler = lambda _data: b""
+    del port.written[:]
     real_read = port.read
 
     def interrupted(_size: int = 1) -> bytes:

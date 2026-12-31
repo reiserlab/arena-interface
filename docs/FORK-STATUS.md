@@ -89,7 +89,12 @@ requests and their bookkeeping, the repeated first request at connect and its 0.
 wait, the held-back stop, the closing of the port after a cut write or a part of a
 reply, the stream-of-bytes file transfers and their failure handling. New in the host:
 the stamp and the comparison of the request number, the upload in chunks, the archive
-built from block reads.
+built from block reads, and one read at connect: before its first command a connection
+reads until 20 ms bring nothing (1 s at most), because replies to the program that had
+the port before can still come (macOS held about 1 MB of them outside the port's
+buffer, firmware session's measurement of 2026-12-31) and one in 255 of them carries
+the number of the first command. Not after a time-out: a late reply carries another
+number, and a Stop is sent at once.
 
 Limits and open points of the branch:
 

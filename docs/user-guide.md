@@ -55,7 +55,8 @@ dev.supports(Capability.IO_EXT)
 
 Connecting to a port sends three read commands: for the controller
 information (once) and, where the firmware has them, for the version record
-and the health record.
+and the health record. Before the first, the port is read until 20 ms bring
+nothing: replies to a program that had the port before may still come.
 `cache_patterns=True` adds the reads of the file names. Nothing else is sent.
 
 The port is opened for this program alone: the link carries one command at a
