@@ -48,6 +48,7 @@ One commit per subject, oldest first, so that pieces can be offered upstream:
 | `346aa9c` | Transport: every command that timed out is remembered when only the quiet line was known |
 | `eeb9c15` | Panel settings: read a page (0xDC), set and erase the scan table (0xDD), the Triggered table (0xDF) and the label (0xD9) |
 | `9698c2a` | Connecting waits 0.3 s before its first request, which lowers the risk that the request completes a command that was cut off |
+| `d8aa8c6` | Test: when a panel write and the marker after it both time out, no ALL_OFF is sent and the error says so |
 
 Decisions that differ from upstream on purpose:
 
