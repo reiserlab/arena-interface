@@ -39,6 +39,7 @@ transport receives the same traffic as bytes (see
 
 from __future__ import annotations
 
+import errno
 import logging
 import random
 import threading
@@ -48,6 +49,12 @@ from types import TracebackType
 from typing import NoReturn, Protocol
 
 import serial
+
+try:  # POSIX
+    import fcntl
+    import termios
+except ImportError:  # Windows: a port is opened for one program there anyway
+    fcntl = termios = None  # type: ignore[assignment]
 
 from .errors import DeviceDisconnected, DeviceNotFound, DeviceTimeout
 from .frame import (
@@ -145,6 +152,34 @@ class SerialPortLike(Protocol):
         ...
 
 
+def _open_error(port_name: str, exc: BaseException) -> str:
+    """The text for a port that could not be opened."""
+    text = f"cannot open {port_name}: {exc}"
+    busy = (
+        getattr(exc, "errno", None) in (errno.EBUSY, errno.EAGAIN)
+        or "exclusively lock" in str(exc)  # pyserial: the lock is taken
+        or "Access is denied" in str(exc)  # Windows: the port is open elsewhere
+    )
+    if busy:
+        text += ". Another program may be using the port: close it there first"
+    return text
+
+
+def _keep_others_out(port: serial.Serial, port_name: str) -> None:
+    """Have the system refuse every later open of the port (POSIX).
+
+    pyserial's lock keeps out programs that ask for the same lock. This
+    keeps out the others too, a browser or a terminal program, until the
+    port is closed. Not having it is no error.
+    """
+    if fcntl is None or not hasattr(termios, "TIOCEXCL"):
+        return
+    try:
+        fcntl.ioctl(port.fileno(), termios.TIOCEXCL)
+    except (OSError, ValueError, AttributeError) as exc:
+        _log.debug("%s: the port is not held exclusively: %s", port_name, exc)
+
+
 def _hex(data: bytes) -> str:
     if len(data) <= _LOG_LIMIT:
         return data.hex(" ")
@@ -212,8 +247,16 @@ class Transport:
         Returns:
             A connected transport.
 
+        The port is opened for this program alone: the link carries one
+        command at a time, and a second program's commands and replies
+        would mix with this one's. A port that another program holds is
+        refused, and while this one holds it the system refuses others
+        (macOS and Linux: a program that runs as root still gets in;
+        Windows opens a port for one program anyway).
+
         Raises:
-            DeviceNotFound: If the port does not exist or cannot be opened.
+            DeviceNotFound: If the port does not exist or cannot be opened,
+                also because another program is using it.
         """
         try:
             port = serial.Serial(
@@ -221,9 +264,11 @@ class Transport:
                 baudrate=baudrate,
                 timeout=POLL_INTERVAL,
                 write_timeout=WRITE_TIMEOUT,
+                exclusive=True,
             )
         except (serial.SerialException, OSError, ValueError) as exc:
-            raise DeviceNotFound(f"cannot open {port_name}: {exc}") from exc
+            raise DeviceNotFound(_open_error(port_name, exc)) from exc
+        _keep_others_out(port, port_name)
         return cls(port, name=port_name, trace=trace)
 
     # -- lifecycle --------------------------------------------------------

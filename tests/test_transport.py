@@ -1,4 +1,6 @@
 import logging
+import os
+import sys
 import threading
 import time
 
@@ -6,7 +8,12 @@ import pytest
 import serial
 from _ports import ScriptedPort, answer, command, echo_handler, response
 
-from arena_interface import DeviceDisconnected, DeviceError, DeviceTimeout
+from arena_interface import (
+    DeviceDisconnected,
+    DeviceError,
+    DeviceNotFound,
+    DeviceTimeout,
+)
 from arena_interface import transport as transport_module
 from arena_interface.frame import (
     MAX_REPLY_LENGTH,
@@ -184,6 +191,35 @@ def test_late_reply_is_not_taken_for_the_next_reply() -> None:
     port.handler = lambda data: late + answer(data, payload=b"newer")
     assert t.request(0x72).payload == b"newer"
     assert t.stale == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo terminal")
+def test_the_port_is_opened_for_one_program_alone() -> None:
+    """A second open of the same port is refused, and says why.
+
+    This shows pyserial's lock. The system's own refusal (``TIOCEXCL``)
+    does nothing on a pseudo terminal; it needs a real port.
+    """
+    master, slave = os.openpty()
+    try:
+        name = os.ttyname(slave)
+        with Transport.open(name) as first:
+            assert first.is_open
+            with pytest.raises(DeviceNotFound, match="Another program may be using"):
+                Transport.open(name)
+            assert first.is_open  # the refusal did not touch it
+        # Closed: the port is free again.
+        with Transport.open(name) as again:
+            assert again.is_open
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_a_port_that_does_not_exist_is_not_called_busy() -> None:
+    with pytest.raises(DeviceNotFound) as caught:
+        Transport.open("/dev/no-such-port-for-arena-interface")
+    assert "Another program" not in str(caught.value)
 
 
 def test_a_reply_that_never_comes_leaves_the_port_open() -> None:

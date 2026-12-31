@@ -114,7 +114,14 @@ Limits and open points of the branch:
   measured with the earlier form: measure again on a controller, also with such data.
 - A commit that is sent again carries nothing that names its upload. With one program
   on the port (the rule of this link) the answer is that program's own commit. Two
-  programs that upload through one controller could take each other's answer.
+  programs that upload through one controller could take each other's answer. The
+  library opens the port for itself alone (`Transport.open`: pyserial's lock and
+  `TIOCEXCL` on macOS and Linux), so a second program is refused; two `Device` objects
+  on one `Transport` in one program are not kept apart. Tested on a pseudo terminal,
+  where only pyserial's lock acts (it keeps out a second program that uses this
+  library or pyserial with the lock). That `TIOCEXCL` keeps out a browser or a
+  terminal program is how the system documents it; it has not been tried on a
+  controller's port yet.
 - A command that gets status 15 outside this library's own upload ends that upload: the
   library sends a cancel and the command once more. It cannot tell whose upload it was;
   an upload sent by hand with `send_raw` is ended in the same way.

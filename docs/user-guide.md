@@ -58,6 +58,14 @@ information (once) and, where the firmware has them, for the version record
 and the health record.
 `cache_patterns=True` adds the reads of the file names. Nothing else is sent.
 
+The port is opened for this program alone: the link carries one command at a
+time, and a second program's commands and replies would mix with this one's.
+A port that another program holds in this way (a second script with this
+library, a page in the browser) is refused with `DeviceNotFound`, and the
+text says that another program may be using it. While this program has the
+port, the system refuses others (macOS and Linux; Windows always does).
+Auto-detection passes over a port that is in use.
+
 ### A port object of your own
 
 `Device.open` opens a serial port by name. To talk through something else (a
