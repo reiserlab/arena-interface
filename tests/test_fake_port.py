@@ -868,6 +868,102 @@ def test_set_active_rows_needs_the_newer_version_record() -> None:
         assert raw(link, bytes([0x02, 0xD3, 2])).status == ErrorCode.UNKNOWN_CMD
 
 
+def test_set_power_input() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES | Feature.POWER_INPUT)
+    with Transport(FakePort(ctrl)) as link:
+
+        def refused(frame: bytes) -> bytes:
+            reply = raw(link, frame)
+            assert reply.status == 1
+            return reply.payload
+
+        # A session runs after a start: no new start, no stop without force.
+        assert b"PD session" in refused(m.start_power_delivery().frame)
+        assert b"add A5 to force" in refused(m.stop_power_delivery().frame)
+
+        def status() -> m.PowerInputStatus:
+            return m.decode_power_input(ok(link, m.get_power_input()))
+
+        # Another current of the 5 V offer. The reply is the status of the
+        # moment: asked for, the contract made before still in force. The
+        # source has answered by the next read.
+        power = m.decode_power_input(ok(link, m.request_power_source(1, 1505)))
+        assert power.pd_state is PdState.REQUESTED and not power.contract
+        assert (power.contract_mv, power.contract_ma) == (5000, 3000)
+        assert refused(m.request_power_source(1, 500).frame) == (
+            b"negotiation in progress"
+        )
+        power = status()
+        assert power.contract and (power.contract_mv, power.contract_ma) == (5000, 1500)
+        # The source gives at most 3 A.
+        ok(link, m.request_power_source(1, 5000))
+        power = status()
+        assert power.contract_ma == 3000 and power.requested_position == 1
+        assert refused(m.request_power_source(2, 3000).frame) == (
+            b"object is not a fixed supply of 4.75 to 5.25 V"
+        )
+        assert (
+            refused(m.request_power_source(5, 3000).frame) == b"no such source object"
+        )
+        assert refused(bytes([0x05, 0x9A, 2, 1, 50, 0])) == (
+            b"current must be 100 to 5000 mA"
+        )
+        # Forced off: the source's default power, no contract.
+        off = m.decode_power_input(ok(link, m.stop_power_delivery(force=True)))
+        assert not off.pd_on and not off.contract
+        assert off.pd_state is PdState.DEFAULT_POWER
+        assert off.contract_mv == 0 and off.power_good
+        assert refused(m.request_power_source(1, 500).frame) == b"PD is off"
+        assert refused(m.power_hard_reset().frame) == b"PD is off"
+        ok(link, m.stop_power_delivery())  # off already: nothing to refuse
+        on = m.decode_power_input(ok(link, m.start_power_delivery(2000)))
+        assert on.pd_on and not on.contract
+        assert on.pd_state is PdState.WAITING_FOR_SOURCE and not on.sources
+        assert refused(m.request_power_source(1, 500).frame) == (
+            b"negotiation in progress"
+        )
+        on = status()
+        assert on.contract and on.contract_ma == 2000 and len(on.sources) == 4
+        # A hard reset: the reply is the status before it; then the source
+        # starts over, and the controller asks for the current of the start.
+        assert m.decode_power_input(ok(link, m.power_hard_reset())).contract
+        again = status()
+        assert again.contract and again.contract_ma == 2000
+        # Wrong requests: no action, an unknown one, a missing confirmation.
+        for frame in (
+            bytes([0x01, 0x9A]),
+            bytes([0x02, 0x9A, 4]),
+            bytes([0x03, 0x9A, 0, 0x00]),
+            bytes([0x02, 0x9A, 3]),
+            bytes([0x03, 0x9A, 1, 0]),
+        ):
+            assert refused(frame).startswith(b"Expected [02 9A 00]")
+        assert status().contract
+        # A source that does not send its offers: no request can be made.
+        ok(link, m.stop_power_delivery(force=True))
+        ctrl.pd_source = "silent"
+        ok(link, m.start_power_delivery())
+        assert status().pd_state is PdState.NO_ANSWER
+        assert refused(m.request_power_source(1, 500).frame) == (
+            b"no Source_Capabilities received yet"
+        )
+
+
+def test_set_power_input_on_a_board_without_one() -> None:
+    plain = FakeController(
+        features=Feature.RANGE | Feature.MODES | Feature.LARGER_PATTERN
+    )
+    with Transport(FakePort(plain)) as link:
+        reply = raw(link, bytes([0x02, 0x9A, 0]))
+        assert (reply.status, reply.payload) == (
+            1,
+            b"No power-input hardware on this variant",
+        )
+    older = FakeController(features=Feature.RANGE | Feature.MODES)
+    with Transport(FakePort(older)) as link:
+        assert raw(link, bytes([0x02, 0x9A, 0])).status == ErrorCode.UNKNOWN_CMD
+
+
 def test_metronome_counts_frames(link: Transport, ctrl: FakeController) -> None:
     idle = m.decode_metronome(ok(link, m.get_metronome()))
     assert not idle.sending and idle.metronome_hz == 8000

@@ -48,7 +48,7 @@ from arena_interface import (
 from arena_interface import device as device_module
 from arena_interface import messages as m
 from arena_interface._crc import crc16_ccitt_false
-from arena_interface.protocol import GrayLevel, Opcode, stream_frame_size
+from arena_interface.protocol import GrayLevel, Opcode, PdState, stream_frame_size
 from arena_interface.testing import FakeController, FakePort, make_test_pattern
 from arena_interface.transport import Transport
 
@@ -834,6 +834,79 @@ def test_stop_does_not_wait_for_the_rows() -> None:
         assert ctrl.received[-2:] == [m.stop_display().frame, m.all_off().frame]
         assert dev.arena_shape == (2, 10)  # read now
         assert ctrl.received[-1] == m.get_active_rows().frame
+
+
+def test_power_delivery() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES | Feature.POWER_INPUT)
+    with Device.open(simulate=ctrl) as dev:
+        # The reply is the status of the moment: asked for, and the contract
+        # made before is still the one in force.
+        asked = dev.diagnostics.request_power_source(1, 2000)
+        assert asked.pd_state is PdState.REQUESTED and not asked.contract
+        assert asked.contract_ma == 3000
+        with pytest.raises(CommandError, match="negotiation in progress"):
+            dev.diagnostics.request_power_source(1, 1000)
+        power = dev.diagnostics.power_input()
+        assert power.contract and power.contract_ma == 2000
+        with pytest.raises(CommandError, match="add A5 to force"):
+            dev.diagnostics.stop_power_delivery()
+        assert not dev.diagnostics.stop_power_delivery(force=True).pd_on
+        started = dev.diagnostics.start_power_delivery()
+        assert started.pd_state is PdState.WAITING_FOR_SOURCE
+        assert not started.contract and not started.sources_received
+        assert dev.diagnostics.power_input().contract_ma == 3000
+        # The status in the reply to a hard reset is the one before it.
+        assert dev.diagnostics.power_hard_reset().contract
+        again = dev.diagnostics.power_input()
+        assert again.contract and again.contract_ma == 3000
+        sent = len(ctrl.received)
+        with pytest.raises(ValueError, match="100..5000"):
+            dev.diagnostics.start_power_delivery(6000)
+        assert len(ctrl.received) == sent
+    plain = FakeController()  # a board without the USB-C power input
+    with Device.open(simulate=plain) as dev:
+        sent = len(plain.received)
+        for call in (
+            dev.diagnostics.start_power_delivery,
+            dev.diagnostics.stop_power_delivery,
+            lambda: dev.diagnostics.request_power_source(1, 500),
+            dev.diagnostics.power_hard_reset,
+        ):
+            with pytest.raises(UnsupportedCommand, match="POWER_INPUT"):
+                call()
+        assert len(plain.received) == sent
+
+
+def test_power_source_that_refuses_or_does_not_answer() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES | Feature.POWER_INPUT)
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.pd_source = "rejects"
+        dev.diagnostics.request_power_source(1, 1000)
+        refused = dev.diagnostics.power_input()
+        assert refused.pd_state is PdState.REJECTED and not refused.contract
+        assert refused.contract_ma == 3000  # the contract made before stays
+        ctrl.pd_source = "silent"
+        dev.diagnostics.request_power_source(1, 1000)  # a new try is allowed
+        assert dev.diagnostics.power_input().pd_state is PdState.NO_ANSWER
+        dev.diagnostics.power_hard_reset()
+        silent = dev.diagnostics.power_input()
+        assert silent.pd_state is PdState.NO_ANSWER and silent.pd_on
+        assert silent.contract_ma == 0 and not silent.sources_received
+        # The source sent no offers after the reset: no session to break.
+        assert not dev.diagnostics.stop_power_delivery().pd_on
+    # The controller restarts with the hard reset: no reply, a new connection.
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.pd_source = "accepts"
+        dev.diagnostics.start_power_delivery()
+        ctrl.muted = True
+        with pytest.raises(DeviceTimeout):
+            dev.diagnostics.power_hard_reset()
+        ctrl.power_cycle()
+        ctrl.muted = False
+        with pytest.raises(DeviceDisconnected):
+            dev.diagnostics.power_input()
+        dev.reconnect(timeout=1)
+        assert dev.diagnostics.power_input().contract
 
 
 def test_metronome_and_power_input() -> None:

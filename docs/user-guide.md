@@ -711,6 +711,23 @@ the display stopped. `dev.arena_shape` follows at once, and what the
 controller knew of the panels is void: scan again with `dev.panels.scan()`.
 `dev.clear_active_rows()` erases the setting (every row of the build).
 
+On a board with the USB-C power input the controller starts Power Delivery
+by itself and asks the source for its 5 V supply. `dev.diagnostics` can
+change that: `request_power_source(position, ma)` asks for another current,
+`stop_power_delivery()` and `start_power_delivery()` switch Power Delivery
+off and on, `power_hard_reset()` has the source switch its power off and
+on. An arena that runs on this input restarts on a hard reset, and can lose
+its power when Power Delivery is stopped during a session (the controller
+refuses that unless you pass `force=True`). Each call returns the status of
+the moment. The negotiation with the source runs on after it: read
+`power_input()` until `contract` is true or `pd_state` says why not, and
+make no further request before that (the controller refuses it).
+
+A controller that lost its power (a hard reset, a cable pulled) starts its
+event log anew. After `dev.reconnect()`, call `dev.telemetry.restart()`
+before you read the log again; without it the new records are taken for
+ones already read.
+
 Each of these calls is one request on the same link as the display commands,
 and the controller records every command in its telemetry ring. Read them
 before and after a trial, not at a high rate during one.

@@ -663,6 +663,41 @@ def test_set_active_rows_request() -> None:
             m.set_active_rows(rows)  # type: ignore[arg-type]
 
 
+def test_power_delivery_requests() -> None:
+    assert m.start_power_delivery().frame == bytes([0x04, 0x9A, 1, 0x88, 0x13])
+    assert m.start_power_delivery(1500).frame == bytes([0x04, 0x9A, 1, 0xDC, 0x05])
+    assert m.stop_power_delivery().frame == bytes([0x02, 0x9A, 0])
+    assert m.stop_power_delivery(force=True).frame == bytes([0x03, 0x9A, 0, 0xA5])
+    assert m.request_power_source(1, 3000).frame == bytes(
+        [0x05, 0x9A, 2, 1, 0xB8, 0x0B]
+    )
+    assert m.power_hard_reset().frame == bytes([0x03, 0x9A, 3, 0xA5])
+    for request in (
+        m.start_power_delivery(),
+        m.stop_power_delivery(),
+        m.request_power_source(1, 500),
+        m.power_hard_reset(),
+    ):
+        assert request.requires is Feature.POWER_INPUT
+    for ma in (99, 5001, 0, -1):
+        with pytest.raises(ValueError, match="100..5000"):
+            m.start_power_delivery(ma)
+        with pytest.raises(ValueError, match="100..5000"):
+            m.request_power_source(1, ma)
+    for ma in (3000.0, True, "3000"):
+        with pytest.raises(TypeError, match="ma must be an int"):
+            m.start_power_delivery(ma)  # type: ignore[arg-type]
+    for position in (0, 8):
+        with pytest.raises(ValueError, match="position"):
+            m.request_power_source(position, 500)
+    # The confirmation of a forced stop is True itself, given by name.
+    for force in ("yes", 1, 1.0, Opcode.ALL_ON):
+        with pytest.raises(TypeError, match="force must be True or False"):
+            m.stop_power_delivery(force=force)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="positional"):
+        m.stop_power_delivery(True)  # type: ignore[misc]
+
+
 def test_decode_active_rows() -> None:
     rows = m.decode_active_rows(bytes([2, 4, 10, 1]))
     assert (rows.rows, rows.build_rows, rows.cols) == (2, 4, 10)

@@ -2700,6 +2700,81 @@ class Diagnostics:
         """
         return m.decode_power_input(self._dev._send(m.get_power_input()).payload)
 
+    def start_power_delivery(self, max_ma: int = 5000) -> PowerInputStatus:
+        """Start Power Delivery on the USB-C power input.
+
+        The controller does this by itself when it starts; use it after
+        ``stop_power_delivery``. It asks the source for its 5 V supply. The
+        status returned is that of the moment: the negotiation runs on, and
+        the source can still refuse or not answer. Read ``power_input()``
+        until ``contract`` is true (or the state says why not) before you
+        rely on the current.
+
+        Args:
+            max_ma: Most current to ask for, 100 to 5000 mA.
+
+        Raises:
+            UnsupportedCommand: The firmware has no power input
+                (``Feature.POWER_INPUT``).
+            CommandError: A session runs already (ask for an offer with
+                ``request_power_source``, or stop first), or no source is
+                connected.
+        """
+        reply = self._dev._send(m.start_power_delivery(max_ma))
+        return m.decode_power_input(reply.payload)
+
+    def stop_power_delivery(self, *, force: bool = False) -> PowerInputStatus:
+        """Stop Power Delivery: back to the source's default power.
+
+        A source that has sent its offers expects answers. Without them it
+        may cut the power, and an arena that runs on this input then
+        restarts. The controller therefore refuses to stop during a session
+        unless ``force`` is True.
+
+        Raises:
+            UnsupportedCommand: The firmware has no power input.
+            CommandError: A session runs and ``force`` is False.
+        """
+        reply = self._dev._send(m.stop_power_delivery(force=force))
+        return m.decode_power_input(reply.payload)
+
+    def request_power_source(self, position: int, ma: int) -> PowerInputStatus:
+        """Ask the USB-C source for one of its offers.
+
+        Args:
+            position: Position of the offer in ``power_input().sources``;
+                the first is 1. Only a fixed supply of about 5 V is taken.
+            ma: Current to ask for, 100 to 5000 mA; the controller asks for
+                at most what the offer has.
+
+        Returns:
+            The status of the moment: the request is out, the source's
+            answer may not be in yet (read ``power_input()``).
+
+        Raises:
+            UnsupportedCommand: The firmware has no power input.
+            CommandError: Power Delivery is off, a negotiation runs, there
+                is no such offer, or the offer is not a 5 V supply.
+        """
+        reply = self._dev._send(m.request_power_source(position, ma))
+        return m.decode_power_input(reply.payload)
+
+    def power_hard_reset(self) -> PowerInputStatus:
+        """Send a Power Delivery hard reset to the USB-C source.
+
+        The source switches its power off and on. An arena that runs on
+        the USB-C power input restarts: the reply may then not come
+        (``DeviceTimeout`` or ``DeviceDisconnected``); ``reconnect()``
+        afterwards, and call ``telemetry.restart()`` before the next read
+        of the event log: the controller's log starts again, with its
+        numbers, when its power comes back.
+
+        Raises:
+            UnsupportedCommand: The firmware has no power input.
+            CommandError: Power Delivery is off.
+        """
+        return m.decode_power_input(self._dev._send(m.power_hard_reset()).payload)
+
     def crash_report(self) -> CrashReport:
         """The last CPU fault recorded by the controller, if any."""
         return m.decode_crash_report(self._dev._send(m.get_crash_report()).payload)

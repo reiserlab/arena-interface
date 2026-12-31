@@ -134,6 +134,9 @@ _MODE_CUSTOM = 0xFF
 #: record holds them: A at 0 V, B at 5 V (12-bit converter, -10 V to +10 V).
 _AIN_CAL_A, _AIN_CAL_B = 0x8143, 0xC1E4
 _AIN_COUNTS_0V = _AIN_CAL_A / 16
+#: What the simulated USB-C source offers: fixed supplies of 5, 9, 15 and
+#: 20 V at 3 A, as Power Delivery source objects.
+_PD_OFFERS = [(mv // 50) << 10 | 300 for mv in (5000, 9000, 15000, 20000)]
 #: Log intervals of the analog inputs that wait to be written at most.
 _AIN_LOG_QUEUE = 2000
 _AIN_COUNTS_PER_MV = (_AIN_CAL_B - _AIN_CAL_A) / 16 / 5000
@@ -166,6 +169,7 @@ _GATES: dict[int, Requirement] = {
     Opcode.GET_DIO34: FirmwareFlag.DIO34,
     Opcode.SET_DIO34_PWM: Feature.DIO34_PWM,
     Opcode.GET_DIO34_PWM: Feature.DIO34_PWM,
+    Opcode.SET_POWER_INPUT: Feature.POWER_INPUT,
     Opcode.GET_POWER_INPUT: Feature.POWER_INPUT,
     Opcode.GET_ACTIVE_ROWS: FirmwareRecord(2),
     Opcode.SET_ACTIVE_ROWS: FirmwareRecord(2),
@@ -374,6 +378,13 @@ class FakeController:
         absent_panels: Numbers of the panels that do not answer (the first
             panel is 1). The controller notices at its next presence scan
             (PANEL_INVENTORY_SCAN, or a start).
+        pd_source: How the USB-C source answers in a Power Delivery
+            negotiation: ``"accepts"`` (the default), ``"rejects"`` or
+            ``"silent"`` (no answer). As on the controller, the negotiation
+            goes on after the reply to the command that started it: that
+            reply says "waiting for the source" or "requested", and a
+            further request is refused meanwhile. Here the source has
+            answered by the next read of the power input (GET_POWER_INPUT).
         sweep_reads: How many reads of the inventory (of the identity
             summary) a fingerprint sweep (an identity sweep) takes before it
             is done, counted while nothing is displayed. 0, the default:
@@ -446,6 +457,7 @@ class FakeController:
         self.analog_out_fault = False
         self.absent_panels: set[int] = set()
         self.sweep_reads = 0
+        self.pd_source = "accepts"
         self._panel_crc: dict[int, int] = {}  # firmware each panel runs
         self.analog_calibrated: tuple[bool, bool] = (True, True)
         self.dio_inputs: list[bool] = [False, False]
@@ -462,6 +474,7 @@ class FakeController:
         self.lock = threading.RLock()
         self._ports: list[FakePort] = []
         self._telemetry: list[bytes] = []
+        self._next_seq = 1
         self._boot_count = 0
         self._boot()
 
@@ -513,6 +526,21 @@ class FakeController:
             for port in self._ports:
                 port._dead = True
             self._ports.clear()
+
+    def power_cycle(self) -> None:
+        """Switch the controller off and on, as when its power is cut.
+
+        Every open port is disconnected. Unlike after a reset, the event
+        log starts empty, and its records are numbered from 1 again.
+        """
+        with self.lock:
+            for port in self._ports:
+                port._dead = True
+            self._ports.clear()
+            self._telemetry.clear()
+            self._next_seq = 1
+            self._boot_count = 0
+            self._boot()
 
     def inject(self, data: bytes) -> None:
         """Send unsolicited bytes to every connected port (e.g. line noise)."""
@@ -581,6 +609,15 @@ class FakeController:
         self._identity_reads_left: int | None = None  # an identity sweep runs
         self._identity_time = now
         self._sweep_id = 0
+        # The USB-C power input: the controller starts Power Delivery by
+        # itself and takes the 5 V offer of a source with four offers.
+        self._pd_state = 4  # PdState.CONTRACT
+        self._pd_offers_seen = True
+        self._pd_position = 1  # the offer asked for last
+        self._pd_asked_ma = 3000
+        self._pd_mv, self._pd_ma = 5000, 3000  # the contract
+        self._pd_want_ma = 5000  # most current to ask for
+        self._pd_reset_sent = False  # a hard reset the source has not seen yet
         self._scan_presence()  # the scan and the fingerprint sweep of a start
         self._finish_fingerprints()
         self._frames_clock = now
@@ -614,11 +651,8 @@ class FakeController:
         self._synthetic_rate = 0
         self._synthetic_clock = now
         self._synthetic_counter = 0
-        self._next_seq = (
-            struct.unpack_from("<I", self._telemetry[-1], 2)[0] + 1
-            if self._telemetry
-            else 1
-        )
+        # The record numbers go on over a reset, like the log (the firmware
+        # keeps both in memory that a reset leaves alone).
         self._dropped = 0
         self._parse_buf = bytearray()
         self._upload: _Upload | None = None
@@ -1034,7 +1068,7 @@ class FakeController:
 
     def _implements(self, op: int) -> bool:
         gate = _GATES.get(op)
-        if op == Opcode.GET_POWER_INPUT:
+        if op in (Opcode.GET_POWER_INPUT, Opcode.SET_POWER_INPUT):
             # Every build since the power input (feature bit 16) knows the
             # command; a board without the hardware refuses it in the reply.
             return int(self.features) >> 16 != 0
@@ -2196,22 +2230,35 @@ class FakeController:
             return _resp(
                 op, 1, "Expected [01 9B], [02 9B 01], [02 9B 02] or [02 9B 03]"
             )
-        # A source that offers 5, 9, 15 and 20 V; the contract is 5 V, 3 A (the
-        # firmware asks only for a fixed supply of about 5 V).
-        offers = [(mv // 50) << 10 | 300 for mv in (5000, 9000, 15000, 20000)]
+        self._pd_advance()
+        return _resp(op, 0, self._power_status())
+
+    def _power_status(self) -> bytes:
+        # A source that offers 5, 9, 15 and 20 V at up to 3 A. The firmware
+        # asks only for a fixed supply of about 5 V.
+        offers = _PD_OFFERS if self._pd_offers_seen else []
+        contract = self._pd_state == 4
+        flags = (
+            0x0F  # chip, power good, current fresh, VBUS
+            | (0x10 if contract else 0)
+            | (0x20 if self._pd_state != 0 else 0)  # PD on
+            | (0x40 if self._pd_offers_seen else 0)
+        )
         payload = struct.pack(
             "<6B4H2BH2BH2B",
             1,
-            0x7F,  # chip, power good, current fresh, VBUS, contract, PD on, offers
-            4,  # contract
+            flags,
+            self._pd_state,
             1,  # CC line
             3,  # 3 A advertised
             0x91,  # chip id
             1500 * 16,  # filtered current reading
             1500,  # supply mA
-            5000,
-            3000,
-            1,  # offer asked for
+            # The contract made last: it stays while another offer is asked
+            # for, and after a refusal.
+            self._pd_mv,
+            self._pd_ma,
+            self._pd_position,  # offer asked for
             len(offers),
             12,  # messages received
             0,
@@ -2220,7 +2267,102 @@ class FakeController:
             0,
             0,
         )
-        return _resp(op, 0, payload + struct.pack(f"<{len(offers)}I", *offers))
+        return payload + struct.pack(f"<{len(offers)}I", *offers)
+
+    def _pd_request(self, position: int, ma: int) -> str | None:
+        """Ask the source for an offer; the refusal text, or None if sent."""
+        if not 1 <= position <= len(_PD_OFFERS):
+            return "no such source object"
+        if position != 1:
+            return "object is not a fixed supply of 4.75 to 5.25 V"
+        offered = (_PD_OFFERS[position - 1] & 0x3FF) * 10
+        self._pd_position = position
+        self._pd_asked_ma = min(ma, offered) // 10 * 10
+        self._pd_state = 2  # PdState.REQUESTED
+        return None
+
+    def _pd_advance(self) -> None:
+        """What the source has done since the last command (see ``pd_source``)."""
+        if self._pd_reset_sent:
+            # The hard reset went out: the source starts over. (The arena is
+            # taken to run on another supply, so it does not restart.)
+            self._pd_reset_sent = False
+            self._pd_mv = self._pd_ma = 0
+            self._pd_offers_seen = False
+            self._pd_state = 1  # PdState.WAITING_FOR_SOURCE
+        if self._pd_state == 1:
+            if self.pd_source == "silent":
+                self._pd_state = 5  # PdState.NO_ANSWER
+                return
+            # Its offers came, and the controller asked for the 5 V one.
+            self._pd_offers_seen = True
+            self._pd_request(1, self._pd_want_ma)
+        if self._pd_state == 2:
+            if self.pd_source == "rejects":
+                self._pd_state = 6  # PdState.REJECTED
+            elif self.pd_source == "silent":
+                self._pd_state = 5
+            else:
+                self._pd_state = 4  # PdState.CONTRACT
+                self._pd_mv, self._pd_ma = 5000, self._pd_asked_ma
+
+    def _set_power_input(self, p: bytes) -> bytes:
+        op = Opcode.SET_POWER_INPUT
+        if Feature.POWER_INPUT not in self.features:
+            return _resp(op, 1, "No power-input hardware on this variant")
+        action = p[0] if p else 0xFF
+        off = self._pd_state in (0, 7)  # off, or the chip is not reached
+        session = self._pd_offers_seen and not off
+        refusal: str | None = (
+            "Expected [02 9A 00] | [03 9A 00 A5] | [02 9A 01] | [04 9A 01 ma] | "
+            "[05 9A 02 pos ma] | [03 9A 03 A5]"
+        )
+        if action == 0 and (len(p) == 1 or (len(p) == 2 and p[1] == 0xA5)):
+            if session and len(p) == 1:
+                refusal = (
+                    "the source is in a PD session: stopping can make it cut "
+                    "power; add A5 to force"
+                )
+            else:
+                refusal, self._pd_state = None, 0
+                self._pd_mv = self._pd_ma = 0
+                self._pd_reset_sent = False
+        elif action == 1 and len(p) in (1, 3):
+            ma = struct.unpack_from("<H", p, 1)[0] if len(p) == 3 else 5000
+            if not 100 <= ma <= 5000:
+                refusal = "current must be 100 to 5000 mA"
+            elif session:
+                refusal = (
+                    "the source is in a PD session: request an object (action "
+                    "2), or stop PD first (action 0 with A5)"
+                )
+            else:
+                # Starts over and waits for the source's offers.
+                refusal = None
+                self._pd_want_ma = ma
+                self._pd_offers_seen = False
+                self._pd_position = 0
+                self._pd_mv = self._pd_ma = 0
+                self._pd_reset_sent = False
+                self._pd_state = 1  # PdState.WAITING_FOR_SOURCE
+        elif action == 2 and len(p) == 4:
+            position, ma = struct.unpack_from("<BH", p, 1)
+            if self._pd_state not in (4, 5, 6):  # contract, no answer, rejected
+                refusal = "PD is off" if off else "negotiation in progress"
+            elif not self._pd_offers_seen:
+                refusal = "no Source_Capabilities received yet"
+            elif not 100 <= ma <= 5000:
+                refusal = "current must be 100 to 5000 mA"
+            else:
+                refusal = self._pd_request(position, ma)
+        elif action == 3 and len(p) == 2 and p[1] == 0xA5:
+            # The reset goes out after the reply; the status in the reply is
+            # the one before it.
+            refusal = "PD is off" if off else None
+            self._pd_reset_sent = refusal is None
+        if refusal is not None:
+            return _resp(op, 1, refusal)
+        return _resp(op, 0, self._power_status())
 
     def _crash_report(self, p: bytes) -> bytes:
         return _resp(Opcode.GET_CRASHREPORT, 0, bytes(128))
@@ -2761,6 +2903,7 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.GET_PANEL_DIAG: FakeController._panel_diag,
     Opcode.GET_PANEL_TAIL: FakeController._panel_tail,
     Opcode.GET_METRONOME: FakeController._metronome,
+    Opcode.SET_POWER_INPUT: FakeController._set_power_input,
     Opcode.GET_POWER_INPUT: FakeController._power_input,
     Opcode.GET_CRASHREPORT: FakeController._crash_report,
     Opcode.SET_TELEMETRY: FakeController._set_telemetry,

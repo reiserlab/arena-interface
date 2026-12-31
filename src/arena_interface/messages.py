@@ -823,6 +823,72 @@ def get_power_input() -> Request:
     return _cmd(Opcode.GET_POWER_INPUT, requires=Feature.POWER_INPUT)
 
 
+#: Byte that confirms the two SET_POWER_INPUT actions that can cut the power.
+POWER_INPUT_CONFIRM = 0xA5
+
+
+def start_power_delivery(max_ma: int = 5000) -> Request:
+    """Start Power Delivery on the USB-C power input (SET_POWER_INPUT, action 1).
+
+    The controller asks the source for its 5 V supply with up to ``max_ma``.
+    Refused while a Power Delivery session runs. The reply is the status,
+    as GET_POWER_INPUT gives it.
+
+    Args:
+        max_ma: Most current to ask for, 100 to 5000 mA.
+    """
+    return _cmd(
+        Opcode.SET_POWER_INPUT,
+        b"\x01" + _u16(max_ma, "max_ma", 100, 5000),
+        requires=Feature.POWER_INPUT,
+    )
+
+
+def stop_power_delivery(*, force: bool = False) -> Request:
+    """Stop Power Delivery on the USB-C power input (SET_POWER_INPUT, action 0).
+
+    Back to the state after power-up: the source's default power. Once the
+    source has sent its offers, the controller refuses unless forced: a
+    source in a session that gets no answers may cut the power.
+
+    Args:
+        force: Stop also during a session.
+    """
+    if not isinstance(force, bool):  # 1 is not a confirmation
+        raise TypeError(f"force must be True or False, got {force!r}")
+    confirm = bytes([POWER_INPUT_CONFIRM]) if force else b""
+    return _cmd(Opcode.SET_POWER_INPUT, b"\x00" + confirm, requires=Feature.POWER_INPUT)
+
+
+def request_power_source(position: int, ma: int) -> Request:
+    """Ask the USB-C source for one of its offers (SET_POWER_INPUT, action 2).
+
+    Args:
+        position: Position of the offer, 1 for the first of
+            ``PowerInputStatus.sources``. The controller takes only a fixed
+            supply of about 5 V.
+        ma: Current to ask for, 100 to 5000 mA (at most what the offer has).
+    """
+    return _cmd(
+        Opcode.SET_POWER_INPUT,
+        b"\x02" + _u8(position, "position", 1, 7) + _u16(ma, "ma", 100, 5000),
+        requires=Feature.POWER_INPUT,
+    )
+
+
+def power_hard_reset() -> Request:
+    """Send a Power Delivery hard reset (SET_POWER_INPUT, action 3).
+
+    The source switches its power off and on: an arena that runs on the
+    USB-C power input restarts.
+    """
+    return _cmd(
+        Opcode.SET_POWER_INPUT,
+        bytes([0x03, POWER_INPUT_CONFIRM]),
+        requires=Feature.POWER_INPUT,
+    )
+
+
 def get_crash_report() -> Request:
     """Read the last recorded CPU fault (GET_CRASHREPORT)."""
     return _cmd(Opcode.GET_CRASHREPORT, requires=FirmwareFlag.CRASH_REPORT)
