@@ -48,7 +48,7 @@ from arena_interface import (
 from arena_interface import device as device_module
 from arena_interface import messages as m
 from arena_interface._crc import crc16_ccitt_false
-from arena_interface.protocol import GrayLevel, stream_frame_size
+from arena_interface.protocol import GrayLevel, Opcode, stream_frame_size
 from arena_interface.testing import FakeController, FakePort, make_test_pattern
 from arena_interface.transport import Transport
 
@@ -645,6 +645,195 @@ def test_active_rows_needs_the_newer_version_record() -> None:
     dev = Device.open(simulate=oldest, arena_shape=(2, 10))
     with dev, pytest.raises(UnsupportedCommand):
         dev.active_rows()
+
+
+def test_set_active_rows() -> None:
+    ctrl = FakeController(rows=4, cols=10)
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.arena_shape == (4, 10) and dev.panel_count == 40
+        rows = dev.set_active_rows(2)
+        assert (rows.rows, rows.build_rows, rows.stored) == (2, 4, True)
+        # The shape this object reports follows, without a new connection.
+        assert dev.arena_shape == (2, 10) and dev.panel_count == 20
+        assert "2x10" in dev.firmware_version
+        assert dev.panels.inventory().present == ()  # scan again
+        dev.all_on()
+        with pytest.raises(CommandError, match="Stop display") as running:
+            dev.set_active_rows(4)
+        assert running.value.status == ErrorCode.DISPLAY_ACTIVE
+        assert dev.arena_shape == (2, 10)
+        dev.all_off()
+        with pytest.raises(CommandError, match="out of range for this build"):
+            dev.set_active_rows(5)
+        sent = len(ctrl.received)
+        for rows_arg in (0, -1, 256):
+            with pytest.raises(ValueError, match="rows"):
+                dev.set_active_rows(rows_arg)
+        for rows_arg in (2.0, None, True):
+            with pytest.raises(TypeError, match="rows"):
+                dev.set_active_rows(rows_arg)  # type: ignore[arg-type]
+        assert len(ctrl.received) == sent
+        cleared = dev.clear_active_rows()
+        assert (cleared.rows, cleared.stored) == (4, False)
+        assert dev.arena_shape == (4, 10)
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.arena_shape == (4, 10)
+    # A reply that did not come: reading the setting repairs the shape.
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.set_active_rows(2).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        # The shape is read from the controller before it is used again.
+        sent = len(ctrl.received)
+        assert dev.arena_shape == (2, 10) and dev.panel_count == 20
+        assert ctrl.received[sent:] == [
+            m.get_firmware_version().frame,  # the marker after the timeout
+            m.get_active_rows().frame,
+        ]
+        assert dev.active_rows().rows == 2
+        # The reply of an earlier request is not taken for this one's. Here
+        # without what keeps it out: the transport's marker request, and
+        # the read of the rows that follows a change with no reply.
+        dev._transport.marker = dev._transport.marker_alt = None
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.set_active_rows(4).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        dev._rows_stale = False
+        with pytest.raises(ProtocolError, match="asked for 3, the reply says 4"):
+            dev.set_active_rows(3)
+        assert dev.arena_shape == (3, 10)  # read again after the mismatch
+        assert dev.active_rows().rows == 3
+        dev.clear_active_rows()
+    # A reply that did not come, then a change that is refused: the shape is
+    # the one the controller drives, not the one of before.
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.set_active_rows(2).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        with pytest.raises(CommandError, match="out of range for this build"):
+            dev.set_active_rows(5)
+        assert dev.arena_shape == (2, 10)
+        dev.clear_active_rows()
+    # The method's own reply does not come: the shape counts as not known.
+    with Device.open(simulate=ctrl) as dev:
+        dev.set_active_rows(2)
+        ctrl.response_delay = 1.2  # later than the method waits
+        with pytest.raises(DeviceTimeout):
+            dev.clear_active_rows()
+        ctrl.response_delay = 0.0
+        assert dev.firmware is not None and dev.firmware.rows == 2  # as before
+        assert dev.arena_shape == (4, 10)  # read from the controller
+        assert dev.firmware.rows == 4
+    old = FakeController(firmware_record=1)
+    with Device.open(simulate=old) as dev:
+        sent = len(old.received)
+        for call in (lambda: dev.set_active_rows(2), dev.clear_active_rows):
+            with pytest.raises(UnsupportedCommand, match="version 2 of the firmware"):
+                call()
+        assert len(old.received) == sent
+
+
+def test_changing_the_rows_closes_the_pattern() -> None:
+    """The controller still reports the frame count of the closed pattern."""
+    ctrl = FakeController(rows=4, cols=10)
+    ctrl.files["four.pat"] = make_test_pattern(4, 10, 5)
+    with Device.open(simulate=ctrl) as dev:
+        dev.patterns.refresh()
+        dev.show_pattern("four")
+        dev.all_off()
+        assert dev.frame_position.frame_count == 5
+        # A refusal changes nothing: the pattern is still open.
+        with pytest.raises(CommandError, match="out of range for this build"):
+            dev.set_active_rows(5)
+        dev.play_frames([0, 1], fps=100)
+        dev.all_off()
+        dev.set_active_rows(2)
+        assert dev.frame_position.frame_count == 5  # the firmware's number
+        sent = len(ctrl.received)
+        with pytest.raises(ValueError, match="no pattern is loaded"):
+            dev.play_frames([0, 1], fps=100)
+        assert len(ctrl.received) == sent  # no frame position was sent
+        assert ctrl.state is ArenaState.ALL_OFF
+        # One frame is refused here as well (the controller would show its
+        # error pattern), also after a raw command made this object ask
+        # the controller again.
+        with pytest.raises(ValueError, match="no pattern is loaded"):
+            dev.show_frame(0)
+        assert len(ctrl.received) == sent
+        dev.send_raw(m.get_refresh_rate().frame)
+        sent = len(ctrl.received)
+        with pytest.raises(ValueError, match="no pattern is loaded"):
+            dev.show_frame(0)
+        assert ctrl.received[sent:] == [m.get_health().frame]
+        with pytest.raises(ValueError, match="no pattern is loaded"):
+            dev.play_frames([0, 1], fps=100)
+    # A pattern opened after a row change whose reply did not come stays
+    # open: the rows are read before the pattern is opened, not after.
+    ctrl = FakeController(rows=4, cols=10)
+    ctrl.files["two.pat"] = make_test_pattern(2, 10, 5)
+    with Device.open(simulate=ctrl) as dev:
+        dev.patterns.refresh()
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.set_active_rows(2).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        dev.show_pattern("two")
+        dev.all_off()
+        assert dev.arena_shape == (2, 10)
+        dev.play_frames([0, 1], fps=100)
+        dev.all_off()
+
+
+def test_raw_row_change_that_changes_nothing() -> None:
+    """Refused, or not known to the firmware: nothing is read again for it."""
+    ctrl = FakeController(rows=4, cols=10)
+    ctrl.files["four.pat"] = make_test_pattern(4, 10, 5)
+    with Device.open(simulate=ctrl) as dev:
+        dev.patterns.refresh()
+        dev.show_pattern("four")
+        dev.all_off()
+        reply = dev.send_raw(bytes([0x02, Opcode.SET_ACTIVE_ROWS, 9]))
+        assert not reply.ok and "out of range" in reply.text
+        sent = len(ctrl.received)
+        dev.show_frame(1)  # the pattern is still open, and counted as open
+        assert ctrl.received[sent:] == [m.set_frame_position(1).frame]
+        assert dev.arena_shape == (4, 10)
+        assert len(ctrl.received) == sent + 1
+    old = FakeController(firmware_record=1)
+    with Device.open(simulate=old) as dev:
+        dev.send_raw(m.set_active_rows(2).frame)
+        sent = len(old.received)
+        dev.all_off()
+        assert dev.refresh_rate == 400
+        assert old.received[sent:] == [
+            m.all_off().frame,
+            m.get_refresh_rate().frame,
+        ]
+        # However the question came up: such firmware has one answer only.
+        dev._rows_stale = True
+        assert dev.refresh_rate == 400
+        assert not dev._rows_stale
+        assert len(old.received) == sent + 3
+
+
+def test_stop_does_not_wait_for_the_rows() -> None:
+    """Switching the arena off depends on neither the rows nor the pattern."""
+    ctrl = FakeController(rows=4, cols=10)
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.set_active_rows(2).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        sent = len(ctrl.received)
+        dev.stop()
+        dev.all_off()
+        assert m.get_active_rows().frame not in ctrl.received[sent:]
+        assert ctrl.received[-2:] == [m.stop_display().frame, m.all_off().frame]
+        assert dev.arena_shape == (2, 10)  # read now
+        assert ctrl.received[-1] == m.get_active_rows().frame
 
 
 def test_metronome_and_power_input() -> None:
@@ -2280,3 +2469,63 @@ def test_failure_of_an_earlier_stop_is_not_taken_for_this_ones(
         time.sleep(1.1)  # the late replies come in
         assert dev.refresh_rate == 400
         dev.stop()  # confirmed again
+
+
+def test_row_change_that_was_not_sent_leaves_the_pattern_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.1)
+    ctrl = FakeController(rows=4, cols=10)
+    ctrl.files["four.pat"] = make_test_pattern(4, 10, 5)
+    with Device.open(simulate=ctrl) as dev:
+        dev.patterns.refresh()
+        dev.show_pattern("four")
+        dev.all_off()
+        ctrl.response_delay = 0.5
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+        sent = len(ctrl.received)
+        # The marker is not answered in time: the command is not sent.
+        with pytest.raises(DeviceTimeout, match="does not answer"):
+            dev.set_active_rows(2)
+        with pytest.raises(DeviceTimeout, match="does not answer"):
+            dev.send_raw(m.set_active_rows(2).frame)
+        assert m.set_active_rows(2).frame not in ctrl.received[sent:]
+        # Not known (a raw command was sent), which is not "closed".
+        assert dev._frame_count is None and not dev._rows_stale
+        ctrl.response_delay = 0.0
+        time.sleep(0.6)  # the late replies come in
+        dev.show_frame(1)  # the pattern still counts as open
+        assert ctrl.received[-1] == m.set_frame_position(1).frame
+        assert dev.arena_shape == (4, 10)
+
+
+def test_frame_count_is_asked_again_after_a_change_to_the_card(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The controller can close the pattern when the card changes."""
+
+    def show() -> None:
+        dev.show_pattern(1)
+        dev.all_off()
+        assert dev._frame_count
+
+    show()
+    dev.patterns.upload("more.pat", dev.patterns.download(1))
+    assert dev._frame_count is None
+    show()
+    dev.patterns.upload("more.pat", dev.patterns.download(1), overwrite=True)
+    assert dev._frame_count is None
+    show()
+    dev.patterns.rename("more.pat", "other.pat")
+    assert dev._frame_count is None
+    show()
+    dev.patterns.delete("other.pat")
+    assert dev._frame_count is None
+    sent = len(ctrl.received)
+    with contextlib.suppress(ValueError):  # whether or not it is still open
+        dev.show_frame(0)
+    assert ctrl.received[sent] == m.get_health().frame  # asked, not assumed
+    show()
+    dev.patterns.format_card()
+    assert dev._frame_count is None

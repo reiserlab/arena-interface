@@ -819,6 +819,55 @@ def test_active_rows_of_a_build_set_to_fewer_rows() -> None:
         FakeController(rows=4, cols=10, build_rows=2)
 
 
+def test_set_active_rows() -> None:
+    ctrl = FakeController(rows=4, cols=10)
+    with Transport(FakePort(ctrl)) as link:
+        ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+        scan_id = m.decode_panel_inventory(ok(link, m.get_panel_inventory())).scan_id
+        rows = m.decode_active_rows(ok(link, m.set_active_rows(2)))
+        assert (rows.rows, rows.build_rows, rows.cols) == (2, 4, 10) and rows.stored
+        assert m.decode_firmware_version(ok(link, m.get_firmware_version())).rows == 2
+        # Other panels: the inventory and the identity records are void.
+        void = m.decode_panel_inventory(ok(link, m.get_panel_inventory()))
+        assert void.panel_count == 20 and void.scan_id == scan_id + 1
+        assert not void.flags & PanelInventoryFlag.PRESENCE_VALID
+        assert {p.status for p in void.entries} == {PanelStatus.UNKNOWN}
+        identity = m.decode_panel_identity_summary(ok(link, m.get_panel_identity()))
+        assert not identity.completed and identity.panels_read == 0
+        # The same rows again: what a new scan found stays.
+        ok(link, m.panel_inventory_scan())
+        ok(link, m.set_active_rows(2))
+        kept = m.decode_panel_inventory(ok(link, m.get_panel_inventory()))
+        assert kept.flags & PanelInventoryFlag.PRESENCE_VALID
+        # Refused: more rows than the build has, a wrong length, a display.
+        refused = raw(link, bytes([0x02, 0xD3, 5]))
+        assert (refused.status, refused.payload) == (
+            1,
+            b"rows out of range for this build",
+        )
+        assert raw(link, bytes([0x01, 0xD3])).status == 1
+        ok(link, m.all_on())
+        assert raw(link, m.set_active_rows(4).frame).status == ErrorCode.DISPLAY_ACTIVE
+        ok(link, m.all_off())
+        assert m.decode_active_rows(ok(link, m.get_active_rows())).rows == 2
+        # 0 erases the setting: every row of the build.
+        erased = m.decode_active_rows(ok(link, m.set_active_rows(0)))
+        assert (erased.rows, erased.source) == (4, RowsSource.DEFAULT)
+    # The setting is stored: a restart keeps it.
+    ctrl = FakeController(rows=4, cols=10)
+    with Transport(FakePort(ctrl)) as link:
+        ok(link, m.set_active_rows(2))
+        ok(link, m.system_reset())
+    with Transport(FakePort(ctrl)) as again:
+        assert m.decode_active_rows(ok(again, m.get_active_rows())).stored
+
+
+def test_set_active_rows_needs_the_newer_version_record() -> None:
+    ctrl = FakeController(firmware_record=1)
+    with Transport(FakePort(ctrl)) as link:
+        assert raw(link, bytes([0x02, 0xD3, 2])).status == ErrorCode.UNKNOWN_CMD
+
+
 def test_metronome_counts_frames(link: Transport, ctrl: FakeController) -> None:
     idle = m.decode_metronome(ok(link, m.get_metronome()))
     assert not idle.sending and idle.metronome_hz == 8000

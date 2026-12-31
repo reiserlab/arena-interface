@@ -168,6 +168,7 @@ _GATES: dict[int, Requirement] = {
     Opcode.GET_DIO34_PWM: Feature.DIO34_PWM,
     Opcode.GET_POWER_INPUT: Feature.POWER_INPUT,
     Opcode.GET_ACTIVE_ROWS: FirmwareRecord(2),
+    Opcode.SET_ACTIVE_ROWS: FirmwareRecord(2),
     Opcode.PANEL_INVENTORY_SCAN: Feature.PANEL_INVENTORY,
     Opcode.GET_PANEL_INVENTORY: Feature.PANEL_INVENTORY,
     Opcode.GET_PANEL_IDENTITY: Feature.PANEL_IDENTITY,
@@ -535,6 +536,9 @@ class FakeController:
         self._ain_log_lost = 0  # intervals that were not kept
         self._panel_messages = 0.0  # frames the panels got since the start
         self._open: _OpenPattern | None = None
+        # Frames of the pattern opened last: the firmware keeps the
+        # number when the pattern is closed.
+        self._last_frames = 0
         self._pattern_id = 0
         self._cur_frame = 0
         self._frame_rate = 0
@@ -801,6 +805,7 @@ class FakeController:
             frame_size=FRAME_PREFIX_SIZE + data[8] * data[9] * block + 2,
             sent_panels=self.panel_count,
         )
+        self._last_frames = self._open.frame_count
         self._refresh_hz = (
             self._refresh_hz if self._refresh_explicit else self._default_refresh(gray)
         )
@@ -1169,9 +1174,12 @@ class FakeController:
         return _resp(op)
 
     def _get_frame_position(self, p: bytes) -> bytes:
-        count = self._open.frame_count if self._open else 0
+        # As the firmware: the count of the pattern opened last, also
+        # after that pattern was closed.
         return _resp(
-            Opcode.GET_FRAME_POSITION, 0, struct.pack("<HH", self._cur_frame, count)
+            Opcode.GET_FRAME_POSITION,
+            0,
+            struct.pack("<HH", self._cur_frame, self._last_frames),
         )
 
     def _psram_index(self, p: bytes) -> bytes:
@@ -2085,6 +2093,53 @@ class FakeController:
             bytes([self.rows, self.build_rows, self.cols, self.rows_source]),
         )
 
+    def _set_active_rows(self, p: bytes) -> bytes:
+        op = Opcode.SET_ACTIVE_ROWS
+        if len(p) != 1:
+            return _resp(op, 1, "Expected [02 D3 rows]")
+        if self._display_running():
+            return _resp(
+                op,
+                ErrorCode.DISPLAY_ACTIVE,
+                "Stop display before changing the active rows",
+            )
+        if p[0] > self.build_rows:
+            return _resp(op, 1, "rows out of range for this build")
+        panels_before = self.panel_count
+        if p[0] == 0:  # erase the stored setting: every row of the build
+            self.rows, self.rows_source = self.build_rows, RowsSource.DEFAULT
+        else:
+            self.rows, self.rows_source = p[0], RowsSource.STORED
+        # Nothing checked against the old rows is used again: the open
+        # pattern, a refresh rate the new number of panels cannot send, and
+        # what the panels received last.
+        self._open = None
+        if (
+            self._metronome_rules
+            and self._refresh_explicit
+            and not self._rate_valid(self._refresh_hz)
+        ):
+            self._refresh_explicit = False
+            self._refresh_hz = _MODE_TABLE[self._op_mode][1]
+        self._reply_known = False
+        if self.panel_count != panels_before:
+            # Other panels: the inventory and the identity records are void
+            # until a host scans again.
+            self._panel_status = {
+                number: PanelStatus.UNKNOWN for number in range(1, self.panel_count + 1)
+            }
+            self._panel_fp = {}
+            self._inventory_flags = PanelInventoryFlag(0)
+            self._fingerprint_ref = self._fingerprint_len = 0
+            self._fp_reads_left = None
+            self._scan_id = (self._scan_id + 1) & 0xFF
+            self._identity = {}
+            self._identity_done = False
+            self._identity_reads_left = None
+        return _resp(
+            op, 0, bytes([self.rows, self.build_rows, self.cols, self.rows_source])
+        )
+
     def _set_metronome(self, p: bytes) -> bytes:
         op = Opcode.SET_METRONOME
         if len(p) != 1 or p[0] & ~0x01:
@@ -2697,6 +2752,7 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.GET_FIRMWARE_VERSION: FakeController._firmware_version,
     Opcode.GET_HEALTH: FakeController._health,
     Opcode.GET_ACTIVE_ROWS: FakeController._active_rows,
+    Opcode.SET_ACTIVE_ROWS: FakeController._set_active_rows,
     Opcode.PANEL_INVENTORY_SCAN: FakeController._inventory_scan,
     Opcode.GET_PANEL_INVENTORY: FakeController._get_inventory,
     Opcode.GET_PANEL_IDENTITY: FakeController._panel_identity,

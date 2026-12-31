@@ -651,6 +651,18 @@ def test_new_identity_requests() -> None:
     assert m.get_power_input().requires is Feature.POWER_INPUT
 
 
+def test_set_active_rows_request() -> None:
+    assert m.set_active_rows(2).frame == bytes([0x02, 0xD3, 2])
+    assert m.set_active_rows(0).frame == bytes([0x02, 0xD3, 0])  # erase
+    assert m.set_active_rows(2).requires == m.FirmwareRecord(2)
+    for rows in (-1, 256):
+        with pytest.raises(ValueError, match="rows"):
+            m.set_active_rows(rows)
+    for rows in (2.0, "2", True):
+        with pytest.raises(TypeError, match="rows"):
+            m.set_active_rows(rows)  # type: ignore[arg-type]
+
+
 def test_decode_active_rows() -> None:
     rows = m.decode_active_rows(bytes([2, 4, 10, 1]))
     assert (rows.rows, rows.build_rows, rows.cols) == (2, 4, 10)

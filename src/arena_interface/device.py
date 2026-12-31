@@ -104,6 +104,7 @@ from .protocol import (
     Opcode,
     OperatingMode,
     PanelScan,
+    RowsSource,
     TrialMode,
     stream_frame_size,
 )
@@ -214,7 +215,12 @@ class Device:
         self._simulator = simulator
         self._port_name = transport.name
         self._user_shape = arena_shape
+        # Frames of the pattern that is open: None = not known (ask the
+        # controller), 0 = none is open.
         self._frame_count: int | None = None
+        # A command that changes the active rows was sent and its outcome
+        # is not known: read the setting before the shape is used.
+        self._rows_stale = False
         if transport.marker is None:
             transport.marker = _MARKER
         self.patterns = PatternLibrary(self)
@@ -395,6 +401,7 @@ class Device:
         self.firmware: FirmwareVersion | None = firmware
         """Firmware build identity, or None if the firmware cannot report it."""
         self._boot_time: float | None = boot_time
+        self._rows_stale = False
         _set_markers(self._transport, firmware is not None)
 
     def close(self) -> None:
@@ -504,6 +511,7 @@ class Device:
         For a caller that times its exchange. Call with the lock.
         """
         self._transport.settle()
+        self._settle_rows()
 
     def send_raw(self, frame: bytes, *, timeout: float = m.DEFAULT_TIMEOUT) -> Response:
         """Send a command as bytes and return the reply as it is.
@@ -554,19 +562,38 @@ class Device:
         """
         frame = bytes(frame)
         expect = _raw_frame_opcode(frame)
-        if expect == STREAM_FRAME_OPCODE:
-            largest = stream_frame_size(self.panel_count or 20, GrayLevel.GS16)
-            if len(frame) - 3 > largest:
-                raise ValueError(
-                    f"stream payload of {len(frame) - 3} bytes is larger than a "
-                    f"frame of this arena ({largest}); the controller's buffer "
-                    "may not hold it"
-                )
         with self._lock:
             if not self._transport.is_open:
                 raise DeviceDisconnected(f"{self._port_name} is closed")
+            if expect == STREAM_FRAME_OPCODE:
+                largest = stream_frame_size(self.panel_count or 20, GrayLevel.GS16)
+                if len(frame) - 3 > largest:
+                    raise ValueError(
+                        f"stream payload of {len(frame) - 3} bytes is larger than "
+                        f"a frame of this arena ({largest}); the controller's "
+                        "buffer may not hold it"
+                    )
+            # The recovery after an earlier timeout now: when it fails, the
+            # command is not sent, and nothing it would change is forgotten.
+            self._transport.settle()
+            self._settle_rows(expect)
+            before = self._frame_count, self._rows_stale
             self._frame_count = None  # the command may load another pattern
-            return self._transport.request(frame, expect=expect, timeout=timeout)
+            # Firmware without the command changes nothing (and has nothing
+            # to read the rows with afterwards).
+            needs = m.get_active_rows().requires
+            sets_rows = expect == Opcode.SET_ACTIVE_ROWS and (
+                needs is None or self.supports(needs)
+            )
+            if sets_rows:
+                # It may change the grid, and it closes the pattern.
+                self._rows_stale = True
+                self._frame_count = 0
+            reply = self._transport.request(frame, expect=expect, timeout=timeout)
+            if sets_rows and not reply.ok:
+                # Refused: the rows and the pattern are as they were.
+                self._frame_count, self._rows_stale = before
+            return reply
 
     def reset(self) -> None:
         """Reboot the controller (SYSTEM_RESET).
@@ -674,7 +701,20 @@ class Device:
 
     @property
     def arena_shape(self) -> tuple[int, int] | None:
-        """``(rows, cols)`` of panels the firmware drives, if known."""
+        """``(rows, cols)`` of panels the firmware drives, if known.
+
+        After a command that sets the active rows and whose outcome is not
+        known (its reply did not come), the setting is read from the
+        controller first. While the connection is closed, this is the shape
+        last known; ``reconnect()`` reads it again.
+
+        Raises:
+            DeviceError: That reading failed: the shape is not known.
+        """
+        if self._rows_stale and self.is_open:
+            with self._lock:
+                if self._rows_stale:
+                    self.active_rows()
         if self.firmware:
             return self.firmware.rows, self.firmware.cols
         return self._user_shape
@@ -685,10 +725,139 @@ class Device:
         One build drives an arena with fewer rows than it was built for when
         it is set so; ``arena_shape`` already follows the setting.
 
+        Reading it also brings this object up to date (``arena_shape``,
+        ``panel_count``). After a ``set_active_rows`` whose reply did not
+        come, ``arena_shape`` does this by itself.
+
         Raises:
             UnsupportedCommand: The firmware does not report the setting.
         """
-        return m.decode_active_rows(self._send(m.get_active_rows()).payload)
+        with self._lock:
+            active = m.decode_active_rows(self._send(m.get_active_rows()).payload)
+            self._took_rows(active)
+        return active
+
+    def _settle_rows(self, opcode: int | None = None) -> None:
+        """Before a command: read the active rows if their state is not known.
+
+        Call with the lock. After a row change whose reply did not come,
+        the controller may drive other rows than this object assumes and
+        have closed the pattern; a command sent in that state would be
+        checked against the wrong arena, and a pattern opened by it would
+        count as closed once the rows are read. The commands that switch
+        the arena off do not wait for that reading: they depend on neither.
+        """
+        if self._rows_stale and opcode not in (
+            Opcode.GET_ACTIVE_ROWS,
+            Opcode.SET_ACTIVE_ROWS,
+            Opcode.STOP_DISPLAY,
+            Opcode.ALL_OFF,
+        ):
+            try:
+                self.active_rows()
+            except UnsupportedCommand:
+                # Firmware without the setting: there is one answer only.
+                self._rows_stale = False
+
+    def _took_rows(self, active: ActiveRows) -> None:
+        """Follow the rows the controller says it drives."""
+        self._rows_stale = False
+        if self.firmware is not None and self.firmware.rows != active.rows:
+            # The version record follows the setting; so does arena_shape.
+            # The controller closed the pattern when the rows changed. (Its
+            # GET_FRAME_POSITION still gives the frame count of that
+            # pattern, so the count is set here, not asked for.)
+            self.firmware = replace(self.firmware, rows=active.rows)
+            self._frame_count = 0
+
+    def set_active_rows(self, rows: int) -> ActiveRows:
+        """Store how many panel rows the controller drives.
+
+        For an arena with fewer rows of panels than the firmware build can
+        drive. The controller keeps the setting over a restart, so set it
+        once for an arena, not in every run. ``arena_shape`` and
+        ``panel_count`` follow at once.
+
+        Stop the display first, and a background player too
+        (``start_frames``, ``start_images``): its next frame would go to a
+        pattern that is closed, or have the size of the other arena, and the
+        controller would show its error pattern. The controller closes the
+        pattern that was open. When the number of panels changes, what the
+        controller knew of the panels is void: scan again
+        (``panels.scan()``).
+
+        Args:
+            rows: Panel rows to drive, 1 up to ``active_rows().build_rows``.
+
+        Returns:
+            The setting now in force.
+
+        Raises:
+            UnsupportedCommand: The firmware does not have the setting.
+            CommandError: The display runs (``ErrorCode.DISPLAY_ACTIVE``),
+                the build cannot drive that many rows, or the controller
+                could not store the setting. The rows it drives and the
+                pattern are then as before. (After a failed store, the
+                controller may all the same start with the new rows the
+                next time: read ``active_rows()`` after a restart.)
+            DeviceTimeout: The reply did not come. Whether the controller
+                changed the rows is then not known: ``arena_shape`` reads
+                the setting from the controller before it answers again,
+                and the pattern counts as closed (show it again).
+        """
+        m.set_active_rows(rows)  # the type and the range
+        if rows == 0:  # on the wire, 0 erases the setting
+            raise ValueError("rows must be 1 or more (clear_active_rows() erases)")
+        return self._store_active_rows(rows)
+
+    def clear_active_rows(self) -> ActiveRows:
+        """Erase the stored number of panel rows: every row of the build.
+
+        As ``set_active_rows`` in everything else.
+        """
+        return self._store_active_rows(0)
+
+    def _store_active_rows(self, rows: int) -> ActiveRows:
+        request = m.set_active_rows(rows)
+        with self._lock:
+            self._gate(request)
+            if self._rows_stale:
+                # The outcome of an earlier change is not known: read the
+                # rows first, so that a refusal of this one leaves the truth.
+                self.active_rows()
+            if not self._transport.is_open:
+                raise DeviceDisconnected(f"{self._port_name} is closed")
+            # The recovery after an earlier timeout now: when it fails, the
+            # command is not sent, and the pattern stays open.
+            self._transport.settle()
+            # The controller closes the pattern when it takes the command.
+            # Until the outcome is known, the pattern counts as closed and
+            # the shape as not known.
+            open_frames, self._frame_count = self._frame_count, 0
+            self._rows_stale = True
+            try:
+                reply = self._send(request)
+            except CommandError:
+                # Refused: the rows and the pattern are as they were.
+                self._frame_count, self._rows_stale = open_frames, False
+                raise
+            active = m.decode_active_rows(reply.payload)
+            asked = active.build_rows if rows == 0 else rows
+            source = RowsSource.DEFAULT if rows == 0 else RowsSource.STORED
+            if active.rows != asked or active.source != source:
+                # The reply of an earlier request. The one to this request
+                # may still come: drop it, then read what the controller
+                # drives now, so that arena_shape is right all the same.
+                self._drop_late()
+                with contextlib.suppress(DeviceError):
+                    self.active_rows()
+                raise ProtocolError(
+                    f"active rows: asked for {rows or 'the default'}, the reply "
+                    f"says {active.rows} (source {active.source!r})"
+                )
+            self._took_rows(active)
+            self._frame_count = 0
+        return active
 
     @property
     def panel_count(self) -> int | None:
@@ -936,18 +1105,34 @@ class Device:
         """Show one frame of the loaded pattern (the first frame is 0).
 
         Raises:
-            ValueError: If the index is beyond the loaded pattern (checked
-                locally, because the controller would stop the display).
-            CommandError: If no pattern is loaded.
+            ValueError: If no pattern is loaded, or the index is beyond the
+                loaded pattern (checked locally, because the controller
+                would show its error pattern).
         """
         with self._lock:
-            count = self._frame_count
-            if count is None:  # not loaded through this object: ask
-                count = self.frame_position.frame_count
-                self._frame_count = count or None
-            if count and not 0 <= index < count:
+            count = self._open_frames()
+            if not count:
+                raise ValueError(
+                    "no pattern is loaded; call show_pattern() or start_trial()"
+                )
+            if not 0 <= index < count:
                 raise ValueError(f"frame index must be 0..{count - 1}, got {index}")
             self._send(m.set_frame_position(index))
+
+    def _open_frames(self) -> int:
+        """Frames of the pattern that is open, 0 if none is. Call with the lock."""
+        count = self._frame_count
+        if count is None:  # not opened through this object: ask
+            if (
+                self.supports(Capability.HEALTH)
+                and not self.diagnostics.health().pattern_open
+            ):
+                # GET_FRAME_POSITION would still give the frame count of a
+                # pattern that was closed.
+                return 0
+            count = self.frame_position.frame_count
+            self._frame_count = count or None
+        return count
 
     @property
     def frame_position(self) -> FramePosition:
@@ -965,15 +1150,16 @@ class Device:
         Raises:
             ValueError: If the size does not match the arena.
         """
-        panels = self.panel_count
-        if panels is not None:
-            sizes = {stream_frame_size(panels, g) for g in GrayLevel}
-            if len(payload) not in sizes:
-                raise ValueError(
-                    f"a frame for {panels} panels is {sorted(sizes)} bytes, "
-                    f"got {len(payload)}"
-                )
-        self._send(m.stream_frame(payload))
+        with self._lock:  # the arena must not change between check and send
+            panels = self.panel_count
+            if panels is not None:
+                sizes = {stream_frame_size(panels, g) for g in GrayLevel}
+                if len(payload) not in sizes:
+                    raise ValueError(
+                        f"a frame for {panels} panels is {sorted(sizes)} bytes, "
+                        f"got {len(payload)}"
+                    )
+            self._send(m.stream_frame(payload))
 
     def stream_image(
         self,
@@ -1008,15 +1194,16 @@ class Device:
             origin=origin,
             brightness_range=brightness_range,
         )
-        shape = self.arena_shape
-        if shape is not None:
-            frame = frame.fit_to(*shape)
-        elif frame.arena.panel_count != 20:
-            raise ValueError(
-                "this firmware does not report its panel grid; pass arena_shape to "
-                "Device.open() to stream images that are not 20 panels"
-            )
-        self._send(m.stream_frame(frame.stream_payload(0)))
+        with self._lock:  # the arena must not change between fit and send
+            shape = self.arena_shape
+            if shape is not None:
+                frame = frame.fit_to(*shape)
+            elif frame.arena.panel_count != 20:
+                raise ValueError(
+                    "this firmware does not report its panel grid; pass arena_shape "
+                    "to Device.open() to stream images that are not 20 panels"
+                )
+            self._send(m.stream_frame(frame.stream_payload(0)))
 
     def show_panel_frame(
         self, index: int, brightness_range: int = DEFAULT_BRIGHTNESS_RANGE
@@ -1329,9 +1516,8 @@ class Device:
             self._check_refresh_rate(refresh_rate)  # before a pattern is shown
         if pattern is not None:
             self.show_pattern(pattern)
-        count = self._frame_count
-        if count is None:
-            count = self.frame_position.frame_count
+        with self._lock:
+            count = self._open_frames()
         if not count:
             raise ValueError(
                 "no pattern is loaded; pass pattern= or call show_pattern()"
@@ -1556,6 +1742,7 @@ class Device:
             self._gate(req)
             if not self._transport.is_open:
                 raise DeviceDisconnected(f"{self._port_name} is closed")
+            self._settle_rows(req.opcode)
             if req.exchange is m.Exchange.BULK_WRITE:
                 reply = self._transport.request_bulk_write(
                     req.frame, req.data, expect=req.opcode, timeout=req.timeout
@@ -1569,6 +1756,7 @@ class Device:
     def _bulk_read(self, req: Request) -> bytes:
         with self._lock:
             self._gate(req)
+            self._settle_rows(req.opcode)
             header, data = self._transport.request_bulk_read(
                 req.frame, expect=req.opcode, timeout=req.timeout
             )
@@ -2006,6 +2194,8 @@ class PatternLibrary:
                 data = data.to_bytes()
             self._dev._gate(m.set_pattern_file(0, data))
             self._check_file(data)
+            # A change to the card can close the pattern that is open.
+            self._dev._frame_count = None
             existing = self.find(name)
             if existing is not None:
                 if not overwrite:
@@ -2033,6 +2223,7 @@ class PatternLibrary:
         """
         with self._dev._lock:
             pattern_id = self._id(pattern)
+            self._dev._frame_count = None  # as upload
             new_id = m.decode_u16(
                 self._dev._send(m.set_pattern_filename(pattern_id, name)).payload
             )
@@ -2057,12 +2248,15 @@ class PatternLibrary:
             None 1
         """
         with self._dev._lock:
-            self._dev._send(m.delete_pattern_file(self._id(pattern)))
+            pattern_id = self._id(pattern)
+            self._dev._frame_count = None  # as upload
+            self._dev._send(m.delete_pattern_file(pattern_id))
             self.refresh()
 
     def format_card(self) -> None:
         """Erase the whole SD card: patterns, panel firmware and manifests."""
         with self._dev._lock:
+            self._dev._frame_count = None  # as upload
             self._dev._send(m.purge_memory())
             self.refresh()
 

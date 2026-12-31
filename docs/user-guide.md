@@ -704,6 +704,13 @@ if dev.supports(FirmwareRecord(2)):
     print(rows.rows, rows.build_rows, rows.stored)
 ```
 
+One firmware build drives an arena with fewer rows of panels than it was
+built for. `dev.set_active_rows(2)` stores the number of rows in the
+controller, where it stays over a restart: set it once for an arena, with
+the display stopped. `dev.arena_shape` follows at once, and what the
+controller knew of the panels is void: scan again with `dev.panels.scan()`.
+`dev.clear_active_rows()` erases the setting (every row of the build).
+
 Each of these calls is one request on the same link as the display commands,
 and the controller records every command in its telemetry ring. Read them
 before and after a trial, not at a high rate during one.

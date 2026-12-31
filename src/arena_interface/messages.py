@@ -789,6 +789,21 @@ def get_active_rows() -> Request:
     return _cmd(Opcode.GET_ACTIVE_ROWS, requires=FirmwareRecord(2))
 
 
+def set_active_rows(rows: int) -> Request:
+    """Store how many panel rows the controller drives (SET_ACTIVE_ROWS).
+
+    The setting is stored in the controller and stays over a restart. The
+    display must be stopped. The reply is as for GET_ACTIVE_ROWS.
+
+    Args:
+        rows: Panel rows to drive, 1 up to the rows of the build. 0 erases
+            the stored setting: every row of the build.
+    """
+    return _cmd(
+        Opcode.SET_ACTIVE_ROWS, _u8(rows, "rows", 0), requires=FirmwareRecord(2)
+    )
+
+
 def get_metronome() -> Request:
     """Read the counters of the send clock (GET_METRONOME)."""
     return _cmd(Opcode.GET_METRONOME, requires=Feature.MODES)
