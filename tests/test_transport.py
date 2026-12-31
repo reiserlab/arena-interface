@@ -56,16 +56,42 @@ def test_request_logs_diagnostic_lines(caplog: pytest.LogCaptureFixture) -> None
     assert "[42] [cmd] hi" in caplog.text
 
 
-def test_request_timeout_discards_partial_input() -> None:
+def test_part_of_a_reply_and_nothing_more_closes_the_port() -> None:
     port = ScriptedPort(lambda _: bytes([5, 0, 0x88]))  # truncated frame
     t = Transport(port)
     start = time.monotonic()
-    with pytest.raises(DeviceTimeout, match=r"0x88.*3 unparsed"):
+    with pytest.raises(DeviceTimeout, match=r"0x88.*part of a reply came: 3 byte"):
         t.request(encode_binary(0x88, b"\x01\x00"), expect=0x88, timeout=0.1)
     assert time.monotonic() - start < 1.0
-    # The leftover bytes are gone, so the next exchange is clean.
+    assert t.is_open
+    # The rest never comes. What follows could not be understood: the next
+    # exchange sends nothing and closes the port.
     port.handler = lambda _: response(0x80, payload=b"\x02\x00")
-    assert t.request(encode_binary(0x80), expect=0x80).payload == b"\x02\x00"
+    with pytest.raises(DeviceTimeout, match="part of a reply.*connection was closed"):
+        t.request(encode_binary(0x80), expect=0x80)
+    assert port.written == [encode_binary(0x88, b"\x01\x00")]
+    assert not t.is_open
+
+
+@pytest.mark.parametrize("marker", [None, encode_binary(0xC2)])
+def test_rest_of_a_cut_reply_is_not_read_as_replies(marker: bytes | None) -> None:
+    """A reply stays one piece: its last bytes are not replies of their own."""
+    whole = response(0x88, payload=b"\x02\x00\x16")  # ends like a reply to 0x16
+    port = ScriptedPort(lambda _: whole[:3])
+    t = Transport(port, marker=marker)
+    with pytest.raises(DeviceTimeout, match="part of a reply"):
+        t.request(encode_binary(0x88, b"\x01\x00"), expect=0x88, timeout=0.05)
+    port.push(whole[3:])  # after the timeout
+
+    def answer(frame: bytes) -> bytes:
+        if frame == marker:
+            return response(0xC2, payload=b"id")
+        return response(0x16, status=1, payload=b"its own")
+
+    port.handler = answer
+    reply = t.request(encode_binary(0x16, b"\x00\x00"), expect=0x16)
+    assert (reply.status, reply.payload) == (1, b"its own")
+    assert t.is_open
 
 
 def test_timeout_is_a_device_error_and_builtin_timeout() -> None:
@@ -310,7 +336,13 @@ def test_trace_shows_what_a_timeout_left_behind() -> None:
     t = Transport(port, trace=hook)
     with pytest.raises(DeviceTimeout):
         t.request(encode_binary(0x88, b"\x01\x00"), expect=0x88, timeout=0.05)
-    assert events == [("tx", b"\x03\x88\x01\x00"), ("drop", b"\x05\x00\x88")]
+    # The part of a reply waits for its rest ...
+    assert events == [("tx", b"\x03\x88\x01\x00")]
+    # ... and is shown when the transport gives up on it.
+    with pytest.raises(DeviceTimeout, match="part of a reply"):
+        t.resync(quiet=0.05)
+    assert events[1:] == [("drop", b"\x05\x00\x88")]
+    assert not t.is_open
 
 
 # -- after a timeout ----------------------------------------------------------
@@ -345,6 +377,475 @@ def test_reply_that_arrives_while_waiting_for_quiet_is_dropped() -> None:
     start = time.monotonic()
     assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
     assert time.monotonic() - start < 0.2
+
+
+_MARKER = encode_binary(0xC2)
+_ALT = encode_binary(0xC0)  # a second marker, of another command
+
+
+def test_marker_answer_proves_that_a_late_reply_has_come() -> None:
+    """A reply later than the quiet time is not taken for the next reply."""
+    events, hook = _recorder()
+    port = ScriptedPort()
+    t = Transport(port, trace=hook, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+
+    # The controller is busy with the first request for 0.6 s more, longer
+    # than the quiet time. Then it answers what it got, in that order.
+    def controller(frame: bytes) -> bytes:
+        if frame == _MARKER:
+            late = response(0x72, payload=b"old!") + response(0xC2, payload=b"id")
+            threading.Timer(0.6, port.push, [late]).start()
+            return b""
+        return response(frame[1], payload=b"new!")
+
+    port.handler = controller
+    start = time.monotonic()
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert 0.8 < time.monotonic() - start < 2.5  # 0.3 s of quiet, then 0.6 s
+    assert port.written == [encode_binary(0x72), _MARKER, encode_binary(0x72)]
+    assert ("rx", response(0x72, payload=b"old!")) in events  # read and skipped
+    # Only the first exchange after the timeout sends a marker.
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert port.written[3:] == [encode_binary(0x72)]
+
+
+def test_nothing_is_sent_while_the_marker_is_not_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(transport_module, "MARKER_TIMEOUT", 0.1)
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    assert not t.marker_unanswered
+    with pytest.raises(DeviceTimeout, match="does not answer after an exchange"):
+        t.request(encode_binary(0x10), expect=0x10)
+    assert port.written == [encode_binary(0x72), _MARKER]  # 0x10 was not sent
+    assert t.marker_unanswered
+    # No second marker: its answer could not be told from the first one's.
+    with pytest.raises(DeviceTimeout, match="does not answer after an exchange"):
+        t.request(encode_binary(0x10), expect=0x10)
+    assert port.written == [encode_binary(0x72), _MARKER]
+    # The controller is back. The late reply is read and skipped, and the
+    # answer to the marker is the proof: nothing is dropped unread.
+    port.push(response(0x72, payload=b"old!") + response(0xC2))
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert port.written[2:] == [encode_binary(0x72)]
+    assert not t.marker_unanswered
+
+
+def test_a_late_marker_answer_is_no_proof_for_a_later_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two timeouts in a row: each recovery has its own proof.
+
+    With a marker for each try, the answer to the second one would still be
+    on its way when the first one's is taken, and would pass for the proof
+    after the next timeout, before the reply that timed out.
+    """
+    monkeypatch.setattr(transport_module, "MARKER_TIMEOUT", 0.1)
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x9A), expect=0x9A)  # the marker gets no answer
+    assert port.written == [encode_binary(0x72), _MARKER]
+    # The controller answers what it holds, and is slow with the next request.
+    port.push(response(0x72, payload=b"old!") + response(0xC2))
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x9A, b"\x02"), expect=0x9A, timeout=0.05)
+    assert port.written[2:] == [encode_binary(0x9A, b"\x02")]
+
+    # Then it answers in order: that request first, then the new marker.
+    def controller(frame: bytes) -> bytes:
+        if frame == _MARKER:
+            return response(0x9A, payload=b"accepted") + response(0xC2)
+        return response(frame[1], status=1, payload=b"refused")
+
+    port.handler = controller
+    reply = t.request(encode_binary(0x9A, b"\x00"), expect=0x9A)
+    assert (reply.status, reply.payload) == (1, b"refused")  # its own reply
+    assert port.written[3:] == [_MARKER, encode_binary(0x9A, b"\x00")]
+
+
+def test_marker_of_another_command_after_its_own_timed_out() -> None:
+    """The late reply to a request of the marker's command is no proof."""
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER, marker_alt=_ALT)
+    with pytest.raises(DeviceTimeout):
+        t.request(_MARKER, expect=0xC2, timeout=0.05)
+
+    # The controller answers 0.5 s later, in the order it received.
+    def controller(frame: bytes) -> bytes:
+        if frame == _ALT:
+            late = response(0xC2, payload=b"old!") + response(0xC0, payload=b"mark")
+            threading.Timer(0.5, port.push, [late]).start()
+            return b""
+        return response(frame[1], payload=b"new!")
+
+    port.handler = controller
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    # The late reply is not left for a later request of that command.
+    assert t.request(_MARKER, expect=0xC2).payload == b"new!"
+    assert port.written == [_MARKER, _ALT, encode_binary(0x72), _MARKER]
+
+
+def test_quiet_line_only_when_no_marker_can_serve() -> None:
+    """One marker, and a request of its command timed out: as without one."""
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(_MARKER, expect=0xC2, timeout=0.05)
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert port.written == [_MARKER, encode_binary(0x72)]
+    assert not t.marker_unanswered
+    # The quiet line proved nothing about the reply of the marker's
+    # command, so the marker stays out of use after the next timeout.
+    port.handler = lambda frame: b""
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert port.written[2:] == [encode_binary(0x72), encode_binary(0x72)]
+    assert t.reply_pending(0xC2)
+
+
+def test_late_reply_of_the_marker_command_is_no_proof() -> None:
+    """The reply to a request of the marker's command comes very late."""
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(_MARKER, expect=0xC2, timeout=0.05)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x16, b"\x90\x01"), expect=0x16, timeout=0.05)
+    # Now the first reply comes. It is not taken for a marker's answer: no
+    # marker was sent, and the request that follows waits for its own reply.
+    port.handler = lambda frame: response(0xC2, payload=b"old!")
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x16, b"\x8f\x01"), expect=0x16, timeout=0.05)
+    assert _MARKER not in port.written[1:]
+
+
+def test_no_marker_once_a_request_of_each_command_timed_out() -> None:
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER, marker_alt=_ALT)
+    with pytest.raises(DeviceTimeout):
+        t.request(_MARKER, expect=0xC2, timeout=0.05)
+    with pytest.raises(DeviceTimeout):
+        t.request(_ALT, expect=0xC0, timeout=0.05, settle=False)
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    # Both commands timed out: the quiet line, and no marker.
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert port.written == [_MARKER, _ALT, encode_binary(0x72)]
+    port.handler = lambda frame: b""
+    with pytest.raises(DeviceTimeout):
+        t.request(_MARKER, expect=0xC2, timeout=0.05)
+    assert port.written[3:] == [_MARKER]  # the request, not a marker
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    # Still none: a reply of either command may come.
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert port.written[4:] == [encode_binary(0x72)]
+
+
+def test_marker_serves_again_after_the_answer_to_another() -> None:
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(_MARKER, expect=0xC2, timeout=0.05)
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    t.marker_alt = _ALT  # a marker of a command that did not time out
+    for marker in (_ALT, _MARKER):
+        port.handler = lambda frame: b""
+        with pytest.raises(DeviceTimeout):
+            t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+        port.handler = lambda frame: response(frame[1], payload=b"new!")
+        assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+        assert port.written[-2:] == [marker, encode_binary(0x72)]
+    assert not t.reply_pending(0xC2)
+
+
+def test_other_marker_after_one_that_was_not_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A controller that was away for a moment never saw the first marker."""
+    monkeypatch.setattr(transport_module, "MARKER_TIMEOUT", 0.1)
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER, marker_alt=_ALT)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    with pytest.raises(DeviceTimeout, match="does not answer after an exchange"):
+        t.request(encode_binary(0x10), expect=0x10)
+    assert port.written == [encode_binary(0x72), _MARKER]
+    # It is back. The first marker is never answered; the second one is.
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x10), expect=0x10).payload == b"new!"
+    assert port.written[2:] == [_ALT, encode_binary(0x10)]
+    assert not t.marker_unanswered
+    # All is as before the timeout: the first marker serves again.
+    port.handler = lambda frame: b""
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x10), expect=0x10).payload == b"new!"
+    assert port.written[4:] == [encode_binary(0x72), _MARKER, encode_binary(0x10)]
+
+
+def test_marker_answer_says_nothing_about_a_request_sent_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request that did not wait for the marker's answer has its own reply."""
+    monkeypatch.setattr(transport_module, "MARKER_TIMEOUT", 0.1)
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    with pytest.raises(DeviceTimeout, match="does not answer after an exchange"):
+        t.request(encode_binary(0x10), expect=0x10)
+    # Sent all the same (a stop, say), and not answered in time either.
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x30), expect=0x30, timeout=0.05, settle=False)
+    assert port.written == [encode_binary(0x72), _MARKER, encode_binary(0x30)]
+    # The marker's answer comes. The reply to 0x30 is still on its way: it
+    # comes before the answer to a second marker.
+    port.push(response(0xC2, payload=b"id"))
+    port.handler = lambda frame: (
+        response(0x30, payload=b"late") + response(0xC2, payload=b"id")
+        if frame == _MARKER
+        else response(0x30, status=1, payload=b"its own")
+    )
+    reply = t.request(encode_binary(0x30), expect=0x30)
+    assert (reply.status, reply.payload) == (1, b"its own")
+    assert port.written[3:] == [_MARKER, encode_binary(0x30)]
+    assert not t.marker_unanswered
+
+
+def test_recovery_at_a_time_of_the_callers_choosing() -> None:
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    t.settle()  # nothing to do
+    assert port.written == []
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    port.handler = lambda frame: response(frame[1])
+    t.settle()
+    assert port.written == [encode_binary(0x72), _MARKER]
+    assert t.request(encode_binary(0x10), expect=0x10).ok
+    assert port.written[2:] == [encode_binary(0x10)]
+
+
+def test_open_checks_the_markers_before_the_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_port(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the port was opened")
+
+    monkeypatch.setattr(serial, "Serial", no_port)
+    with pytest.raises(ValueError, match="whole command"):
+        Transport.open("/dev/null", marker=b"\x02\xc2")
+    with pytest.raises(ValueError, match="whole command"):
+        Transport.open("/dev/null", marker_alt=b"\x02\xc2")
+
+
+def test_no_third_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With both markers out, the answer to the one sent last is the proof."""
+    monkeypatch.setattr(transport_module, "MARKER_TIMEOUT", 0.1)
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER, marker_alt=_ALT)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    for _ in range(3):
+        with pytest.raises(DeviceTimeout, match="does not answer after an exchange"):
+            t.request(encode_binary(0x10), expect=0x10)
+    assert port.written == [encode_binary(0x72), _MARKER, _ALT]
+    # The answer to the first marker says nothing about the second one,
+    # which is still to be answered and must not be left on its way.
+    port.push(response(0x72, payload=b"old!") + response(0xC2))
+    with pytest.raises(DeviceTimeout, match="does not answer after an exchange"):
+        t.request(encode_binary(0x10), expect=0x10)
+    assert t.marker_unanswered and len(port.written) == 3
+    port.push(response(0xC0))
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x10), expect=0x10).payload == b"new!"
+    # The first marker's answer was seen, so that marker serves again; the
+    # second one's answer is taken on the way.
+    assert port.written[3:] == [_MARKER, encode_binary(0x10)]
+    assert not t.marker_unanswered
+
+
+@pytest.mark.parametrize("cut", range(1, len(response(0xC2, payload=b"id"))))
+def test_marker_answer_that_comes_in_two_parts(
+    monkeypatch: pytest.MonkeyPatch, cut: int
+) -> None:
+    """Part of the answer at a timeout is kept: no other marker follows it."""
+    monkeypatch.setattr(transport_module, "MARKER_TIMEOUT", 0.1)
+    answer = response(0xC2, payload=b"id")
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x10), expect=0x10)  # the marker goes out
+    port.push(answer[:cut])
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x10), expect=0x10)
+    port.push(answer[cut:])
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x10), expect=0x10).payload == b"new!"
+    assert port.written == [encode_binary(0x72), _MARKER, encode_binary(0x10)]
+
+
+def test_no_other_marker_behind_part_of_an_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The answer to a second marker would be read as the rest of the first."""
+    monkeypatch.setattr(transport_module, "MARKER_TIMEOUT", 0.1)
+    # The rest of this answer looks like a reply to 0x10.
+    answer = response(0xC2, payload=response(0x10, payload=b"fake"))
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER, marker_alt=_ALT)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    port.handler = lambda frame: answer[:4] if frame == _MARKER else b""
+    with pytest.raises(DeviceTimeout, match="does not answer"):
+        t.request(encode_binary(0x10), expect=0x10)
+    # A controller that answers again: nothing is sent while the part waits.
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    with pytest.raises(DeviceTimeout, match="does not answer"):
+        t.request(encode_binary(0x10), expect=0x10)
+    assert port.written == [encode_binary(0x72), _MARKER]
+    port.push(answer[4:])
+    assert t.request(encode_binary(0x10), expect=0x10).payload == b"new!"
+    assert port.written[2:] == [encode_binary(0x10)]
+
+
+def test_marker_answers_that_come_during_a_request_that_did_not_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """They are not waited for again: the transport goes on."""
+    monkeypatch.setattr(transport_module, "MARKER_TIMEOUT", 0.1)
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER, marker_alt=_ALT)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    for _ in range(2):  # both markers go out, neither is answered
+        with pytest.raises(DeviceTimeout, match="does not answer"):
+            t.request(encode_binary(0x10), expect=0x10)
+    assert port.written == [encode_binary(0x72), _MARKER, _ALT]
+    assert not t.reply_pending(0x30) and t.reply_pending(0x72)
+    # The controller catches up while a stop waits for its reply.
+    port.handler = lambda frame: (
+        response(0x72, payload=b"old!")
+        + response(0xC2)
+        + response(0xC0)
+        + response(0x30)
+    )
+    assert t.request(encode_binary(0x30), expect=0x30, settle=False).ok
+    assert not t.marker_unanswered and not t.reply_pending(0x72)
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert port.written[3:] == [encode_binary(0x30), encode_binary(0x72)]
+
+
+def test_bytes_that_are_no_reply_and_no_text_close_the_port() -> None:
+    port = ScriptedPort()
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    port.push(b"\xff" + bytes(2000))  # a text line without an end
+    with pytest.raises(DeviceTimeout, match="neither replies nor text"):
+        t.request(encode_binary(0x72), expect=0x72)
+    assert not t.is_open and port.written == [encode_binary(0x72)]
+
+
+def test_bytes_that_are_no_reply_close_the_port_during_a_wait() -> None:
+    port = ScriptedPort(lambda frame: b"\xff" + bytes(2000))
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout, match="neither replies nor text"):
+        t.request(encode_binary(0x72), expect=0x72)
+    assert not t.is_open
+
+
+def test_resync_waits_for_the_marker_on_its_way(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(transport_module, "MARKER_TIMEOUT", 0.1)
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72)
+    assert t.resync(quiet=0.05, limit=0.1) is False  # still no answer
+    port.push(response(0x72, payload=b"old!") + response(0xC2))
+    assert t.resync(quiet=0.05, limit=0.1) is True
+    assert not t.marker_unanswered
+    assert port.written == [encode_binary(0x72), _MARKER]
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    # The answer was the proof: no further marker.
+    assert port.written == [encode_binary(0x72), _MARKER, encode_binary(0x72)]
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        b"",
+        b"\x01",
+        b"\x02\xc2",
+        b"\x01\xc2\x00",
+        b"\x32\xc2" + bytes(0x31),  # 0x32 starts a stream frame, not a command
+    ],
+)
+def test_marker_must_be_one_whole_command(frame: bytes) -> None:
+    port = ScriptedPort()
+    with pytest.raises(ValueError, match="one whole command"):
+        Transport(port, marker=frame)
+    with pytest.raises(ValueError, match="one whole command"):
+        Transport(port, marker_alt=frame)
+    t = Transport(port)
+    with pytest.raises(ValueError, match="one whole command"):
+        t.marker = frame
+    with pytest.raises(ValueError, match="one whole command"):
+        t.marker_alt = frame
+    assert t.marker is None and t.marker_alt is None and port.written == []
+
+
+def test_marker_follows_a_resync_by_the_caller() -> None:
+    """``resync`` says a reply may still come: the quiet line is no proof."""
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    assert t.resync(quiet=0.05, limit=0.2)
+    # The reply comes later than the quiet time: before the marker's answer.
+    port.handler = lambda frame: (
+        response(0x72, payload=b"old!") + response(0xC2)
+        if frame == _MARKER
+        else response(frame[1], payload=b"new!")
+    )
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert port.written == [encode_binary(0x72), _MARKER, encode_binary(0x72)]
+    # Also without a timeout before it, and once only.
+    assert t.resync(quiet=0.05, limit=0.2)
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert port.written[3:] == [_MARKER, encode_binary(0x72), encode_binary(0x72)]
+
+
+def test_no_marker_without_one_set() -> None:
+    port = ScriptedPort()
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    port.handler = lambda frame: response(frame[1])
+    assert t.request(encode_binary(0x72), expect=0x72).ok
+    assert port.written == [encode_binary(0x72)] * 2
 
 
 def test_no_wait_without_a_timeout() -> None:
@@ -532,7 +1033,7 @@ def test_nothing_is_sent_while_the_line_stays_busy(
         t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
     port.handler = echo_handler()
     sent = len(port.written)
-    with _chatter(port, bytes(range(1, 40))):
+    with _chatter(port, response(0x55, payload=bytes(range(30)))):
         with pytest.raises(DeviceTimeout, match="keeps sending.*nothing was sent"):
             t.request(encode_binary(0x72), expect=0x72)
         assert len(port.written) == sent
@@ -555,9 +1056,16 @@ def test_bytes_and_text_are_reported_in_the_order_they_came() -> None:
     events, hook = _recorder()
     port = ScriptedPort()
     t = Transport(port, trace=hook)
-    port.push(b"ABC\xffdebug\nDEF")
+    late, junk = response(0x10, payload=b"A"), b"\xc8\xc9"  # 0xC8: no length
+    port.push(late + b"\xffdebug\n" + junk + late)
     assert t.resync(quiet=0.05) is True
-    assert events == [("drop", b"ABC"), ("text", b"\xffdebug\n"), ("drop", b"DEF")]
+    assert events == [
+        ("drop", late),
+        ("text", b"\xffdebug\n"),
+        ("drop", junk[:1]),
+        ("drop", junk[1:]),
+        ("drop", late),
+    ]
 
 
 def test_text_after_a_reply_is_reported_before_the_next_request() -> None:

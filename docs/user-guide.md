@@ -825,21 +825,46 @@ A `DeviceTimeout` does not say whether the controller carried out the
 command: the request or the reply may be the one that was lost. Read the
 state back before you repeat a command that changes something.
 
-A reply that missed its time limit can still arrive. Replies carry no request
-number, so the library, before the first command after a timeout, waits until
-the controller has sent nothing for 0.3 s (text of a debug build aside) and
-drops what comes in meanwhile. If the controller is still sending after 3 s
-(a download that keeps running), the command is not sent and fails with
-`DeviceTimeout`. A reply that is later than 0.3 s can still be taken for the
-reply to the next command of the same kind (one step of a panel sweep on a
-panel that does not answer can hold a reply for about 3.4 s);
-`dev.resync(quiet=3.5, limit=10)` waits that long. Closing waits in the same way before it sends
-ALL_OFF, and logs a warning if ALL_OFF was not confirmed.
+A reply that missed its time limit can still arrive, and replies carry no
+request number. Before the first command after a timeout the library
+therefore does two things. It waits until the controller has sent nothing
+for 0.3 s (text of a debug build aside) and drops what comes in meanwhile;
+if the controller is still sending after 3 s (a download that keeps
+running), the command is not sent and fails with `DeviceTimeout`. Then it
+sends one request of its own (for the firmware version: a read, which like
+any command renews the PWM host timeout and ends a block read) and waits up
+to 5 s for the answer. The controller answers in the
+order it receives, so this answer proves that every earlier reply has come,
+and those are dropped too.
 
-Two failures close the connection, because the library can no longer know
+If the answer does not come, the command is not sent and fails with
+`DeviceTimeout`. The next command then sends a second request of this kind,
+of another command (the health record), and waits for its answer: a
+controller that was away for a moment, and never saw the first request, is
+taken up again by itself. If that one is not answered either, each later
+command waits for it again (up to 5 s) and sends nothing; a controller that
+was only busy for a long time still answers it. `dev.stop()` is the
+exception: when the answer does not come, the stop is sent all the same,
+so that the outputs do not stay on. It still raises `DeviceTimeout` (which
+says that the stop was sent) unless a reply comes that can be no earlier
+stop's: treat the outputs as not known to be off.
+`dev.reconnect()` starts afresh. A recovery costs time (0.3 s and more), in which the controller's
+short buffers can overflow (the analog samples it holds cover about 4 s):
+after a timeout, expect a gap.
+
+A `Transport` used without a `Device` sends no such requests unless you give
+it some (`marker=` and `marker_alt=`, two reads of different commands); it
+then only waits for the quiet line, and
+`resync(quiet=3.5, limit=10)` waits longer. Closing recovers in the same way
+before it sends ALL_OFF. If the controller does not answer, ALL_OFF is sent
+all the same, so that a controller that is only busy still turns the display
+off, and a warning is logged that ALL_OFF was not confirmed.
+
+Three failures close the connection, because the library can no longer know
 what the next bytes mean: a write that timed out (the controller may hold
-part of a command), and an upload or download that failed part-way (file
-bytes may still arrive). `dev.is_open` is then False, closing sends nothing,
+part of a command), an upload or download that failed part-way (file
+bytes may still arrive), and a reply of which a part came and then nothing
+(its rest could be read as replies). `dev.is_open` is then False, closing sends nothing,
 and `dev.reconnect()` starts again.
 
 ## Threads

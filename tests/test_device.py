@@ -258,6 +258,137 @@ def test_close_says_when_all_off_was_not_confirmed(
     assert not dev.is_open
 
 
+def test_close_sends_all_off_to_a_controller_that_does_not_answer(
+    ctrl: FakeController,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replies do not arrive, commands do: the display is not left on."""
+    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
+    dev = Device.open(simulate=ctrl)
+    dev.all_on()
+    ctrl.muted = True
+    with pytest.raises(DeviceTimeout):
+        dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+    # The marker request that follows the timeout is not answered either.
+    with pytest.raises(DeviceTimeout, match="does not answer"):
+        dev.all_on(1)
+    assert ctrl.received[-1] == m.get_firmware_version().frame  # held back
+    with caplog.at_level("WARNING", logger="arena_interface.device"):
+        dev.close()
+    assert "display may still be on" in caplog.text
+    assert ctrl.received[-1] == m.all_off().frame
+    assert ctrl.state is ArenaState.ALL_OFF
+    assert not dev.is_open
+
+
+def test_stop_is_sent_to_a_controller_that_does_not_answer(
+    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop is not held back for good: the outputs must not stay on."""
+    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
+    monkeypatch.setattr("arena_interface.device.CLOSE_TIMEOUT", 0.1)
+    with Device.open(simulate=ctrl) as dev:
+        dev.all_on()
+        ctrl.muted = True
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+        with pytest.raises(DeviceTimeout, match="sent all the same"):
+            dev.stop()
+        assert ctrl.received[-2:] == [
+            m.get_firmware_version().frame,
+            m.stop_display().frame,
+        ]
+        assert ctrl.state is ArenaState.ALL_OFF
+        # A timeout of the stop itself is not one of these: nothing twice.
+        ctrl.muted = False
+        assert dev.refresh_rate == 400
+        dev.all_on()
+        ctrl.muted = True
+        sent = len(ctrl.received)
+        with pytest.raises(DeviceTimeout, match="no response"):
+            dev.send_raw(m.stop_display().frame, timeout=0.05)
+        assert len(ctrl.received) == sent + 1
+        # The device goes on once the replies arrive again, and the reply
+        # to the next stop is its own.
+        ctrl.muted = False
+        dev.all_on()
+        dev.stop()
+        assert ctrl.state is ArenaState.ALL_OFF
+        assert not dev._transport.marker_unanswered
+
+
+def test_stop_is_not_confirmed_by_the_reply_to_an_earlier_stop(
+    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replies carry no request number: this one may be the earlier stop's."""
+    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
+    with Device.open(simulate=ctrl) as dev:
+        dev.all_on()
+        ctrl.response_delay = 1.0  # every reply comes a second late
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.stop_display().frame, timeout=0.05)
+        sent = len(ctrl.received)
+        # The marker is not answered in time; the stop goes out all the
+        # same, and the reply that comes within its time is the first one's.
+        with pytest.raises(DeviceTimeout, match="may be the one to an earlier stop"):
+            dev.stop()
+        assert ctrl.received[sent:] == [
+            m.get_firmware_version().frame,
+            m.stop_display().frame,
+        ]
+        # Asked again while the marker is still without its answer: sent at
+        # once, with no further wait for that answer.
+        start = time.monotonic()
+        with pytest.raises(DeviceTimeout, match="sent all the same"):
+            dev.stop()
+        assert time.monotonic() - start < 0.9
+        assert ctrl.received[sent + 2 :] == [m.stop_display().frame]
+        ctrl.response_delay = 0.0
+        time.sleep(1.1)  # the late replies come in, in their order
+        assert dev.refresh_rate == 400
+        dev.stop()  # confirmed again
+        assert not dev._transport.marker_unanswered
+
+
+def test_device_goes_on_after_a_controller_that_was_away(
+    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first marker went unanswered; the second one is the proof."""
+    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
+    with Device.open(simulate=ctrl) as dev:
+        dev.all_on()
+        ctrl.muted = True
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+        with pytest.raises(DeviceTimeout, match="does not answer"):
+            dev.all_on(1)
+        assert ctrl.state is ArenaState.ALL_ON
+        ctrl.muted = False
+        sent = len(ctrl.received)
+        dev.all_off()  # without a reconnect
+        assert ctrl.received[sent] == m.get_health().frame  # the second marker
+        assert ctrl.state is ArenaState.ALL_OFF
+        assert not dev._transport.marker_unanswered
+
+
+def test_marker_requests_of_a_device(ctrl: FakeController) -> None:
+    """The requests that prove the line clear after a timeout."""
+    with Device.open(simulate=ctrl) as dev:
+        # Two of the reads that leave an LED scan running.
+        assert dev._transport.marker == m.get_firmware_version().frame
+        assert dev._transport.marker_alt == m.get_health().frame
+    old = FakeController(capabilities=ctrl.capabilities & ~Capability.HEALTH)
+    with Device.open(simulate=old) as dev:
+        # The one read that every build has.
+        assert dev._transport.marker == m.get_controller_info().frame
+        assert dev._transport.marker_alt is None
+    # A transport built by hand gets them too.
+    with Device(Transport(FakePort(ctrl))) as dev:
+        assert dev._transport.marker == m.get_firmware_version().frame
+        assert dev._transport.marker_alt == m.get_health().frame
+
+
 def test_failed_download_closes_and_close_sends_nothing(ctrl: FakeController) -> None:
     """After a download that stalls, file bytes may follow: nothing more is sent."""
     dev = Device.open(simulate=ctrl)
@@ -346,10 +477,14 @@ def test_reply_later_than_the_quiet_time_keeps_its_place_in_line(
 
 @pytest.mark.parametrize("read", ["reply_counts", "tail_record"])
 def test_one_panel_reply_for_another_panel_is_refused(read: str) -> None:
-    """A late reply of the same kind names another panel: not taken for this one."""
+    """A late reply of the same kind names another panel: not taken for this one.
+
+    The check of the reply by itself, without the transport's marker request.
+    """
     ctrl = FakeController()
     build = {"reply_counts": m.get_panel_reply_stats, "tail_record": m.get_panel_tail}
     with Device.open(simulate=ctrl) as dev:
+        dev._transport.marker = dev._transport.marker_alt = None
         ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
         with pytest.raises(DeviceTimeout):
             dev.send_raw(build[read](1).frame, timeout=0.05)
@@ -1368,9 +1503,13 @@ def _i2c_controller() -> FakeController:
 
 
 def test_i2c_reply_of_an_earlier_transfer_is_refused() -> None:
-    """A late reply of another length is not taken for this transfer."""
+    """A late reply of another length is not taken for this transfer.
+
+    The check of the reply by itself, without the transport's marker request.
+    """
     ctrl = _i2c_controller()
     with Device.open(simulate=ctrl) as dev:
+        dev._transport.marker = dev._transport.marker_alt = None
         ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
         with pytest.raises(DeviceTimeout):
             dev.send_raw(m.i2c_transfer(0x6A, b"\x10", 2).frame, timeout=0.05)
@@ -1821,8 +1960,13 @@ def test_panel_query_without_a_reply_gets_dark_frames(
     ctrl.response_delay = 0.6
     with pytest.raises(DeviceTimeout) as lost:
         dev.panels.diagnostics(4)
-    # The dark frames were sent, and their reply came after the late one.
-    assert ctrl.received[-2:] == [m.get_panel_diag(4).frame, m.all_off().frame]
+    # The dark frames were sent (after the marker request that follows a
+    # timeout), and their reply came after the late one.
+    assert ctrl.received[-3:] == [
+        m.get_panel_diag(4).frame,
+        m.get_firmware_version().frame,
+        m.all_off().frame,
+    ]
     assert not getattr(lost.value, "__notes__", [])
     ctrl.response_delay = 0.0
     assert dev.panels.diagnostics(5).temperature_c == 32.4
@@ -2093,3 +2237,46 @@ def test_upload_refuses_more_panels_than_a_pattern_file_holds() -> None:
             dev.patterns.upload("mine.pat", whole, overwrite=True)
         assert len(ctrl.received) == sent and ctrl.files["mine.pat"] == kept
         assert dev.patterns.find("mine") == mine
+
+
+# -- what a recovery that fails must leave alone ------------------------------
+
+
+def test_panel_query_that_was_not_sent_gets_no_dark_frames(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The controller does not answer after a timeout: the display stays."""
+    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.1)
+    dev.all_on()
+    ctrl.muted = True
+    with pytest.raises(DeviceTimeout):
+        dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+    sent = len(ctrl.received)
+    with pytest.raises(DeviceTimeout, match="does not answer") as lost:
+        dev.panels.diagnostics(4)
+    # One marker, and neither the query nor the dark frames.
+    assert ctrl.received[sent:] == [m.get_firmware_version().frame]
+    assert not getattr(lost.value, "__notes__", [])
+    assert ctrl.state is ArenaState.ALL_ON
+
+
+def test_failure_of_an_earlier_stop_is_not_taken_for_this_ones(
+    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
+    with Device.open(simulate=ctrl) as dev:
+        dev.io.analog_out = 2500
+        dev.all_on()
+        ctrl.analog_out_fault = True
+        ctrl.response_delay = 1.0  # every reply comes a second late
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.stop_display().frame, timeout=0.05)
+        # The reply that comes is the first stop's, with its failure. What
+        # this stop did is not known: a timeout, not a command error.
+        with pytest.raises(DeviceTimeout, match="may be the one to an earlier stop"):
+            dev.stop()
+        ctrl.response_delay = 0.0
+        ctrl.analog_out_fault = False
+        time.sleep(1.1)  # the late replies come in
+        assert dev.refresh_rate == 400
+        dev.stop()  # confirmed again

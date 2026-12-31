@@ -548,21 +548,51 @@ running trial at that frame.
 
 ### Recovery
 
-After a timeout, stale bytes may still arrive. The host should discard its
-receive buffer (the JS host does this) before sending the next request. A
-reply that arrives after that is skipped if it echoes another opcode, but it
+After a timeout, the reply may still arrive, whole or in part. A host can
+drop whole late replies before it sends the next request. It must not drop
+part of a reply (a plain discard of the receive buffer does, and the JS host
+does that): the rest would then be read as replies of its own. A late reply
+is skipped if it echoes another opcode, but it
 cannot be told from the reply to a new request with the same opcode. This
 library therefore waits, before the first request after a timeout, until
 nothing but text lines has arrived for 0.3 s, and drops what arrives
 meanwhile (`Transport.resync`); if bytes still arrive after 3 s it does not
 send. A reply can be later than that: one step of a panel sweep on a panel
-that does not answer holds any reply for about 3.4 s.
+that does not answer holds any reply for about 3.4 s. So the library then
+sends one request of its own, the marker, and waits up to 5 s for the
+answer. The device answers in the order it receives, also the I2C commands
+(the next command of a host stays queued until the I2C reply is sent), so
+that answer proves that every earlier reply has come.
+
+The answer to the marker must not be a late reply itself. The library has
+two markers, GET_FIRMWARE_VERSION and GET_HEALTH (GET_CONTROLLER_INFO alone
+for firmware that does not report its version), and sends one whose command
+did not time out and has no marker still unanswered. If a marker is not
+answered, the next request is preceded by the other marker: a device that
+was not listening never saw the first, and the answer to the second, which
+was sent later, proves as much. With every marker unanswered the library
+sends nothing more and waits, at each request, for the answer to the marker
+it sent last. When no marker can serve at the start of a recovery (the only
+one's own command timed out), the quiet line is all it goes by; that marker
+then stays out of use until the answer to another marker has come or the
+port is opened anew, because a late reply of its command would pass for
+its answer. The answer
+to a marker says nothing about a request sent after it (STOP_DISPLAY and
+ALL_OFF are sent without that answer when it does not come): after such a
+request another marker follows. The reply to such a request counts as its
+own only when no earlier request of the command is still without a reply.
+While part of a reply is held, no marker is sent: its answer would be read
+as the rest of that reply. A request number in the reply would make
+all of this unnecessary.
 
 Waiting does not help when the device holds a request it received only in
 part (it takes the next bytes as the rest), or when raw bytes of a file are
-still on their way (they can look like replies). After a write that timed
-out or a bulk transfer that failed, this library closes the port and sends
-nothing more. Connecting again repeats GET_CONTROLLER_INFO until it is
+still on their way (they can look like replies). The same holds for a
+reply of which only a part has come: the library keeps that part and reads
+the rest with it when it comes, but when nothing follows within the quiet
+time, the rest could later be read as replies of its own. After a write
+that timed out, a bulk transfer that failed, or such a part of a reply,
+this library closes the port and sends nothing more. Connecting again repeats GET_CONTROLLER_INFO until it is
 answered, which completes a binary command that was cut short (at most 50
 bytes); it does not complete a stream frame or an upload that was cut short
 (the device gives up on an upload after its own timeout).

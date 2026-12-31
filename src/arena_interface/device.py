@@ -18,6 +18,7 @@ not atomic; use your own lock if another thread must not interleave.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -146,6 +147,16 @@ PROBE_TIMEOUT = 0.5
 RESYNC_TRIES = 26
 #: Seconds to wait for an answer on each of those tries.
 RESYNC_TIMEOUT = 0.1
+#: The request the transport sends after an exchange that timed out, to prove
+#: that no reply to an earlier request is still on its way: every build
+#: answers GET_CONTROLLER_INFO at once, in every state (see Transport.marker).
+_MARKER = m.get_controller_info().frame
+#: The same for firmware that reports its version (``Capability.HEALTH``):
+#: GET_FIRMWARE_VERSION is one of the reads that leave an LED scan running.
+_MARKER_VERSION = m.get_firmware_version().frame
+#: The second marker of such firmware (see Transport.marker_alt): GET_HEALTH
+#: leaves an LED scan running too, and changes nothing.
+_MARKER_HEALTH = m.get_health().frame
 #: Reply timeout (s) for the ALL_OFF sent while closing.
 CLOSE_TIMEOUT = 0.5
 #: Times a file is read again in blocks when the card's files changed meanwhile.
@@ -204,6 +215,8 @@ class Device:
         self._port_name = transport.name
         self._user_shape = arena_shape
         self._frame_count: int | None = None
+        if transport.marker is None:
+            transport.marker = _MARKER
         self.patterns = PatternLibrary(self)
         """SD-card pattern library."""
         self.io = IO(self)
@@ -284,7 +297,7 @@ class Device:
                 simulate if isinstance(simulate, FakeController) else FakeController()
             )
             dev = cls(
-                Transport(FakePort(controller), trace=trace),
+                Transport(FakePort(controller), trace=trace, marker=_MARKER),
                 all_off_on_close=all_off_on_close,
                 arena_shape=arena_shape,
                 simulator=controller,
@@ -293,7 +306,7 @@ class Device:
             if port is None:
                 port = cls._detect(probe)
             dev = cls(
-                Transport.open(port, trace=trace),
+                Transport.open(port, trace=trace, marker=_MARKER),
                 all_off_on_close=all_off_on_close,
                 arena_shape=arena_shape,
             )
@@ -356,6 +369,9 @@ class Device:
             info = m.decode_controller_info(reply.payload)
             if Capability.G6_MODE not in info.capabilities:
                 raise ProtocolError(f"{self._port_name} is not a G6 arena controller")
+            # Now, not after the identity: a first request that had to be
+            # repeated leaves replies of the marker's own command on their way.
+            _set_markers(link, Capability.HEALTH in info.capabilities)
             firmware: FirmwareVersion | None = None
             boot_time: float | None = None
             if Capability.HEALTH in info.capabilities:
@@ -379,6 +395,7 @@ class Device:
         self.firmware: FirmwareVersion | None = firmware
         """Firmware build identity, or None if the firmware cannot report it."""
         self._boot_time: float | None = boot_time
+        _set_markers(self._transport, firmware is not None)
 
     def close(self) -> None:
         """Blank the arena (unless disabled) and release the port.
@@ -397,6 +414,18 @@ class Device:
                         req.frame, expect=req.opcode, timeout=CLOSE_TIMEOUT
                     )
                 except DeviceError as exc:
+                    if self._transport.is_open and self._transport.marker_unanswered:
+                        # The controller did not answer after a timeout, so
+                        # ALL_OFF was held back. The commands so far were
+                        # whole: send it all the same, for a controller that
+                        # is only busy, or one whose replies do not arrive.
+                        with contextlib.suppress(DeviceError):
+                            self._transport.request(
+                                req.frame,
+                                expect=req.opcode,
+                                timeout=CLOSE_TIMEOUT,
+                                settle=False,
+                            )
                     _log.warning(
                         "ALL_OFF was not confirmed when closing %s; the display "
                         "may still be on: %s",
@@ -445,14 +474,36 @@ class Device:
         (``limit`` in all) and drops what arrives meanwhile; see
         [`Transport.resync`][arena_interface.transport.Transport.resync]. The
         library does this by itself before the first command after a
-        [`DeviceTimeout`][arena_interface.errors.DeviceTimeout]; call it to
-        wait longer, for a reply you know to be slow.
+        [`DeviceTimeout`][arena_interface.errors.DeviceTimeout], and then
+        waits for the answer to a request of its own, which proves that the
+        earlier replies have come. Call this to wait longer, for a reply you
+        know to be slow.
 
         Returns:
             True if the line went quiet.
+
+        Raises:
+            DeviceTimeout: Part of a reply came and the rest did not. The
+                connection is closed then: connect again.
+            DeviceDisconnected: The connection is closed or lost.
         """
         with self._lock:
             return self._transport.resync(quiet, limit)
+
+    def _drop_late(self) -> None:
+        """After a reply that was not the one asked for: drop the one to come.
+
+        Never raises: the caller reports the wrong reply.
+        """
+        with contextlib.suppress(DeviceError):
+            self.resync()
+
+    def _recover(self) -> None:
+        """Do now what the next command would do first after a timeout.
+
+        For a caller that times its exchange. Call with the lock.
+        """
+        self._transport.settle()
 
     def send_raw(self, frame: bytes, *, timeout: float = m.DEFAULT_TIMEOUT) -> Response:
         """Send a command as bytes and return the reply as it is.
@@ -558,9 +609,13 @@ class Device:
                 link: Transport | None = None
                 try:
                     if self._simulator is not None:
-                        link = Transport(FakePort(self._simulator), trace=trace)
+                        link = Transport(
+                            FakePort(self._simulator), trace=trace, marker=_MARKER
+                        )
                     else:
-                        link = Transport.open(self._port_name, trace=trace)
+                        link = Transport.open(
+                            self._port_name, trace=trace, marker=_MARKER
+                        )
                     identity = self._read_identity(link)
                     break
                 except DeviceError as exc:
@@ -738,11 +793,54 @@ class Device:
         its next frame after this call and so undoes it: stop the player
         first.
 
+        After a timeout, the library first asks the controller a question
+        of its own and sends nothing until that is answered. This command
+        is the exception: when that answer does not come (or did not come
+        to an earlier command), it is sent all the same, for a controller
+        that is only busy, or one whose replies do not arrive. It then
+        counts as done only when a reply comes that can be no other
+        command's.
+
         Raises:
             CommandError: The arena is dark, but Analog Out did not answer
                 and may still hold its voltage.
+            DeviceTimeout: No reply came, or one that may be the reply to
+                an earlier stop. The message says whether the command was
+                sent: the outputs are then not known to be off.
         """
-        self._send(m.stop_display())
+        req = m.stop_display()
+        with self._lock:
+            link = self._transport
+            held: DeviceTimeout | None = None
+            if not (link.is_open and link.marker_unanswered):
+                try:
+                    self._send(req)
+                    return
+                except DeviceTimeout as exc:
+                    if not (link.is_open and link.marker_unanswered):
+                        raise
+                    held = exc
+            # The stop is held back until the controller answers, and it
+            # does not. The commands so far were whole, so this one is too.
+            doubt = link.reply_pending(req.opcode)
+            why = f"{self._port_name} did not answer after a timeout"
+            try:
+                reply = link.request(
+                    req.frame, expect=req.opcode, timeout=CLOSE_TIMEOUT, settle=False
+                )
+            except DeviceTimeout as exc:
+                raise DeviceTimeout(
+                    f"{why}; the stop was sent all the same, and no reply came"
+                ) from (held or exc)
+            if doubt:
+                # Before the status is looked at: a failure in this reply
+                # may be an earlier stop's too.
+                raise DeviceTimeout(
+                    f"{why}; the stop was sent all the same. A reply came, which "
+                    "may be the one to an earlier stop: the outputs are not "
+                    "known to be off"
+                ) from held
+            m.check(reply)
 
     def start_trial(
         self,
@@ -1476,6 +1574,21 @@ class Device:
             )
         m.check(header)
         return data
+
+
+def _set_markers(link: Transport, reports_version: bool) -> None:
+    """Give ``link`` the marker requests for the firmware behind it.
+
+    A transport whose marker was set to None is left alone: switched off by
+    hand.
+    """
+    if link.marker is None:
+        return
+    if reports_version:
+        link.marker, link.marker_alt = _MARKER_VERSION, _MARKER_HEALTH
+    else:
+        # GET_CONTROLLER_INFO is the one read every build has.
+        link.marker, link.marker_alt = _MARKER, None
 
 
 def _raw_frame_opcode(frame: bytes) -> int:
@@ -2702,7 +2815,9 @@ class Panels:
         panels dark frames (the all-off command: the display is off
         already, and the outputs stay as they are) before it raises, and
         no other thread's command comes between. It does the same when the
-        controller's reply does not come (``DeviceTimeout``).
+        controller's reply to the query does not come (``DeviceTimeout``).
+        When the controller does not answer after an earlier timeout, the
+        query is not sent, and neither are the dark frames.
 
         Args:
             panel_number: The panel; the first panel is 1. Within the rows
@@ -2714,9 +2829,15 @@ class Panels:
                 the controller is working through the panels, there is no
                 such panel, or the panel gave no valid reply.
         """
+        request = m.get_panel_diag(panel_number)
         with self._dev._lock:
+            self._dev._gate(request)
+            # The recovery after an earlier timeout first, and outside the
+            # handler below: when it fails, the query was not sent, and the
+            # display that may run is left alone.
+            self._dev._recover()
             try:
-                reply = self._dev._send(m.get_panel_diag(panel_number))
+                reply = self._dev._send(request)
             except (CommandError, DeviceTimeout) as err:
                 if isinstance(err, DeviceTimeout) or "no valid reply" in err.message:
                     try:
@@ -2735,7 +2856,7 @@ class Panels:
         dropped here, so that the next request gets its own.
         """
         if got != asked:
-            self._dev.resync()
+            self._dev._drop_late()
             raise ProtocolError(
                 f"panel {what}: asked for panel {asked}, got panel {got}"
             )
