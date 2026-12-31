@@ -42,7 +42,7 @@ with Device.open() as dev:              # auto-detect
 - Python >= 3.11, fully type-hinted.
 
 ## Project tooling
-- uv-based project (`pyproject.toml`, `uv.lock`, src layout).
+- pixi workspace (`pyproject.toml`, `pixi.lock`, src layout); built with hatchling.
 - Dev tools: pytest, ruff, mypy.
 - Docs: MkDocs with the Material theme and mkdocstrings (Python).
 

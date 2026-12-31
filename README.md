@@ -40,7 +40,7 @@ pyserial and numpy, installed automatically.
 From a copy of this repository:
 
 ```bash
-uv sync                    # development environment (.venv)
+pixi install               # development environment (.pixi/); needs pixi, https://pixi.sh
 ```
 
 or, into another environment:
@@ -58,8 +58,8 @@ see [Getting started](https://willdickson.github.io/arena-interface/getting-star
 movie streaming with OpenCV, and a Jupyter notebook. Each accepts `--port` (default: auto-detect) and `--simulate`:
 
 ```bash
-uv run python examples/01_connect.py --simulate    # no hardware needed
-uv run python examples/06_trials.py                # the real controller
+pixi run python examples/01_connect.py --simulate    # no hardware needed
+pixi run python examples/06_trials.py                # the real controller
 ```
 
 See [examples/README.md](examples/README.md) for the full list.
@@ -73,8 +73,8 @@ guide, examples, protocol reference and API reference.
 Its source is in `docs/` and builds with MkDocs:
 
 ```bash
-uv run mkdocs serve        # local preview at http://127.0.0.1:8000
-uv run mkdocs gh-deploy --strict   # publish to GitHub Pages
+pixi run docs-serve                  # local preview at http://127.0.0.1:8000
+pixi run mkdocs gh-deploy --strict   # publish to GitHub Pages
 ```
 
 The wire protocol, including where the firmware and the JavaScript host
@@ -84,7 +84,7 @@ differ, is described in the
 ## Tests
 
 ```bash
-uv run pytest              # everything except hardware tests; no device needed
+pixi run test              # everything except hardware tests; no device needed
 ```
 
 The tests use the simulated controller (`arena_interface.testing`) and also
@@ -94,8 +94,8 @@ Tests against a real controller are marked `hardware` and skipped by
 default:
 
 ```bash
-uv run pytest -m hardware
-ARENA_LOOPBACK=1 uv run pytest -m hardware      # with an Analog Out -> In 1 cable
+pixi run hardware-test
+ARENA_LOOPBACK=1 pixi run hardware-test         # with an Analog Out -> In 1 cable
 ```
 
 | Variable | Effect |
@@ -113,10 +113,11 @@ test fails.
 ## Development
 
 ```bash
-uv run ruff check . && uv run ruff format .     # lint and format
-uv run mypy src                                 # type check (strict)
-uv run mkdocs build --strict                    # docs must build cleanly
-uv build                                        # wheel and sdist in dist/
+pixi run check && pixi run format      # lint and format (ruff)
+pixi run typecheck                     # type check (mypy, strict)
+pixi run docs                          # docs must build cleanly
+pixi run ci                            # all of the above and the tests
+pixi run build                         # wheel and sdist in dist/
 ```
 
 Layout: `src/arena_interface/` (the library), `tests/`, `examples/`, `docs/`.

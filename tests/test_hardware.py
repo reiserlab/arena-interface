@@ -1,6 +1,6 @@
 """Tests against a real G6 arena controller.
 
-Skipped by default; run with ``uv run pytest -m hardware``. Environment:
+Skipped by default; run with ``pixi run hardware-test``. Environment:
 
 * ``ARENA_PORT``: serial port (default: auto-detect).
 * ``ARENA_NO_DAC=1``: skip analog-output tests (unit without a working DAC).

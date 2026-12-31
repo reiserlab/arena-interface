@@ -23,7 +23,7 @@ Controls (click the "source" window first so it has the keyboard):
 | space | pause (movie.py) |
 | ``q`` or Esc | quit |
 
-Requires: opencv-python (``uv sync --extra camera``).
+Requires: OpenCV (in the pixi environment; with pip, the ``camera`` extra).
 """
 
 from __future__ import annotations

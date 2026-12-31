@@ -4,9 +4,9 @@ Each script is runnable on its own and accepts `--port` (default: auto-detect)
 and `--simulate` (run against the simulated controller, no hardware needed):
 
 ```bash
-uv run python examples/01_connect.py                 # auto-detect the controller
-uv run python examples/01_connect.py --port COM5     # explicit port
-uv run python examples/01_connect.py --simulate      # no hardware needed
+pixi run python examples/01_connect.py                 # auto-detect the controller
+pixi run python examples/01_connect.py --port COM5     # explicit port
+pixi run python examples/01_connect.py --simulate      # no hardware needed
 ```
 
 Examples that write files take `--output`; the default names are listed in
@@ -68,7 +68,7 @@ with `--simulate`.
 | `notebooks/walkthrough.ipynb` | A tour of the main features against the simulator |
 
 `plotting/live_plot.py` needs matplotlib; the notebook needs Jupyter.
-The `camera/` examples need OpenCV (`uv sync --extra camera`, or
+The `camera/` examples need OpenCV (in the pixi environment already; with pip,
 `pip install "arena-interface[camera]"`) and share `camera/roi_view.py`, which
 draws the box and lists the mouse and keyboard controls. With `--simulate`
 they use a moving test picture instead of a camera or movie.

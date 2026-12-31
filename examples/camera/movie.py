@@ -5,7 +5,8 @@ rate (skipping frames if the computer falls behind), and the same
 crop -> shrink -> dev.stream_image() path as webcam.py. Space pauses (the box
 still moves); the movie loops unless --once. See roi_view.py for the mouse and
 keyboard controls.
-Requires: opencv-python (``uv sync --extra camera``) and a movie file; with
+Requires: OpenCV (in the pixi environment; with pip, the ``camera`` extra)
+and a movie file; with
 --simulate and no file, a moving test picture and the simulated controller.
 """
 

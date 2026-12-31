@@ -3,8 +3,8 @@
 Run it while the controller is not answering (e.g. after powering the arena
 on with the USB cable already connected):
 
-    uv run python scripts/connect_debug.py            # auto-detect the port
-    uv run python scripts/connect_debug.py /dev/ttyACM0
+    pixi run python scripts/connect_debug.py            # auto-detect the port
+    pixi run python scripts/connect_debug.py /dev/ttyACM0
 
 It tries to connect up to 8 times with full debug logging (bytes sent and
 received, diagnostic text from the controller, discarded input, and the

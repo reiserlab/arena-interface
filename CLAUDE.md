@@ -5,16 +5,19 @@ See @docs/SPEC.md for requirements and docs/PROTOCOL.md for the wire protocol.
 Progress is tracked in docs/PLAN.md.
 
 ## Commands
-- Setup: `uv sync`
-- Test: `uv run pytest`
-- Lint/format: `uv run ruff check . && uv run ruff format .`
-- Type check: `uv run mypy src`
-- Docs preview: `uv run mkdocs serve`
-- Docs build: `uv run mkdocs build --strict`
+- Setup: `pixi install`
+- Test: `pixi run test`
+- Lint/format: `pixi run check && pixi run format`
+- Type check: `pixi run typecheck`
+- Docs preview: `pixi run docs-serve`
+- Docs build: `pixi run docs`
+- All of the checks: `pixi run ci`
 
 ## Project rules
-- Package manager is uv. Add deps with `uv add` (`uv add --dev` for dev tools).
-  Never use pip or edit dependency lists in pyproject.toml by hand.
+- The development environment is a pixi workspace, defined in `pyproject.toml`
+  (`[tool.pixi.*]`) and locked in `pixi.lock`. Add a tool with
+  `pixi add --feature dev <package>` (conda-forge; `--pypi` only for a package
+  conda-forge does not have). Never use pip in it.
 - Python >= 3.11, src layout (`src/arena_interface/`), fully type-hinted, include `py.typed`.
 - Runtime dependencies are `pyserial` and `numpy` only.
 - Docstrings: Google style (rendered by mkdocstrings).

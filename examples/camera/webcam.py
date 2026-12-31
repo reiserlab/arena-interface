@@ -9,7 +9,8 @@ turns that off. See roi_view.py for the mouse and keyboard controls.
 The camera is asked for compressed MJPG frames at 30 fps: raw (YUYV) frames
 need several times the USB bandwidth and can arrive with bands out of order
 (seen with a webcam passed through to a virtual machine).
-Requires: opencv-python (``uv sync --extra camera``) and a webcam, or
+Requires: OpenCV (in the pixi environment; with pip, the ``camera`` extra)
+and a webcam, or
 --simulate, which uses a moving test picture and the simulated controller.
 """
 
