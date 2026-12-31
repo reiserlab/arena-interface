@@ -171,7 +171,7 @@ def test_the_limits() -> None:
     """Section 6 of the wire format."""
     assert MAX_COMMAND_LENGTH == 1 + 4 + 40 * 203  # a 16-level frame of 40 panels
     assert MAX_REPLY_LENGTH == 1 + 1 + 12 + 4096  # a block read of 4096 bytes
-    assert MAX_PLAIN_LENGTH == 67
+    assert MAX_PLAIN_LENGTH == 255
 
 
 def test_the_layout() -> None:

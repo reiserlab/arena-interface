@@ -969,6 +969,50 @@ def test_purge(link: Transport, ctrl: FakeController) -> None:
     assert ctrl.pattern_names == []
 
 
+def test_format_and_panel_commands_refuse_extra_arguments(
+    link: Transport, ctrl: FakeController
+) -> None:
+    """With the limit of 255 a longer command reaches them (firmware c4102ae)."""
+    image = bytes(range(256)) * 10 + b"G6PANEL\0" + b"v9".ljust(16, b"\0") + bytes(8)
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, image, chunk=1000))
+    names = list(ctrl.pattern_names)
+    assert names
+    for extra in (1, 67, MAX_PLAIN_LENGTH - 1):
+        refused = raw(link, bytes([Opcode.PURGE_MEMORY]) + bytes(extra))
+        assert (refused.status, refused.text) == (1, "Expected [01 8F]")
+    for opcode in (Opcode.PROGRAM_PANEL, Opcode.VERIFY_PANEL):
+        for body in (b"", bytes([3, 0]), bytes([3]) + bytes(66)):
+            refused = raw(link, bytes([opcode]) + body)
+            assert refused.status == 1 and refused.text.startswith("Expected [02")
+        assert raw(link, bytes([opcode, 3])).status == 0
+    assert ctrl.pattern_names == names and ctrl.firmware_image == image
+
+
+def test_the_longest_table_and_the_longest_i2c_write() -> None:
+    """What a command of 255 bytes holds: 124 points, 251 bytes written."""
+    ctrl = FakeController(features=FakeController().features | Feature.QWIIC)
+    ctrl.i2c_devices = [0x44]
+    with Transport(FakePort(ctrl)) as link:
+        for points, fits in ((124, True), (125, False)):
+            table = struct.pack(f"<BHH{points}H", 0, 100, points, *range(points))
+            reply = raw(link, bytes([Opcode.SET_AO_LUT]) + table)
+            if fits:
+                assert reply.status == 0 and m.decode_u16(reply.payload) == points
+            else:
+                assert (reply.status, reply.text) == (1, "Command too long")
+        # The register, then bytes that are all sent as two.
+        for size, fits in ((251, True), (252, False)):
+            written = bytes([0x00]) + b"\xf5" * (size - 1)
+            command = bytes([Opcode.I2C_TRANSFER, 0x44, size]) + written + b"\x00"
+            assert len(command) == (MAX_PLAIN_LENGTH if fits else MAX_PLAIN_LENGTH + 1)
+            reply = raw(link, command)
+            if fits:
+                assert reply.status == 0
+                assert ctrl.i2c_memory[0x44][:250] == b"\xf5" * 250
+            else:
+                assert (reply.status, reply.text) == (1, "Command too long")
+
+
 def test_sd_info_and_diag(link: Transport) -> None:
     assert m.decode_sd_diag(ok(link, m.set_sd_diag(no_same_index_skip=True))) == (
         False,
@@ -2866,7 +2910,8 @@ def test_bytes_that_are_no_command_do_not_renew_the_pwm_timeout(
     # A command the controller refuses is one all the same.
     ok(link, m.set_dio34_pwm(3, 500))
     ctrl._host_heard -= 9.0
-    assert raw(link, bytes([Opcode.ALL_ON]) + bytes(67)).text == "Command too long"
+    long = bytes([Opcode.ALL_ON]) + bytes(MAX_PLAIN_LENGTH)
+    assert raw(link, long).text == "Command too long"
     ctrl._host_heard -= 2.0
     assert m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).duty3 == 500
 

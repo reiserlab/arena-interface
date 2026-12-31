@@ -107,7 +107,7 @@ index, the panel blocks.
 | Limit of N | For |
 |---|---|
 | 8125 | Any frame to the controller (a 16-level frame for 40 panels) |
-| 67 | Every command but STREAM_FRAME (0x32) and UPLOAD_CHUNK (0x89). A longer one is answered with status 1, "Command too long". |
+| 255 | Every command but STREAM_FRAME (0x32) and UPLOAD_CHUNK (0x89): an Analog Out table (0xA2) of 124 points, an I2C write (0xB1) of 251 bytes. A longer one is answered with status 1, "Command too long". |
 
 The host numbers its commands: one up for each command, 1 after 255, from a
 start it draws at random when it opens the port. A command with the number
@@ -624,9 +624,9 @@ running trial at that frame.
 | A frame with a wrong check sum, a length of 0 or above 8125, or `F6` before a byte other than `01` and `02` | Dropped whole and counted (bad frames), no reply |
 | A frame that is not finished | Waits; the next `F5` ends it (counted: unfinished frames), no reply. Also `F6` directly before that `F5` |
 | A command with the request number 0 | Not run, counted, no reply |
-| A command longer than 67 bytes (not 0x32, 0x89) | Status 1, "Command too long" |
+| A command longer than 255 bytes (not 0x32, 0x89) | Status 1, "Command too long" |
 | Stream frame of the wrong size | ALL_OFF, status 1 |
-| Command with wrong parameter count | Status 1 with "Expected […]" message (per handler) |
+| Command with wrong parameter count | Status 1 with "Expected […]" message (per handler; some take extra bytes without complaint, UPLOAD_COMMIT among them) |
 
 The texts of the commands that were there before the frame still show the
 earlier form, with its length byte: "Expected [03 16 hz_lo hz_hi]".
@@ -751,9 +751,10 @@ raise the refresh rate, and check with `play_frames(..., verify=True)`.
 ## Quirks
 
 1. **Command length limit.** A command other than a stream frame or an
-   upload chunk is at most 67 bytes (opcode and arguments). This library
-   sends at most 21 entries in one SET_AO_LUT and writes at most 45 bytes in
-   one I2C_TRANSFER, the limits of the earlier form.
+   upload chunk is at most 255 bytes (opcode and arguments): an Analog Out
+   table of 124 points, an I2C write of 251 bytes. This library still sends
+   at most 21 entries in one SET_AO_LUT and writes at most 45 bytes in one
+   I2C_TRANSFER, the limits of the earlier form.
 2. **Display keeps running after the host disconnects.** USB CDC disconnect
    does not change the device state. A "safe" close must send ALL_OFF (see
    [Host-side decisions](#host-side-decisions)).

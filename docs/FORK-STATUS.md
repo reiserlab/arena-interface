@@ -123,8 +123,10 @@ Limits and open points of the branch:
 - The reply timeouts are the library's earlier ones where they are longer than the
   spec suggests (30 s for a begin, a rename and a delete, where the spec suggests 5 s).
   The commit waits 10 s, as suggested, and is sent twice.
-- This library still sends at most 21 entries in one SET_AO_LUT and writes at most 45
-  bytes in one I2C_TRANSFER, the limits of the earlier form. A frame would carry more.
+- The controller takes commands of up to 255 bytes (firmware `c4102ae`; 67 from
+  `a67f2ce` to `7652309`, which no board runs): an Analog Out table of 124 points, an
+  I2C write of 251 bytes. This library still sends at most 21 entries in one SET_AO_LUT
+  and writes at most 45 bytes in one I2C_TRANSFER, the limits of the earlier form.
 - `tests/data/wire_vectors.json` (shared with the JavaScript tools) is still in the
   earlier form; the test compares what the envelope carries. Capture it again when the
   JavaScript tools speak the frame.

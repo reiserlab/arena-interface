@@ -74,8 +74,9 @@ _SPECIAL: Final = re.compile(b"[" + re.escape(bytes(_ESCAPED)) + b"]")
 #: 16-level frame of 40 panels.
 MAX_COMMAND_LENGTH = 8125
 #: Largest length field of a command other than a stream frame and an upload
-#: chunk; the controller refuses a longer one (status 1).
-MAX_PLAIN_LENGTH = 67
+#: chunk; the controller refuses a longer one (status 1). It holds an Analog
+#: Out table of 124 points and an I2C write of 251 bytes.
+MAX_PLAIN_LENGTH = 255
 #: The commands that may be longer than ``MAX_PLAIN_LENGTH``: a stream
 #: frame (0x32) and an upload chunk (0x89).
 LONG_COMMANDS = frozenset({0x32, 0x89})

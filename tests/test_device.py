@@ -285,8 +285,9 @@ def test_send_raw_sends_what_the_library_would_not_build(
 ) -> None:
     """Whatever the bytes are, they go in one frame: the link stays in step."""
     with pytest.raises(ValueError, match="arguments"):
-        m.Request(Opcode.ALL_ON, body=bytes(67))  # the library's own check
-    reply = dev.send_raw(Opcode.ALL_ON, bytes(67))
+        m.Request(Opcode.ALL_ON, body=bytes(255))  # the library's own check
+    assert m.Request(Opcode.ALL_ON, body=bytes(254)).command[0] == Opcode.ALL_ON
+    reply = dev.send_raw(Opcode.ALL_ON, bytes(255))
     assert (reply.status, reply.text) == (1, "Command too long")
     assert ctrl.state is ArenaState.ALL_OFF
     # A command that was retired: the controller's answer to an unknown one.

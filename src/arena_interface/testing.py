@@ -1717,6 +1717,8 @@ class FakeController:
 
     def _purge(self, p: bytes) -> _Reply:
         op = Opcode.PURGE_MEMORY
+        if p:
+            return _resp(op, 1, "Expected [01 8F]")
         if self._display_running():
             return _resp(op, ErrorCode.DISPLAY_ACTIVE, "Stop display first")
         if not self.sd_card:
@@ -2788,7 +2790,7 @@ class FakeController:
             return _resp(
                 op, ErrorCode.DISPLAY_ACTIVE, f"Stop display before {verb} a panel"
             )
-        if not p:
+        if len(p) != 1:
             return _resp(op, 1, f"Expected [02 {op:02X} panel_number]")
         number = p[0]
         if number < 1:

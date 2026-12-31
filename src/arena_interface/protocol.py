@@ -68,13 +68,15 @@ FRAME_PREFIX_SIZE = 4
 DURATION_TICK_S = 0.010
 #: Largest pattern name (excluding the terminating NUL the firmware adds).
 MAX_PATTERN_NAME = 63
-#: Most entries a single SET_AO_LUT command carries.
+#: Most entries this library puts in one SET_AO_LUT (the controller takes
+#: 124 in one command).
 MAX_AO_LUT_ENTRIES = 21
 #: Highest analog-output level in millivolts.
 MAX_AO_MV = 5000
 #: Log rates of the analog inputs that SET_ANALOG_IN_CONFIG takes, in Hz.
 ANALOG_LOG_RATES_HZ = (0, 10, 50, 100, 250, 500)
-#: Most bytes one I2C_TRANSFER writes.
+#: Most bytes this library writes in one I2C_TRANSFER (the controller
+#: takes 251 in one command).
 I2C_WRITE_MAX = 45
 #: Most bytes one I2C_TRANSFER reads.
 I2C_READ_MAX = 64
