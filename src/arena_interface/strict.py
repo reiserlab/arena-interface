@@ -25,9 +25,9 @@ is the exchange for that program:
    echo, alone, leaves its reply *owed*
    ([`owed`][arena_interface.strict.StrictLink.owed]): that reply may still
    come, and would pass for a later one. ``request`` then sends nothing
-   until [`resync`][arena_interface.strict.StrictLink.resync] has proved
-   with a marker request that no older reply can follow. A quiet line
-   proves nothing: a reply can be seconds late.
+   until [`resync`][arena_interface.strict.StrictLink.resync] has shown
+   with a marker request that the owed replies have come or never will.
+   A quiet line proves nothing: a reply can be seconds late.
 6. Once bytes were lost or thrown away that were no whole reply and no
    whole text line (bytes that are no reply, a read that failed), nothing
    says where a reply starts; after a write that did not end, the
@@ -127,6 +127,7 @@ STREAM_MAX = stream_frame_size(20, GrayLevel.GS16)
 frame of 20 panels with 16 levels. A controller throws away a frame its
 buffer cannot hold and reads the payload as commands."""
 
+_FILE_REPLIES = (Opcode.GET_PATTERN_FILE, Opcode.GET_SD_ARCHIVE)
 _POLL = 0.01  # seconds one read of the port waits
 _WRITE_TIMEOUT = 2.0
 _READ_MAX = 4096  # bytes taken from the port in one read
@@ -171,10 +172,6 @@ def _stream_max(value: int) -> int:
 
 class _PortFailed(LinkFault):
     """The port could not be asked or read."""
-
-
-class _Unframed(LinkFault):
-    """A stretch of bytes was thrown away whose end is a guess."""
 
 
 class StrictLink:
@@ -250,10 +247,13 @@ class StrictLink:
         The port is opened for this program alone where the system can do
         that (POSIX, and only against programs that ask for the same), so
         that two programs do not take each other's replies. Nothing is
-        sent. The wait (0.3 s or more) also lets the controller drop a
+        sent. What waited in the port before is not seen: pyserial empties
+        the input when it opens a port, which can cut a reply in two. The
+        wait (0.3 s or more) also lets the controller drop a
         command that another program left cut off. It does not prove that
         no reply to a program before this one is still on its way: a
-        ``resync`` does.
+        ``resync`` narrows that, and cannot close it (see the notes of the
+        module).
 
         Args:
             port_name: OS port name, e.g. ``"/dev/ttyACM0"`` or ``"COM5"``.
@@ -265,7 +265,10 @@ class StrictLink:
             LinkFault: If the line did not become quiet: the controller keeps
                 sending (a stream or a scan is running, or another program
                 uses it), the start of a reply came without its rest, or
-                the port cannot be read. The port is closed.
+                the port cannot be read. Also if any byte came that is no
+                reply and no text line, or a text line began and did not
+                end: none is passed over, since what it was a part of is
+                not known. The port is closed, and nothing was sent.
         """
         _stream_max(stream_max)
         port = None
@@ -284,7 +287,7 @@ class StrictLink:
                     port.close()
             raise DeviceNotFound(f"cannot open {port_name}: {exc}") from exc
         try:
-            why = link._quiet(fresh=True)
+            why = link._quiet()
         except LinkFault as exc:
             why = str(exc)
         except BaseException:  # an interrupt while the line is drained
@@ -507,7 +510,7 @@ class StrictLink:
         *,
         marker_timeout: float = MARKER_TIMEOUT,
     ) -> bool:
-        """Prove that no older reply can follow, so that requests go out again.
+        """Show that the owed replies have come or never will.
 
         For after a reply that did not come or did not fit, and for the
         start of a run (where a late reply to the marker's own command, from
@@ -515,8 +518,9 @@ class StrictLink:
         must become quiet: nothing but whole
         text lines of the firmware for 0.3 s (a debug build may print all
         the time); replies that come meanwhile are dropped. A reply can be
-        later than that, so the marker is then written, a read that changes
-        nothing, and replies are dropped until the marker's own comes: the
+        later than that, so the marker is then written, a read (see
+        ``marker`` for what it still does), and replies are dropped until
+        the marker's own comes: the
         controller answers in the order it receives, so every earlier reply
         has come by then, or never will.
 
@@ -572,52 +576,40 @@ class StrictLink:
         awaited = list(self._owed)
         self._replies_dropped = []
         try:
-            why = self._quiet(fresh=False) or self._marker(port, frame, echo, timeout)
+            why = self._quiet() or self._marker(port, frame, echo, timeout)
         except LinkFault as exc:  # the port failed, or the link broke
             why = str(exc)
         self._count_unasked(self._replies_dropped, awaited)
         return why
 
-    def _quiet(self, fresh: bool) -> str:
+    def _quiet(self) -> str:
         """Read and drop until the line is quiet; say why not, or an empty string.
 
-        What the reader holds already is looked at first. ``fresh``: on a
-        port just opened, single bytes that can start no reply are nobody's
-        fault and break nothing.
+        What the reader holds already is looked at first. Whole replies and
+        whole text lines are dropped. Anything else is a ``LinkFault``, also
+        on a port just opened: a byte that is no reply may be all that is
+        left of one, and the reader's guess where the next starts is a guess.
         """
         start = quiet_since = time.monotonic()
-        unasked = self.unasked
         first = True
         while True:
             if not first:
                 now = time.monotonic()
-                if now - quiet_since >= RESYNC_QUIET:
-                    break
+                # Quiet: no reply for the time, no line that began and did
+                # not end, and nothing unread in the port (the time may
+                # have passed in a trace function, with bytes waiting).
+                if (
+                    now - quiet_since >= RESYNC_QUIET
+                    and not len(self._reader)
+                    and self._waiting() <= 0
+                ):
+                    return ""
                 if now - start >= RESYNC_LIMIT:
-                    return (
-                        f"the line did not become quiet in {RESYNC_LIMIT:g} s: "
-                        "the controller keeps sending"
-                    )
+                    return self._not_quiet()
                 if not self._take_some():
                     continue
             other = False
-            while True:
-                try:
-                    reply = self._next_frame(kind="drop")
-                except _Unframed:
-                    # A whole stretch was thrown away, and the start of a
-                    # reply may have been in it: also on a port just opened.
-                    raise
-                except LinkFault:
-                    if not fresh:
-                        raise
-                    # Single bytes that can start no reply: nobody's fault
-                    # on a port just opened.
-                    self._broken, self.unasked = "", unasked
-                    other = True
-                    continue
-                if reply is None:
-                    break
+            while (reply := self._next_frame(kind="drop")) is not None:
                 self._replies_dropped.append(reply.opcode)
                 other = True
             if not first and self._part_held():
@@ -625,16 +617,24 @@ class StrictLink:
             if other:
                 quiet_since = time.monotonic()
             first = False
-        # The start of a text line stays, so that its rest is read as text
-        # (one that never ends is a fault at 512 bytes). The start of a
-        # reply stays too, and the line is not clean. Nothing is thrown
-        # away unread: that could cut a reply in two.
+
+    def _not_quiet(self) -> str:
+        """Say why the line did not become quiet in the time.
+
+        What the reader holds stays with it: thrown away, the rest of a
+        reply would be read as replies, and the rest of a line as bytes
+        that are no reply.
+        """
+        held = self._reader.held
         if self._part_held():
-            return (
-                "the start of a reply came without its rest "
-                f"({_shown(self._reader.held)})"
-            )
-        return ""
+            return f"the start of a reply came without its rest ({_shown(held)})"
+        if held:
+            # A line that lost its newline would take the next reply along.
+            return f"a text line began and did not end ({_shown(held)})"
+        return (
+            f"the line did not become quiet in {RESYNC_LIMIT:g} s: "
+            "the controller keeps sending"
+        )
 
     def _marker(
         self, port: SerialPortLike, frame: bytes, echo: int, timeout: float
@@ -889,6 +889,17 @@ class StrictLink:
                 # or a length byte that no reply has.
                 wrong = self._reader.take_raw(len(self._reader))
             elif isinstance(item, Response):
+                if item.ok and item.opcode in _FILE_REPLIES:
+                    # Never asked for by this link, and what follows it is
+                    # a file: bytes that would be read as replies.
+                    self._trace("drop", item.frame)
+                    self.unasked += 1
+                    text = (
+                        f"{self.name} began to send a file (a reply to "
+                        f"0x{item.opcode:02x}): its bytes are no replies"
+                    )
+                    self._broken = self._broken or text
+                    raise LinkFault(text)
                 if kind:
                     self._trace(kind, item.frame)
                 return item
@@ -906,7 +917,7 @@ class StrictLink:
             self._broken = self._broken or (
                 text + ", and nothing says where a reply starts"
             )
-            raise _Unframed(text)
+            raise LinkFault(text)
 
     def _before(self, when: str = "before the command was sent") -> str:
         """Look at what is on the line before a command is written.

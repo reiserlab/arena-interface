@@ -1194,7 +1194,9 @@ and replies carry no request number. `request` then sends nothing until
 `resync(marker)` waits for a quiet line (0.3 s). A reply can outlast that
 (one step of a panel sweep holds any reply for about 3.4 s), so it then
 sends the marker and drops replies until the marker's own has come: the
-controller answers in the order it receives, so no older reply can follow.
+controller answers in the order it receives, so the owed replies have come
+by then, or never will. A line that began (`0xFF`) and does not end is not
+a quiet line: it would take the marker's reply along.
 The marker is one of three reads. GET_CONTROLLER_INFO is in every build,
 and ends a running LED scan; `m.get_firmware_version()` and
 `m.get_health()` end no display and no scan, and need a build with the
@@ -1210,6 +1212,16 @@ come, no marker can be sent. End the run then, send Stop with
 `request_last`, and open the port anew. That Stop goes out and nothing
 confirms it; after a cut write the controller can even take its bytes for
 the missing bytes of the cut command, which is then carried out instead.
+
+`StrictLink.open` is as strict: whole replies and whole text lines on the
+line are dropped; any other byte, or a text line that does not end, and it
+raises `LinkFault` and closes the port. Opening again then gives a link,
+not more knowledge of what the bytes were. It sees only what comes after
+the port was opened (pyserial empties the input at that moment, which can
+cut a reply in two). A link that did not open sends nothing, a Stop
+neither: where the outputs must go off in every case, make the link on a
+port object of your own (`StrictLink(serial.Serial(...))`, which sends and
+reads nothing by itself) and call `request_last`.
 
 What a strict link cannot give, because a reply carries no request number:
 a reply that the link does not owe (of another program, or of the program

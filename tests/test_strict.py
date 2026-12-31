@@ -7,7 +7,7 @@ import time
 import pytest
 from _ports import ScriptedPort, echo_handler, response
 
-from arena_interface import ArenaState, strict
+from arena_interface import ArenaState, RowsSource, strict
 from arena_interface import messages as m
 from arena_interface.errors import (
     DeviceError,
@@ -602,8 +602,8 @@ def test_a_stream_frame_is_one_request(link: StrictLink, port: Port) -> None:
     assert link.request(m.stream_frame(b"FR\x00\x00" + bytes(8))).opcode == 0x32
 
 
-def test_a_cut_command_cannot_take_the_stop() -> None:
-    """On the simulated controller: the display ends, whatever was tried before."""
+def test_bytes_that_are_no_whole_request_are_not_sent() -> None:
+    """On the simulated controller: nothing of them is there to take the Stop."""
     ctrl = FakeController()
     link = StrictLink(FakePort(ctrl))
     assert link.request(m.all_on(2)).ok and ctrl.state is ArenaState.ALL_ON
@@ -614,6 +614,46 @@ def test_a_cut_command_cannot_take_the_stop() -> None:
     stop = link.request_last(m.stop_display())
     assert stop.opcode == m.stop_display().opcode and stop.ok
     assert ctrl.state is ArenaState.ALL_OFF
+
+
+class _CutPort(FakePort):
+    """A simulated port whose next write takes ``cut`` bytes and no more."""
+
+    cut: int | None = None
+
+    def write(self, data: bytes, /) -> int:
+        if self.cut is None:
+            return super().write(data)
+        count, self.cut = self.cut, None
+        return super().write(bytes(data)[:count])
+
+
+def test_a_stop_after_a_cut_write_can_end_the_cut_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the link cannot prevent, on the simulated controller.
+
+    A controller that is busy for longer than the wait still holds the
+    start of the cut command, here ``02 D3``, and takes the first byte of
+    Stop for its rest: one row is stored. The link says that the Stop is
+    not confirmed, and stays broken.
+    """
+    monkeypatch.setattr(strict, "PARTIAL_COMMAND_WAIT", 0.0)
+    ctrl = FakeController()
+    started = time.monotonic()
+    ctrl._clock = lambda: started  # busy: however long this test is held up
+    port = _CutPort(ctrl)
+    link = StrictLink(port)
+    rows = ctrl.rows
+    assert rows > 1
+    port.cut = 2
+    with pytest.raises(LinkFault):
+        link.request(m.set_active_rows(rows))
+    assert link.broken and ctrl.rows == rows
+    with pytest.raises(LinkFault, match="confirms nothing"):
+        link.request_last(m.stop_display())
+    assert ctrl.rows == 1 and ctrl.rows_source is RowsSource.STORED
+    assert link.broken
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0, "2", None, True])
@@ -703,8 +743,8 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_resync_drops_what_is_on_the_line(
     link: StrictLink, port: Port, quick: None
 ) -> None:
-    port.push(response(0x30) + TEXT + response(0x17) + TEXT[:4])
-    port.handler = lambda frame: TEXT[4:] + response(frame[1])
+    port.push(response(0x30) + TEXT + response(0x17))
+    port.handler = lambda frame: TEXT + response(frame[1])
     seen: list[tuple[str, bytes]] = []
     link.trace = lambda kind, data: seen.append((kind, data))
     assert link.resync(INFO)
@@ -953,6 +993,60 @@ def test_resync_takes_text_lines_for_quiet(
     assert link.request(STOP).opcode == 0x30 and link.unasked == 0
 
 
+def _push_at_read(port: Port, count: int, data: bytes) -> None:
+    """Let ``data`` come with the read number ``count`` from now."""
+    real, reads = port.read, [0]
+
+    def read(size: int = 1) -> bytes:
+        reads[0] += 1
+        if reads[0] == count:
+            port.push(data)
+        return real(size)
+
+    port.read = read  # type: ignore[method-assign]
+
+
+def test_resync_waits_for_a_text_line_to_end(
+    link: StrictLink, port: Port, quick: None
+) -> None:
+    port.push(TEXT[:4])
+    _push_at_read(port, 5, TEXT[4:])
+    assert link.resync(INFO) and link.text_lines == 1
+
+
+def test_resync_fails_on_a_text_line_that_does_not_end(
+    link: StrictLink, port: Port, quick: None
+) -> None:
+    """A line that lost its newline would take the marker's reply along."""
+    port.push(TEXT[:4])
+    assert not link.resync(INFO)
+    assert "a text line began and did not end" in link.resync_fault
+    assert port.written == [] and not link.broken and not link.wrote
+    port.push(TEXT[4:])
+    assert link.resync(INFO)
+
+
+@pytest.mark.parametrize("opcode", [0x84, 0x8A])
+def test_a_reply_that_starts_a_file_breaks_the_link(
+    link: StrictLink, port: Port, quick: None, opcode: int
+) -> None:
+    """The file's bytes follow it, and would be read as replies."""
+    port.push(response(opcode))
+    assert not link.resync(INFO)
+    assert "began to send a file" in link.resync_fault and link.broken
+    assert port.written == []
+    port.push(response(0x30))
+    with pytest.raises(LinkFault, match="confirms nothing"):
+        link.request_last(STOP)
+
+
+def test_a_refused_file_request_is_a_reply_like_any_other(
+    link: StrictLink, port: Port, quick: None
+) -> None:
+    port.push(response(0x84, status=1, payload=b"no such pattern"))
+    assert link.resync(INFO) and not link.broken
+
+
 def test_resync_fails_when_the_line_never_becomes_empty(
     link: StrictLink, port: Port, quick: None
 ) -> None:
@@ -964,14 +1058,14 @@ def test_resync_fails_when_the_line_never_becomes_empty(
 
     port.read = read  # type: ignore[method-assign]
     assert not link.resync(INFO)
-    assert "did not become empty" in link.resync_fault and port.written == []
+    assert "did not become quiet" in link.resync_fault and port.written == []
 
 
 def test_what_waits_in_the_port_is_read_before_the_marker_is_written(
     link: StrictLink, port: Port, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An old reply with the marker's echo, still in the port after the quiet time."""
-    monkeypatch.setattr(StrictLink, "_quiet", lambda self, fresh: "")
+    monkeypatch.setattr(StrictLink, "_quiet", lambda self: "")
     port.push(TEXT + response(0xC2))
     port.handler = lambda frame: b""  # the marker is not answered
     assert not link.resync(INFO, marker_timeout=0.05)
@@ -1034,9 +1128,14 @@ def test_resync_reports_a_port_that_cannot_be_read(
 class _Serial(Port):
     made: list[_Serial] = []
     waiting = b""
+    read_at_most: int | None = None
+    later = b""  # comes with the fifth read
 
     def __init__(self, name: str, baudrate: int, **options: object) -> None:
         super().__init__()
+        self.max_read = self.read_at_most
+        if self.later:
+            _push_at_read(self, 5, self.later)
         self.name, self.options = name, options
         self.push(self.waiting)
         self.made.append(self)
@@ -1099,31 +1198,81 @@ def test_open_fails_on_the_start_of_a_reply(
     assert _Serial.made[0].closed and _Serial.made[0].written == []
 
 
-def test_open_passes_over_bytes_that_are_nobodys(
+def test_open_drops_whole_replies_and_text_lines(
     monkeypatch: pytest.MonkeyPatch, quick: None
 ) -> None:
     monkeypatch.setattr(_Serial, "made", [])
-    monkeypatch.setattr(_Serial, "waiting", b"\x00\xfe" + TEXT + response(0x30))
+    monkeypatch.setattr(_Serial, "waiting", TEXT + response(0x30) + TEXT)
     monkeypatch.setattr(strict.serial, "Serial", _Serial)
     with StrictLink.open("/dev/arena") as link:
         assert not link.broken and link.unasked == 0
         assert link.request(STOP).opcode == 0x30
 
 
+@pytest.mark.parametrize("read_at_most", [None, 1, 2, 3, 4, 5, 6, 7])
 @pytest.mark.parametrize(
     "waiting",
-    [bytes.fromhex("ff 41 08 00 a1 00"), bytes.fromhex("ff 41 08 00 0a")],
+    [
+        bytes.fromhex("00"),
+        bytes.fromhex("00 fe") + TEXT + response(0x30),
+        bytes.fromhex("ff 41 08 00 a1 00"),
+        bytes.fromhex("ff 41 08 00 0a"),
+        # A byte in front of the line, which the reader drops alone (00) or
+        # with the byte after it (01): the line behind it is not hidden.
+        bytes.fromhex("00 ff 41 08 00 0a"),
+        bytes.fromhex("00 ff 41 06 00 72 0a"),
+        bytes.fromhex("01 ff 04 06 00 72 0a"),
+        bytes.fromhex("01 30 04 06 00 72 0a"),
+    ],
 )
-def test_open_fails_when_a_stretch_of_bytes_had_to_be_thrown_away(
-    monkeypatch: pytest.MonkeyPatch, quick: None, waiting: bytes
+def test_open_fails_on_any_byte_that_is_no_reply_and_no_text(
+    monkeypatch: pytest.MonkeyPatch,
+    quick: None,
+    waiting: bytes,
+    read_at_most: int | None,
 ) -> None:
-    """The start of a reply may have been in it: ``08 00 a1 00 | 04 00 c2 ...``."""
+    """What such a byte was a part of is not known, however the bytes are read.
+
+    ``01 ff 04 06 00 72 0a``: the reader drops ``01 ff`` and reads a whole
+    reply behind it, where the start of a reply, ``06 00 72 0a ...``, stood
+    in a line. Its rest would pass for the reply to a Stop.
+    """
     monkeypatch.setattr(_Serial, "made", [])
     monkeypatch.setattr(_Serial, "waiting", waiting)
+    monkeypatch.setattr(_Serial, "read_at_most", read_at_most)
     monkeypatch.setattr(strict.serial, "Serial", _Serial)
     with pytest.raises(LinkFault, match="cannot be used yet.*not a reply"):
         StrictLink.open("/dev/arena")
     assert _Serial.made[0].closed and _Serial.made[0].written == []
+
+
+@pytest.mark.parametrize("read_at_most", [None, 1])
+@pytest.mark.parametrize("waiting", [b"\xff", b"\xffA", b"\xff\xc3", TEXT[:-1]])
+def test_open_fails_on_a_text_line_that_does_not_end(
+    monkeypatch: pytest.MonkeyPatch,
+    quick: None,
+    waiting: bytes,
+    read_at_most: int | None,
+) -> None:
+    """It would take the reply to the first request along."""
+    monkeypatch.setattr(_Serial, "made", [])
+    monkeypatch.setattr(_Serial, "waiting", waiting)
+    monkeypatch.setattr(_Serial, "read_at_most", read_at_most)
+    monkeypatch.setattr(strict.serial, "Serial", _Serial)
+    with pytest.raises(LinkFault, match="cannot be used yet.*did not end"):
+        StrictLink.open("/dev/arena")
+    assert _Serial.made[0].closed and _Serial.made[0].written == []
+
+
+def test_open_waits_for_a_text_line_to_end(
+    monkeypatch: pytest.MonkeyPatch, quick: None
+) -> None:
+    monkeypatch.setattr(_Serial, "made", [])
+    monkeypatch.setattr(_Serial, "waiting", TEXT[:4])
+    monkeypatch.setattr(_Serial, "later", TEXT[4:])
+    monkeypatch.setattr(strict.serial, "Serial", _Serial)
+    with StrictLink.open("/dev/arena") as link:
+        assert link.text_lines == 1 and link.leftover(wait=0) == ""
 
 
 @pytest.mark.parametrize("bad", [float("nan"), 4064.0, True, 0, 70000])
