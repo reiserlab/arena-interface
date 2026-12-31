@@ -1574,6 +1574,22 @@ def test_analog_calibration_record() -> None:
         assert none.source == 0 and not any(ch.valid for ch in none.channels)
 
 
+def test_analog_counts() -> None:
+    plain = FakeController()
+    with Transport(FakePort(plain)) as link:  # a build without the commands
+        assert raw(link, bytes([1, 0xA5])).status == ErrorCode.UNKNOWN_CMD
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    with Transport(FakePort(ctrl)) as link:
+        # The counts fit the calibration record: its points are 0 V and 5 V.
+        cal = m.decode_analog_cal(ok(link, m.get_analog_cal())).channels[0]
+        ctrl.analog_in = (0, 5000)
+        counts = m.decode_analog_in_raw(ok(link, m.get_analog_in_raw()))
+        assert (counts.raw1, counts.raw2) == (round(cal.raw_a), round(cal.raw_b))
+        ctrl.analog_in = (-10000, 10000)  # the ends of the converter's range
+        counts = m.decode_analog_in_raw(ok(link, m.get_analog_in_raw()))
+        assert (counts.raw1, counts.raw2) == (0, 4095)
+
+
 def test_dio34_direction_and_levels(link: Transport, ctrl: FakeController) -> None:
     status = m.decode_dio34(ok(link, m.get_dio34()))
     assert status.present and status.mode is Dio34Mode.INPUTS  # after a start

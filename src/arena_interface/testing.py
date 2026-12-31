@@ -126,6 +126,11 @@ _MODE_TABLE: dict[int, tuple[int, int, int, bool]] = {
     1: (2, 400, 0, True),  # 2P imaging: triggered
 }
 _MODE_CUSTOM = 0xFF
+#: The simulated analog inputs' calibration points, in counts times 16 as the
+#: record holds them: A at 0 V, B at 5 V (12-bit converter, -10 V to +10 V).
+_AIN_CAL_A, _AIN_CAL_B = 0x8143, 0xC1E4
+_AIN_COUNTS_0V = _AIN_CAL_A / 16
+_AIN_COUNTS_PER_MV = (_AIN_CAL_B - _AIN_CAL_A) / 16 / 5000
 _REFRESH_REFUSED = (
     "refresh rate must divide the metronome rate and leave one tick per panel pair"
 )
@@ -147,6 +152,7 @@ _GATES: dict[int, Requirement] = {
     Opcode.GET_METRONOME: Feature.MODES,
     Opcode.SET_METRONOME: Feature.MODES,
     Opcode.GET_ANALOG_SAMPLES: Feature.MODES,
+    Opcode.GET_ANALOG_IN_RAW: Capability.AI_CAL,
     Opcode.GET_ANALOG_CAL: Capability.AI_CAL,
     Opcode.SET_DIO34: FirmwareFlag.DIO34,
     Opcode.GET_DIO34: FirmwareFlag.DIO34,
@@ -1529,6 +1535,15 @@ class FakeController:
         )
         return _resp(Opcode.GET_ANALOG_IN, 0, struct.pack("<hhB", ain1, ain2, flags))
 
+    def _analog_in_raw(self, p: bytes) -> bytes:
+        # The counts the calibration record below stands for: 12 bits, its
+        # point A at 0 V and its point B at 5 V.
+        counts = [
+            max(0, min(4095, round(_AIN_COUNTS_0V + mv * _AIN_COUNTS_PER_MV)))
+            for mv in self._analog_now()
+        ]
+        return _resp(Opcode.GET_ANALOG_IN_RAW, 0, struct.pack("<HH", *counts))
+
     def _analog_samples(self, p: bytes) -> bytes:
         op = Opcode.GET_ANALOG_SAMPLES
         if len(p) != 5:
@@ -1568,7 +1583,7 @@ class FakeController:
         for calibrated in self.analog_calibrated:
             if calibrated:  # two points: 0 V and 5 V, method 3
                 record += struct.pack(
-                    "<BHhHhHI", 3, 0x8143, 0, 0xC1E4, 5000, 0, 1798675200
+                    "<BHhHhHI", 3, _AIN_CAL_A, 0, _AIN_CAL_B, 5000, 0, 1798675200
                 )
             else:
                 record += bytes(15)
@@ -2411,6 +2426,7 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.SET_AO_LUT: FakeController._set_ao_lut,
     Opcode.SET_AO_MODE: FakeController._set_ao_mode,
     Opcode.GET_ANALOG_IN: FakeController._analog_in,
+    Opcode.GET_ANALOG_IN_RAW: FakeController._analog_in_raw,
     Opcode.GET_ANALOG_SAMPLES: FakeController._analog_samples,
     Opcode.GET_ANALOG_CAL: FakeController._analog_cal,
     Opcode.SET_DIO34: FakeController._set_dio34,

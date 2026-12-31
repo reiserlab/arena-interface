@@ -1176,6 +1176,20 @@ def test_analog_calibration_needs_the_capability() -> None:
         assert dev.io.read_analog_in().calibrated1
 
 
+def test_analog_counts_need_the_capability() -> None:
+    plain = FakeController()
+    with Device.open(simulate=plain) as dev:
+        sent = len(plain.received)
+        with pytest.raises(UnsupportedCommand, match="AI_CAL"):
+            dev.io.read_analog_in_raw()
+        assert len(plain.received) == sent
+    ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.analog_in = (0, 2500)
+        counts = dev.io.read_analog_in_raw()
+        assert 2040 < counts.raw1 < 2100 and counts.raw2 > counts.raw1 + 400
+
+
 def test_digital_io_3_and_4(dev: Device, ctrl: FakeController) -> None:
     ctrl.dio34_inputs = [False, True]
     status = dev.io.dio34()

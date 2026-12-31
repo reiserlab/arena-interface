@@ -64,6 +64,7 @@ FRAMES = [
     (m.get_ao_voltage(), "01 a1"),
     (m.set_ao_mode(AoMode.FRAME_NUMBER), "02 a3 01"),
     (m.get_analog_in(), "01 a4"),
+    (m.get_analog_in_raw(), "01 a5"),
     (m.set_digital_out(2, True), "03 aa 02 01"),
     (m.set_digital_out(4, False), "03 aa 04 00"),
     (m.get_analog_samples(), "06 97 ff ff ff ff 1a"),
@@ -211,6 +212,7 @@ def test_slow_commands_have_long_timeouts() -> None:
         (m.get_analog_samples(), Feature.MODES),
         (m.set_metronome(), Feature.MODES),
         (m.get_analog_cal(), Capability.AI_CAL),
+        (m.get_analog_in_raw(), Capability.AI_CAL),
         (m.set_digital_out(2, True), None),
         (m.set_digital_out(3, True), FirmwareFlag.DIO34),
         (m.set_dio34(1), FirmwareFlag.DIO34),
@@ -435,6 +437,17 @@ def test_decode_analog_in_signed() -> None:
     assert m.decode_analog_in(payload[:4]) == m.AnalogInputs(-9876, 1234)
     with pytest.raises(ProtocolError):
         m.decode_analog_in(payload[:3])
+
+
+def test_decode_analog_in_raw() -> None:
+    # As read from a controller with both inputs near 0 V (2026-12-30).
+    assert m.decode_analog_in_raw(bytes.fromhex("1a 08 1c 08")) == m.AnalogRaw(
+        2074, 2076
+    )
+    assert m.decode_analog_in_raw(b"\xff\x0f\x00\x00") == m.AnalogRaw(4095, 0)
+    for wrong in (b"\xff\x0f\x00", b"\xff\x0f\x00\x00\x00"):
+        with pytest.raises(ProtocolError):
+            m.decode_analog_in_raw(wrong)
 
 
 def test_decode_digital_out() -> None:

@@ -47,6 +47,7 @@ from .messages import (
     AnalogCal,
     AnalogInputs,
     AnalogOutStatus,
+    AnalogRaw,
     AnalogSamples,
     ControllerInfo,
     CrashReport,
@@ -2030,6 +2031,22 @@ class IO:
         input is at an end of its range.
         """
         return m.decode_analog_in(self._dev._send(m.get_analog_in()).payload)
+
+    def read_analog_in_raw(self) -> AnalogRaw:
+        """Read the converter counts of both analog inputs, uncalibrated.
+
+        For checking or taking a calibration: counts of the converter
+        that ``read_analog_in`` reads in millivolts. The two are separate
+        readings (and the millivolts of a sampling build are filtered), so
+        compare them on a steady input.
+
+        Raises:
+            UnsupportedCommand: The firmware has no calibration
+                (``Capability.AI_CAL``).
+            CommandError: The controller has no reading yet (just after its
+                start); read again.
+        """
+        return m.decode_analog_in_raw(self._dev._send(m.get_analog_in_raw()).payload)
 
     def analog_samples(
         self, first: int | None = None, count: int = ANALOG_SAMPLES_MAX

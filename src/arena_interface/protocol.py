@@ -118,6 +118,7 @@ class Opcode(IntEnum):
     SET_AO_LUT = 0xA2
     SET_AO_MODE = 0xA3
     GET_ANALOG_IN = 0xA4
+    GET_ANALOG_IN_RAW = 0xA5
     GET_ANALOG_CAL = 0xA7
     SET_TELEMETRY = 0xA8
     GET_TELEMETRY_BLOCK = 0xA9
@@ -371,6 +372,7 @@ class Capability(IntFlag):
     IO_EXT = 0x20
     """SET_AO_MODE, GET_ANALOG_IN, SET_DIO_ROLE, GET_DIO_ROLE."""
     AI_CAL = 0x40
+    """GET_ANALOG_IN_RAW, GET_ANALOG_CAL (and SET_ANALOG_CAL)."""
     HEALTH = 0x80
     """GET_HEALTH and GET_FIRMWARE_VERSION."""
 

@@ -46,7 +46,7 @@ Decisions that differ from upstream on purpose:
 
 ## Firmware commands
 
-Covered: 69 commands, which is every command of the firmware's `commands.h` except those
+Covered: 70 commands, which is every command of the firmware's `commands.h` except those
 below. "Covered" means: a function that builds the request, a decoder where the reply is a
 record, a `Device` method, a reply from the simulated controller, and tests against it. It
 does not mean tried on a controller. The 42 commands the bring-up test uses (list of
@@ -58,7 +58,6 @@ Not covered:
 |---|---|---|
 | 0x90, 0x91 | SET/GET_ANALOG_IN_CONFIG | not yet done |
 | 0x9A | SET_POWER_INPUT | not yet done (changes the USB-C supply; wants care) |
-| 0xA5 | GET_ANALOG_IN_RAW | not yet done |
 | 0xA6 | SET_ANALOG_CAL | not yet done (writes calibration to EEPROM) |
 | 0xB1 | I2C_TRANSFER | not yet done |
 | 0xD3 | SET_ACTIVE_ROWS | not yet done (stored setting) |
@@ -172,7 +171,7 @@ this; the tests are what a clone can run.
 Simulated controller: no edge records (kind 15); loopback samples use the present output
 level; the PWM host timeout is evaluated at the next byte from the host; an SD transfer does
 not refuse 0xD0 and 0x8C; QWIIC and the analog calibration capability are off by default
-because 0xB1, 0xA5 and 0xA6 are not simulated.
+because 0xB1 and 0xA6 are not simulated.
 
 Commits: the I/O commit (`c5bec7d`) covers five command families and could be split before
 it is offered upstream.

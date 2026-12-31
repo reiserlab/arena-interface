@@ -537,6 +537,11 @@ def get_analog_in() -> Request:
     return _cmd(Opcode.GET_ANALOG_IN, requires=Capability.IO_EXT)
 
 
+def get_analog_in_raw() -> Request:
+    """Read the converter counts of both analog inputs (GET_ANALOG_IN_RAW)."""
+    return _cmd(Opcode.GET_ANALOG_IN_RAW, requires=Capability.AI_CAL)
+
+
 def get_analog_samples(
     first: int | None = None, count: int = ANALOG_SAMPLES_MAX
 ) -> Request:
@@ -1279,6 +1284,38 @@ def decode_analog_in(payload: bytes) -> AnalogInputs:
         at_end1=bool(flags & 0x08),
         at_end2=bool(flags & 0x10),
     )
+
+
+@dataclass(frozen=True)
+class AnalogRaw:
+    """Converter counts of the analog inputs (GET_ANALOG_IN_RAW).
+
+    The counts before any calibration: 0 to 4095 with the 12-bit converter
+    (``AnalogInputs.bits12``), about the middle of that at 0 V. A build that
+    samples the inputs by itself gives its latest 1 ms mean, else one
+    conversion. ``AnalogInputs`` of such a build comes from the filtered
+    counts and from another moment, so the two agree only on a steady input.
+
+    Attributes:
+        raw1: Counts of Analog In 1.
+        raw2: Counts of Analog In 2.
+    """
+
+    raw1: int
+    raw2: int
+
+
+def decode_analog_in_raw(payload: bytes) -> AnalogRaw:
+    """Decode a GET_ANALOG_IN_RAW reply: two counts (4 bytes).
+
+    Raises:
+        ProtocolError: The reply is not 4 bytes (it has no version byte, so
+            a longer one cannot be read as a newer layout).
+    """
+    if len(payload) != 4:
+        raise ProtocolError(f"analog input counts: {len(payload)} bytes, expected 4")
+    c = _Cursor(payload, "analog input counts")
+    return AnalogRaw(c.u16(), c.u16())
 
 
 @dataclass(frozen=True)

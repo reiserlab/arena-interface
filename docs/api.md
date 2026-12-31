@@ -85,6 +85,7 @@ The modules are listed here only to group the reference by topic.
         - PatternInfo
         - OperatingModeStatus
         - AnalogInputs
+        - AnalogRaw
         - AnalogOutStatus
         - AnalogSamples
         - AnalogSample

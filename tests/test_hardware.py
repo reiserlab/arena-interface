@@ -276,6 +276,14 @@ def test_sampling_rate(dev: Device) -> None:
 needs_dac = pytest.mark.skipif(_flag("ARENA_NO_DAC"), reason="ARENA_NO_DAC set")
 
 
+def test_analog_counts(dev: Device) -> None:
+    if not dev.supports(Capability.AI_CAL):
+        pytest.skip("firmware without the analog calibration commands")
+    counts = dev.io.read_analog_in_raw()
+    assert dev.io.read_analog_in().bits12
+    assert 0 <= counts.raw1 <= 4095 and 0 <= counts.raw2 <= 4095
+
+
 @needs_dac
 def test_analog_out_readback(dev: Device) -> None:
     dev.io.set_analog_out_mode(AoMode.PROGRAMMABLE)
@@ -305,6 +313,25 @@ def test_analog_loopback_is_linear(dev: Device) -> None:
     assert 0.9 < gain < 1.1
     assert abs(offset) < 500
     assert max(abs(y - (gain * x + offset)) for x, y in points) < 100
+
+
+@needs_dac
+@pytest.mark.skipif(not _flag("ARENA_LOOPBACK"), reason="needs ARENA_LOOPBACK=1")
+def test_analog_counts_fit_the_reading(dev: Device) -> None:
+    if not dev.supports(Capability.AI_CAL):
+        pytest.skip("firmware without the analog calibration commands")
+    dev.io.set_analog_out_mode(AoMode.PROGRAMMABLE)
+    try:
+        dev.io.analog_out = 2000  # a steady input: the two are separate readings
+        time.sleep(0.05)
+        counts = dev.io.read_analog_in_raw()
+        reading = dev.io.read_analog_in()
+    finally:
+        dev.io.analog_out = 0
+    # 12 bits over -10 V to +10 V, nominally: 4.88 mV a count, 0 V at 2048.
+    # A calibration moves the reading by less than this allows.
+    assert abs((counts.raw1 - 2048) * 20000 / 4096 - reading.ain1_mv) < 500
+    assert 1000 < reading.ain1_mv < 3000
 
 
 # -- reset ------------------------------------------------------------------

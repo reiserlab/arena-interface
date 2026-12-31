@@ -505,9 +505,10 @@ panel modes; the controller refuses to drive it until its role is changed.
 
 `read_analog_in()` says whether each reading is calibrated (a calibration is
 stored in the controller) and whether an input is at an end of its range.
-`io.analog_calibration()` reads the stored calibration (firmware with
-`Capability.AI_CAL`); the library does not take one. Example 23 shows a
-loopback check.
+`io.analog_calibration()` reads the stored calibration and
+`io.read_analog_in_raw()` the converter's counts before calibration (firmware
+with `Capability.AI_CAL`); the library does not take a calibration. Example 23
+shows a loopback check.
 
 ### Samples the controller takes by itself
 
