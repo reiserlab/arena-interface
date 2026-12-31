@@ -207,6 +207,28 @@ Import these from their modules, e.g.
         - FrameReader
         - MAX_TEXT_LINE
 
+## The command frame
+
+The envelope of the controller link's wire format, version 1. The transport
+does not use it yet, and the names are not in the package itself: import
+them from the module, `from arena_interface.frame import encode_frame`.
+
+::: arena_interface.frame
+    options:
+      members:
+        - encode_frame
+        - Frame
+        - Response
+        - FrameReader
+        - crc16
+        - next_request_number
+        - FRAME_MARKER
+        - MAX_COMMAND_LENGTH
+        - MAX_PLAIN_LENGTH
+        - MAX_REPLY_LENGTH
+        - UNASKED
+        - UNASKED_TEXT
+
 ## Strict link
 
 For a program that tests a controller: see
