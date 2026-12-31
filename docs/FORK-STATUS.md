@@ -79,6 +79,11 @@ Changes a caller of the upstream library will notice:
   closes the connection.
 - `stop()` raises `DeviceTimeout` when it could not be confirmed, also when it was sent.
 - Connecting, and each port that is probed, takes 0.3 s longer.
+- A text line is decoded as UTF-8 (was ASCII), and `DiagnosticLine.is_text` says whether
+  what came between the `0xFF` and the newline is text (UTF-8, no control bytes but tab
+  and carriage return). Nothing else changes for a caller: `FrameReader` can be given a
+  bound for a line (`max_line`) and tells when held bytes cannot be a text line
+  (`no_text`, `lost`), for a program that judges the link; the transport uses neither.
 
 ## Firmware commands
 
@@ -193,6 +198,9 @@ None of these is fixed here; each would remove a limit listed below.
   parser, or a check byte over a request, would close the rest.
 - An upload that was cut off takes whatever comes next as the rest of the file (the old
   file is removed before the new one is written).
+- A text line of a debug build can lose bytes, its newline among them (the boot lines
+  drop a byte when the USB buffer is full, `BootDiag.h`). A host then reads the reply
+  after the line as part of it. A line that is sent whole or not at all would close that.
 - The reply to a panel query (0xDC, 0xD6) does not name its panel, and the reply to a
   panel write names only its range.
 - GET_FRAME_POSITION gives the frame count of a pattern that was closed.
@@ -226,9 +234,34 @@ Transport and device:
       waits (0.5 s for its reply). It is not sent when the line never goes quiet or when
       the connection was closed. A load that must go off needs its own cutoff.
     - Single bytes that cannot start a reply, and replies too short to be one, are
-      dropped and reading goes on. The connection is closed when part of a reply came and
-      the rest does not follow during a recovery, or when more bytes are held than a reply
-      or a text line can have, because what follows could be read as replies.
+      dropped and reading goes on. Everything from a `0xFF` to the next newline is taken
+      as one text line, text or not, and none of it is read as replies. The connection is
+      closed when part of a reply came and the rest does not follow during a recovery,
+      or when more than 1024 bytes are held while the transport waits (a `0xFF` and no
+      newline), because what follows could be read as replies. The protocol has no check
+      byte: after bytes were dropped, a reply is found where the next length byte seems
+      to be.
+    - Text lines of a debug build are the weak place of that. These were found in review
+      of the frame reader, are as they were before this branch, and are not changed:
+        - A newline that is lost from a line takes the reply after it along, the size
+          header of a file transfer too (its first byte is a newline), and file bytes
+          can then pass for replies.
+        - The start of a line that does not end is dropped at a quiet point of a
+          recovery; its rest, if it comes later, is read as replies.
+        - A `0xFF` without a newline is noticed only while the transport waits: the
+          reply before it is given back, and the next command is written before the
+          connection is closed (whether more than 1024 bytes are held at that moment
+          depends on how the bytes were read).
+        - A line that is no text is logged as text and does not count as input in a
+          recovery. `resync()` returns False also when the connection was closed.
+      `FrameReader` can now tell a line that is no text (`is_text`, `no_text`) and,
+      given a bound, a line without an end (`max_line`, `lost`). It cannot tell a line
+      that lost its newline and is followed by a reply: the line ends at the next
+      newline byte, the first byte of a size header for one, and reads as text (a
+      test in `tests/test_framing.py` states that). The transport uses none of this
+      yet. A rule for it must keep the last Stop going out: a guard that closed the
+      connection before any further command was tried and dropped, because `stop()`
+      and `close()` then sent nothing.
     - Firmware that does not report its version has one marker only
       (GET_CONTROLLER_INFO), and so has a `Transport` given one `marker=`. When no marker
       can serve, the quiet line is all the library goes by, as before; that marker then

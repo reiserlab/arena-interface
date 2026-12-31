@@ -789,6 +789,27 @@ def test_bytes_that_are_no_reply_and_no_text_close_the_port() -> None:
     assert not t.is_open and port.written == [encode_binary(0x72)]
 
 
+def test_a_line_that_is_no_text_cannot_pass_for_a_reply() -> None:
+    """What follows a 0xFF is never read as frames: here it holds a 'Stop OK'."""
+    junk = b"\xff[\x000] " + b"x" * 86 + b"\n"
+    port = ScriptedPort(lambda frame: junk + response(0x30, 1, b"failure"))
+    seen, hook = _recorder()
+    t = Transport(port, trace=hook)
+    reply = t.request(encode_binary(0x30), expect=0x30)
+    assert reply.status == 1 and reply.payload == b"failure"
+    assert ("text", junk) in seen and t.is_open
+
+
+def test_a_line_that_is_no_text_does_not_hide_a_bulk_header() -> None:
+    """With its newline. A line that lost it takes the header along (known limit)."""
+    junk = bytes.fromhex("ff 02 00 84 0a")
+    body = b"\xff" + bytes(2000)  # raw bytes, whatever they look like
+    port = ScriptedPort(lambda frame: junk + _bulk_reply(0x84, body))
+    t = Transport(port)
+    _, data = t.request_bulk_read(encode_binary(0x84, b"\x00\x00"), expect=0x84)
+    assert data == body and t.is_open
+
+
 def test_bytes_that_are_no_reply_close_the_port_during_a_wait() -> None:
     port = ScriptedPort(lambda frame: b"\xff" + bytes(2000))
     t = Transport(port)

@@ -106,7 +106,14 @@ Debug builds can interleave text lines on the same pipe. Each line starts with
 the sentinel byte **`0xFF`** and ends with `\n` (`constants.h:diag_line_sentinel`,
 `main.cpp:SentinelPrint`). `0xFF` can never be a response length byte (max 198),
 so the host can demultiplex: a frame that begins with `0xFF` is a diagnostic
-line to be read up to `\n`. Diagnostics are off at boot and controlled by
+line to be read up to `\n`. The text is UTF-8 (a dash and a plus-minus sign
+occur). The library reads everything from a `0xFF` to the next newline as one
+line and none of it as replies; the frame reader marks a line whose bytes
+are not text (UTF-8 without control bytes other than tab and carriage
+return). The firmware reckons with 110 bytes a line
+(`diag_line_byte_count_max`) and does not enforce it, and a line it cannot
+send whole can lose bytes, the newline among them: the reply after such a
+line is then read as part of it. Diagnostics are off at boot and controlled by
 `SET_DIAG_OUTPUT` (0xC3); boot-time banner lines are printed unconditionally
 in debug builds. Release builds never emit them. The flag bit
 `GET_FIRMWARE_VERSION.flags bit1` tells the host whether it is a debug build.

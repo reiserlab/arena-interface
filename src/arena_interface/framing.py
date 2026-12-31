@@ -16,11 +16,12 @@ Device output:
 
 * response frame: ``[len, status, echo_opcode, payload...]``;
 * diagnostic line (DEBUG_SERIAL firmware builds only): ``0xFF`` followed by
-  ASCII text up to and including ``\n``.
+  text (UTF-8) up to and including ``\n``.
 """
 
 from __future__ import annotations
 
+import codecs
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ __all__ = [
     "MAX_BINARY_PARAMS",
     "MAX_RESPONSE_LENGTH",
     "MAX_STREAM_PAYLOAD",
+    "MAX_TEXT_LINE",
     "STREAM_FRAME_OPCODE",
     "DiagnosticLine",
     "FrameReader",
@@ -55,6 +57,50 @@ DIAGNOSTIC_SENTINEL = 0xFF
 MAX_RESPONSE_LENGTH = 198
 #: Smallest response length byte (status + echo opcode).
 MIN_RESPONSE_LENGTH = 2
+#: A bound for one diagnostic line, the ``0xFF`` and the newline included,
+#: for a reader that is given one (``FrameReader(max_line=MAX_TEXT_LINE)``).
+#: The firmware reckons with 110 bytes a line and does not enforce that; this
+#: number is the library's.
+MAX_TEXT_LINE = 512
+
+
+def _is_text(body: bytes, whole: bool = True) -> bool:
+    """Whether ``body`` (between ``0xFF`` and the newline) can be text.
+
+    Text is UTF-8 (the firmware prints a dash and a plus-minus sign) with no
+    control byte other than tab and carriage return. ``whole`` False: the
+    line has not ended, and may stop inside a character of several bytes.
+    """
+    if any((b < 0x20 and b not in (0x09, 0x0D)) or b == 0x7F for b in body):
+        return False
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        decoder.decode(body, final=whole)
+    except UnicodeDecodeError:
+        return False
+    cut = decoder.getstate()[0]  # the bytes of a character that is not whole
+    if not cut:
+        return True
+    # The decoder waits for the rest of some starts that no rest can
+    # complete (ED A0 ..., a surrogate). The lowest or the highest rest
+    # completes every start that can be completed.
+    missing = _missing(cut)
+    return any(_decodes(cut + bytes([rest]) * missing) for rest in (0x80, 0xBF))
+
+
+def _missing(cut: bytes) -> int:
+    """Bytes that the character begun by ``cut`` still lacks."""
+    lead = cut[0]
+    size = 4 if lead >= 0xF0 else 3 if lead >= 0xE0 else 2
+    return size - len(cut)
+
+
+def _decodes(data: bytes) -> bool:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def _check_byte(value: int, name: str) -> int:
@@ -148,19 +194,29 @@ class DiagnosticLine:
     """A debug text line emitted by DEBUG_SERIAL firmware builds.
 
     Attributes:
-        text: The line without the sentinel byte and trailing newline.
+        text: The line without the sentinel byte and trailing newline
+            (bytes that are no UTF-8 replaced).
         raw: The line as it was on the wire, sentinel and newline included
             (not compared: two lines with the same text are equal).
+        is_text: False when what stands between the ``0xFF`` and the newline
+            is not text (UTF-8 without control bytes other than tab and
+            carriage return): the bytes are then something else that began
+            with ``0xFF`` and held a newline. What to make of that is the
+            caller's: the library's transport logs such a line like any
+            other. Not compared: two lines with the same text are equal
+            (and one member of a set) whatever ``is_text`` says.
     """
 
     text: str
     raw: bytes = field(default=b"", compare=False, repr=False)
+    is_text: bool = field(default=True, compare=False)
 
     @classmethod
     def from_raw(cls, raw: bytes) -> DiagnosticLine:
         """Make a line from its bytes, ``0xFF ... newline``."""
-        text = raw[1:-1].decode("ascii", errors="replace")
-        return cls(text.rstrip("\r"), bytes(raw))
+        body = bytes(raw[1:-1])
+        text = body.decode("utf-8", errors="replace")
+        return cls(text.rstrip("\r"), bytes(raw), _is_text(body))
 
 
 class FrameReader:
@@ -172,6 +228,25 @@ class FrameReader:
     own. During a bulk transfer the caller takes raw bytes with
     [`take_raw`][arena_interface.framing.FrameReader.take_raw] instead.
 
+    Everything from a ``0xFF`` to the next newline is given out as one
+    [`DiagnosticLine`][arena_interface.framing.DiagnosticLine], whose
+    ``is_text`` says whether it is text; nothing in it is read as a frame,
+    since a reply could be made of it. A caller that judges the link can
+    know more, and sooner:
+    [`no_text`][arena_interface.framing.FrameReader.no_text] says that the
+    bytes held after a ``0xFF`` cannot be a text line, before a newline
+    comes, and with ``max_line`` the reader looks for the newline within
+    that many bytes only. When it does not come, the reader holds what it
+    has and gives out nothing more
+    ([`lost`][arena_interface.framing.FrameReader.lost]): nothing says where
+    the next reply starts.
+
+    What none of this can tell: a line that lost its newline and is followed
+    by a reply. The line then ends at the next newline byte, which may be a
+    byte of that reply (the size header of a file transfer starts with one),
+    and what the reader gives out is text all the same. The protocol has no
+    check byte.
+
     Example:
         >>> reader = FrameReader()
         >>> reader.feed(bytes([0x04, 0x00, 0x17, 0x2C]))
@@ -182,15 +257,33 @@ class FrameReader:
         Response(status=0, opcode=23, payload=b',\x01')
     """
 
-    def __init__(self, on_drop: Callable[[bytes], None] | None = None) -> None:
+    def __init__(
+        self,
+        on_drop: Callable[[bytes], None] | None = None,
+        *,
+        max_line: int | None = None,
+    ) -> None:
         """Create an empty reader.
 
         Args:
             on_drop: Called with the bytes the reader drops because they
                 cannot start a valid frame.
+            max_line: Most bytes of a diagnostic line, the ``0xFF`` and the
+                newline included (``MAX_TEXT_LINE`` is a value to use).
+                Default: no bound, a line ends at the next newline whenever
+                that comes. With a bound, look at ``lost`` when ``next``
+                returns None: ``feed`` still appends then (the bytes may be
+                the raw part of a bulk transfer).
         """
+        if max_line is not None:
+            if not isinstance(max_line, int) or isinstance(max_line, bool):
+                kind = type(max_line).__name__
+                raise TypeError(f"max_line must be an int or None, got {kind}")
+            if max_line < 2:
+                raise ValueError(f"max_line must be 2 or more, got {max_line}")
         self._buf = bytearray()
         self._on_drop = on_drop
+        self._max_line = max_line
         #: Number of bytes dropped while resynchronising.
         self.discarded = 0
 
@@ -198,18 +291,79 @@ class FrameReader:
         """Number of buffered, not yet parsed bytes."""
         return len(self._buf)
 
+    @property
+    def held(self) -> bytes:
+        """The buffered bytes, not removed.
+
+        After ``next`` returned None: the start of a reply or of a line.
+        """
+        return bytes(self._buf)
+
+    @property
+    def no_text(self) -> bool:
+        """True when the held bytes start with ``0xFF`` and cannot be a text line.
+
+        What follows the ``0xFF`` is not text, or (with ``max_line``) the
+        line cannot end within the bound. Known before the newline comes.
+        Each call looks through the held line again: a caller that asks
+        after every read should give the reader a bound.
+        """
+        if not self._buf or self._buf[0] != DIAGNOSTIC_SENTINEL:
+            return False
+        end = self._line_end()
+        if end >= 0:
+            return not _is_text(bytes(self._buf[1:end]))
+        if self._max_line is None:
+            return not _is_text(bytes(self._buf[1:]), whole=False)
+        body = bytes(self._buf[1 : self._max_line])
+        if not _is_text(body, whole=False):
+            return True
+        # Room for the rest of a character that is not whole, and the newline.
+        cut = codecs.getincrementaldecoder("utf-8")()
+        cut.decode(body)
+        pending = cut.getstate()[0]
+        need = (_missing(pending) if pending else 0) + 1
+        return len(self._buf) + need > self._max_line
+
+    @property
+    def lost(self) -> bool:
+        """True when a ``0xFF`` is held and no newline came within ``max_line``.
+
+        The reader then gives out nothing more: what is held is no line and
+        no reply, and nothing says where the next reply starts. The reader
+        keeps what it is fed, so the caller must act: ``clear`` ends the
+        state and drops the bytes, ``take_raw`` hands them over (what stays
+        behind is then parsed from its first byte, which need not be the
+        start of anything). Always False without ``max_line``.
+        """
+        return (
+            self._max_line is not None
+            and len(self._buf) >= self._max_line
+            and self._buf[0] == DIAGNOSTIC_SENTINEL
+            and self._line_end() < 0
+        )
+
+    def _line_end(self) -> int:
+        """Index of the newline of the line at the start of the buffer, or -1."""
+        if self._max_line is None:
+            return self._buf.find(b"\n", 1)
+        return self._buf.find(b"\n", 1, self._max_line)
+
     def feed(self, data: bytes) -> None:
         """Append bytes received from the device."""
         self._buf += data
 
     def next(self) -> Response | DiagnosticLine | None:
-        """Return the next complete item, or None if more bytes are needed."""
+        """Return the next complete item, or None.
+
+        None: more bytes are needed, or (``lost``) no more bytes can help.
+        """
         while self._buf:
             first = self._buf[0]
             if first == DIAGNOSTIC_SENTINEL:
-                end = self._buf.find(b"\n")
+                end = self._line_end()
                 if end < 0:
-                    return None
+                    return None  # the line has not ended, or never will (lost)
                 raw = bytes(self._buf[: end + 1])
                 del self._buf[: end + 1]
                 return DiagnosticLine.from_raw(raw)
@@ -228,14 +382,14 @@ class FrameReader:
         return None
 
     def next_text(self) -> DiagnosticLine | None:
-        """Return the next item only if it is a complete text line.
+        """Return the next item only if it is a complete line (``0xFF ... newline``).
 
         For text the device sent right after a response: it can be taken
         without touching bytes that may be the raw part of a bulk transfer.
         """
         if not self._buf or self._buf[0] != DIAGNOSTIC_SENTINEL:
             return None
-        if self._buf.find(b"\n") < 0:
+        if self._line_end() < 0:
             return None
         item = self.next()
         assert isinstance(item, DiagnosticLine)
