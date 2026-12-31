@@ -1883,6 +1883,16 @@ class FakeController:
             4 if self._boot_count else 0,
             0,
         )
+        # The watchdog: compiled in and armed, refreshed in every loop. Then
+        # its timer (versions 3 to 5) as a controller reports it: control
+        # register at the start and now, 127 ticks a second, a timeout of
+        # 444 ticks, settings taken slowly (bit 0, no fault), and the counter
+        # before a refresh (largest), after one (smallest, largest) and now.
+        loops = uptime_ms * 50 & 0xFFFFFFFF
+        struct.pack_into("<BIIIBBII", payload, 66, 0, 0, 0, 0, 0x09, 0, loops, loops)
+        struct.pack_into(
+            "<IIIIB4H", payload, 89, 0x2520, 0x35E0, 127, 444, 0x01, 190, 0, 0, 0
+        )
         # Version 6: the load estimate, at a fixed place. Shares in permille:
         # busy, its maximum, interrupts, then input, commands, display,
         # background and output; loops a second; window; windows; dropped.

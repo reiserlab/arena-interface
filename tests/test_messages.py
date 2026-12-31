@@ -775,9 +775,82 @@ def test_decode_health_v6_load() -> None:
 
 
 def test_health_keeps_the_order_of_its_fields() -> None:
-    # `load` was added after `raw`: code that passes `raw` by position still works.
+    # `load` and then `watchdog_timer` were added after `raw`: code that passes
+    # `raw` by position still works.
     names = [f.name for f in dataclasses.fields(m.Health)]
-    assert names[-2:] == ["raw", "load"]
+    assert names[-3:] == ["raw", "load", "watchdog_timer"]
+
+
+#: A health record as a controller sent it (firmware 4e66698, 2026-12-30).
+_REAL_HEALTH = bytes.fromhex(
+    "06 09 74 e4 0b 00 7b a2 cd 13 a5 cf 12 00 b2 00 00 00 9e 02 00 00 58 03"
+    " 00 00 00 01 00 00 00 c8 04 00 00 e1 08 00 00 64 02 00 00 00 63 00 02 00"
+    " 00 00 00 04 fb f7 48 00 04 42 5a 01 00 04 85 5a 01 00 07 6e a1 2b 01 00"
+    " 00 00 00 00 00 00 00 09 00 0d 25 bf 00 5f a4 cd 13 20 25 00 00 e0 35 00"
+    " 00 7f 00 00 00 bc 01 00 00 01 be 00 00 00 00 00 00 00 43 00 e7 03 11 00"
+    " 35 00 01 00 02 00 0a 00 01 00 34 9e 06 00 e8 03 04 03 00 00"
+)
+
+
+def test_decode_health_of_a_controller() -> None:
+    h = m.decode_health(_REAL_HEALTH)
+    assert (h.version, len(h.raw)) == (6, 140)
+    assert h.sd_mounted and h.breadcrumb_valid and not h.display_active
+    assert h.uptime_ms == 779_380 and h.state is ArenaState.ALL_OFF
+    assert h.watchdog is not None
+    assert h.watchdog.armed and h.watchdog.present
+    assert not h.watchdog.previous_reset_was_watchdog
+    assert not (
+        h.watchdog.long_window or h.watchdog.starving or h.watchdog.setup_failed
+    )
+    timer = h.watchdog_timer
+    assert timer == m.WatchdogTimer(
+        cs_at_boot=0x2520,
+        cs_now=0x35E0,
+        tick_hz=127,
+        timeout_ticks=444,
+        verify=0x01,
+        count_before_max=190,
+        count_after_min=0,
+        count_after_max=0,
+        count_now=0,
+    )
+    assert timer.set_as_asked and timer.rate_measured
+    assert timer.timeout_s == 2.0  # 444 ticks less the firmware's 190, at 127 Hz
+    assert h.load is not None and h.load.loops_per_s == 433_716
+
+
+def test_decode_health_watchdog_timer_by_version() -> None:
+    def cut(version: int, length: int) -> m.Health:
+        return m.decode_health(bytes([version]) + _REAL_HEALTH[1:length])
+
+    assert cut(2, 89).watchdog_timer is None
+    assert cut(3, 97).watchdog_timer == m.WatchdogTimer(0x2520, 0x35E0)
+    v4 = cut(4, 106).watchdog_timer
+    assert v4 is not None
+    assert (v4.tick_hz, v4.timeout_ticks, v4.verify) == (127, 444, 1)
+    assert v4.count_now is None and v4.count_before_max is None
+    assert v4.timeout_s == 2.0
+    v5 = cut(5, 114)
+    assert v5.watchdog_timer == m.decode_health(_REAL_HEALTH).watchdog_timer
+    assert v5.load is None
+    # A version that names a section the payload does not hold: no health record.
+    for version, length in ((3, 96), (4, 105), (5, 113)):
+        with pytest.raises(ProtocolError, match="watchdog timer"):
+            cut(version, length)
+    # The long timeout of a slow operation: 30 s.
+    assert m.WatchdogTimer(0, 0, tick_hz=127, timeout_ticks=4000).timeout_s == 30.0
+    # A clock rate that could not be measured: the firmware's default of 127 Hz
+    # with check bit 3; the time is then an estimate.
+    default = m.WatchdogTimer(0, 0, tick_hz=127, timeout_ticks=444, verify=0x08)
+    assert default.rate_measured is False and default.set_as_asked
+    assert default.timeout_s == 2.0
+    # No time before version 4, or from a register below the allowance.
+    assert m.WatchdogTimer(0, 0).timeout_s is None
+    assert m.WatchdogTimer(0, 0, tick_hz=127, timeout_ticks=100).timeout_s is None
+    assert m.WatchdogTimer(0, 0, verify=0x04).set_as_asked is False
+    assert m.WatchdogTimer(0, 0).set_as_asked is None
+    assert m.WatchdogTimer(0, 0).rate_measured is None
 
 
 def test_decode_health_v1_base_only() -> None:

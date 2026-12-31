@@ -69,9 +69,7 @@ Not covered:
 | 0x1B, 0x1C | SET/GET_PANEL_DISPLAY_MODE | names kept, never sent: the operating mode replaced them |
 | 0x06, 0x71, 0x73, 0xC0, 0xC7 | dropped or reserved in the firmware | nothing to cover |
 
-Also not decoded: the watchdog sections of the health record (versions 3 to 5), and the
-single-panel forms `[02 D4 panel]` and `[02 D8 panel]`.
-
+Also not decoded: the single-panel forms `[02 D4 panel]` and `[02 D8 panel]`.
 ## What was not tested
 
 - **Everything on hardware.** No serial port was opened; the tests marked `hardware` did

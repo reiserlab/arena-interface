@@ -66,6 +66,8 @@ from .messages import (
     PowerInputStatus,
     PowerSource,
     SdInfo,
+    WatchdogStatus,
+    WatchdogTimer,
 )
 from .pattern import Pattern
 from .playback import LatePolicy, Pacer, Playback, PlaybackReport, Tick
@@ -193,6 +195,8 @@ __all__ = [
     "TrialMode",
     "UnknownRecord",
     "UnsupportedCommand",
+    "WatchdogStatus",
+    "WatchdogTimer",
     "find_ports",
 ]
 

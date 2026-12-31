@@ -97,6 +97,7 @@ The modules are listed here only to group the reference by topic.
         - Health
         - HealthLoad
         - WatchdogStatus
+        - WatchdogTimer
         - MetronomeStatus
         - PowerInputStatus
         - PowerSource

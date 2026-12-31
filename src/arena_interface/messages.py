@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import datetime
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
 from typing import TypeVar
 
@@ -2196,6 +2196,99 @@ class WatchdogStatus:
         """``prev_pc`` and ``prev_lr`` are valid."""
         return bool(self.flags & 0x04)
 
+    @property
+    def present(self) -> bool:
+        """The build has the watchdog."""
+        return bool(self.flags & 0x08)
+
+    @property
+    def long_window(self) -> bool:
+        """The long timeout of a slow operation (30 s) is in force."""
+        return bool(self.flags & 0x10)
+
+    @property
+    def starving(self) -> bool:
+        """The watchdog is not refreshed, on request (a test of the reset)."""
+        return bool(self.flags & 0x20)
+
+    @property
+    def setup_failed(self) -> bool:
+        """The last change of the watchdog's settings failed: its state is unknown."""
+        return bool(self.flags & 0x40)
+
+
+@dataclass(frozen=True)
+class WatchdogTimer:
+    """The watchdog timer itself (GET_HEALTH payload versions 3 to 5).
+
+    For finding out why a watchdog did or did not reset a controller; a
+    program that only watches a controller does not need it. These are the
+    timer's registers as the firmware read them. Counts and the timeout are
+    in ticks of the watchdog's own clock, ``tick_hz`` a second.
+
+    Attributes:
+        cs_at_boot: Control register as found at the start, before the
+            firmware set it.
+        cs_now: Control register now.
+        tick_hz: Rate of the watchdog's clock in Hz that the firmware works
+            with: measured at the start (about 127), or its default of 127
+            where the measurement failed (``verify`` bit 3). None before
+            version 4.
+        timeout_ticks: Timeout register now: the time the firmware asks for
+            plus its allowance of ``WATCHDOG_OFFSET_TICKS``. None before
+            version 4.
+        verify: Result bits of the last check of the settings: bit 0 the
+            timer was slow to take them (no fault), bit 1 it is not enabled
+            as asked, bit 2 its timeout is not the one asked, bit 3 the
+            clock rate is the default, not measured, bit 4 the other unlock
+            key was needed. None before version 4.
+        count_before_max: Largest counter value read just before a refresh.
+            The firmware records the four counts to find out why the timer
+            expires early by its allowance; they are not times between
+            refreshes. None before version 5.
+        count_after_min: Smallest counter value read just after a refresh.
+            None before version 5.
+        count_after_max: Largest counter value read just after a refresh.
+            None before version 5.
+        count_now: The counter now. None before version 5.
+    """
+
+    cs_at_boot: int
+    cs_now: int
+    tick_hz: int | None = None
+    timeout_ticks: int | None = None
+    verify: int | None = None
+    count_before_max: int | None = None
+    count_after_min: int | None = None
+    count_after_max: int | None = None
+    count_now: int | None = None
+
+    @property
+    def set_as_asked(self) -> bool | None:
+        """The timer is enabled and timed as the firmware asked (None: not known)."""
+        return None if self.verify is None else not self.verify & 0x06
+
+    @property
+    def rate_measured(self) -> bool | None:
+        """``tick_hz`` was measured; False: it is the firmware's default."""
+        return None if self.verify is None else not self.verify & 0x08
+
+    @property
+    def timeout_s(self) -> float | None:
+        """Time from the last refresh to a reset, in seconds, by the firmware's rule.
+
+        ``(timeout_ticks - WATCHDOG_OFFSET_TICKS) / tick_hz``: 2 s in normal
+        work, 30 s during a slow operation. The firmware found on the bench
+        that the timer expires that many ticks early and sets the register
+        to allow for it. An estimate where ``rate_measured`` is False. None
+        before version 4 and for a register below the allowance.
+        """
+        if not self.tick_hz or self.timeout_ticks is None:
+            return None
+        if self.timeout_ticks < WATCHDOG_OFFSET_TICKS:
+            return None
+        return (self.timeout_ticks - WATCHDOG_OFFSET_TICKS) / self.tick_hz
+
 
 class _At:
     """A fixed-layout section at a fixed offset of a payload."""
@@ -2209,8 +2302,46 @@ class _At:
         return self._struct.unpack_from(payload, self.offset)
 
 
+#: Ticks the firmware adds to the watchdog's timeout register: on the bench
+#: the timer expired this many ticks early (firmware ``Health.h``).
+WATCHDOG_OFFSET_TICKS = 190
+
+#: The watchdog timer sections of a GET_HEALTH payload: versions 3, 4 and 5.
+_HEALTH_WDOG_CS = _At(89, "<II")
+_HEALTH_WDOG_TIMING = _At(97, "<IIB")
+_HEALTH_WDOG_COUNTS = _At(106, "<4H")
 #: The load estimate of a GET_HEALTH payload of version 6 or later.
 _HEALTH_LOAD = _At(114, "<8HI3H")
+
+
+def _watchdog_timer(payload: bytes, version: int) -> WatchdogTimer:
+    """The timer sections a payload of this version (3 or later) must hold."""
+
+    def section(at: _At) -> tuple[int, ...]:
+        if len(payload) < at.offset + at.size:
+            raise ProtocolError(
+                f"health: version {version} is {len(payload)} bytes, too short "
+                "for its watchdog timer sections"
+            )
+        return at.unpack_from(payload)
+
+    cs_at_boot, cs_now = section(_HEALTH_WDOG_CS)
+    timer = WatchdogTimer(cs_at_boot=cs_at_boot, cs_now=cs_now)
+    if version >= 4:
+        tick_hz, timeout_ticks, verify = section(_HEALTH_WDOG_TIMING)
+        timer = replace(
+            timer, tick_hz=tick_hz, timeout_ticks=timeout_ticks, verify=verify
+        )
+    if version >= 5:
+        before_max, after_min, after_max, now = section(_HEALTH_WDOG_COUNTS)
+        timer = replace(
+            timer,
+            count_before_max=before_max,
+            count_after_min=after_min,
+            count_after_max=after_max,
+            count_now=now,
+        )
+    return timer
 
 
 @dataclass(frozen=True)
@@ -2287,6 +2418,8 @@ class Health:
         watchdog: Watchdog section (payload version 2+), else None.
         raw: The complete payload, for fields added in later versions.
         load: Processor load estimate (payload version 6+), else None.
+        watchdog_timer: The watchdog timer's registers and counts (payload
+            version 3+), else None.
     """
 
     version: int
@@ -2318,6 +2451,7 @@ class Health:
     watchdog: WatchdogStatus | None = None
     raw: bytes = field(default=b"", repr=False)
     load: HealthLoad | None = None
+    watchdog_timer: WatchdogTimer | None = None
 
 
 def decode_health(payload: bytes) -> Health:
@@ -2368,6 +2502,8 @@ def decode_health(payload: bytes) -> Health:
             isr_count=c.u32(),
             kicks=c.u32(),
         )
+    if version >= 3:
+        base["watchdog_timer"] = _watchdog_timer(payload, version)
     if version >= 6:
         # At a fixed place: the sections before it never move.
         if len(payload) < _HEALTH_LOAD.offset + _HEALTH_LOAD.size:
