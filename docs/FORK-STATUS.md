@@ -43,7 +43,13 @@ sent again: status 0 with the CRC-32 of the file; a cancel with no upload open:
 status 0; a commit after the cancel: status 13. The test pattern was removed (9
 patterns before and after). Link counters at the end: 13,415 commands, no bad frame,
 no unfinished frame, no reply dropped, 6 refused (the status 15 and status 13 asked
-for here among them). Not on a controller yet: a panel firmware upload, a reset, the
+for here among them).
+
+**A third run** (2026-12-31 18:15, the same controller, firmware `9884f90` of
+`claude/fw-command-frame`, library at `98b389d`, range 3): the hardware tests, 18
+passed and 3 skipped as before. The verified playback, which since `98b389d` matches
+frame records to the changes of the run, reported 99 of 99 changes displayed and none
+replaced unseen. Not on a controller yet: a panel firmware upload, a reset, the
 outputs that a format or a scan turns off, the two tests that need the cable from
 Analog Out to Analog In 1.
 
@@ -151,6 +157,21 @@ Limits and open points of the branch:
   2026-12-31) a raw open by another program was refused as well ("Resource busy").
   Not tried: a browser page (Web Serial) while the library holds the port, Linux,
   Windows.
+- A reply that the controller drops ends a read of the card. The controller drops a
+  reply that USB has not taken 1 s after it was made. The library then has the start
+  of the reply at most, waits for the rest for the block read's whole reply time and
+  raises `DeviceTimeout` after 30 s; the time-out does not say that this was the
+  cause. It does not send the block read again (decided 2026-12-31: left as it is; a
+  second try would cost up to 30 s more and help little while the cause lasts). A
+  read of many files, an archive above all, is lost as a whole. Seen on the
+  firmware's simulator only (`arena-sim-7b4ba96`, the host taking nothing for 1.5 s,
+  one block of 4096 bytes full of `F5` and `F6`, 8 KB on the wire; there about 6 KB
+  of replies fit the buffers, a figure not checked on a controller): the controller
+  counted one reply dropped, the next command was answered (what waits is read and
+  dropped before a command is written), and a second download was whole. While USB
+  still takes nothing the controller drops each new reply at once, so the next
+  command is not sure to be answered. A second read by id can return another file
+  if the card's files changed meanwhile: read by name.
 - A command that gets status 15 outside this library's own upload ends that upload: the
   library sends a cancel and the command once more. It cannot tell whose upload it was;
   an upload sent by hand with `send_raw` is ended in the same way.

@@ -283,6 +283,15 @@ Give the pattern by name: if the card's files change during the read, the
 library looks the name up again and reads again. An id is a position in the
 list of names, so a read by id fails with `ProtocolError` instead.
 
+Each block has 30 s for its reply. If no whole reply comes, the read ends
+with `DeviceTimeout`; the library does not ask for the block again. One
+possible cause is a reply the controller dropped because USB did not take
+it within a second (this program read nothing for a while and the buffers
+were full). The connection can be used again: start the read again, and
+give a pattern by its name, because its id may have changed meanwhile. If
+it happens again, look at the link counters (`dev.diagnostics.link_counters()`,
+`replies_dropped`) and at the connection.
+
 A pattern must have the controller's columns. Firmware with
 `Feature.LARGER_PATTERN` also plays a pattern with more rows than the
 controller drives (a 4-row pattern on an arena set to 2 rows): it sends the
