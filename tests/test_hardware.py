@@ -6,11 +6,35 @@ Skipped by default; run with ``pixi run hardware-test``. Environment:
 * ``ARENA_NO_DAC=1``: skip analog-output tests (unit without a working DAC).
 * ``ARENA_LOOPBACK=1``: a BNC cable connects Analog Out to Analog In 1.
 * ``ARENA_ALLOW_RESET=1``: allow the test that reboots the controller.
+* ``ARENA_RANGE=n``: brightness range (0 to 6, 6 is dimmest), for a run with
+  nobody at the arena: no display the tests ask for is brighter. All-on,
+  one trial and streamed images use it. The patterns the tests upload are
+  at range 4, or at ``n`` if that is dimmer, with or without the option.
+  Without it all-on uses the range the controller remembers, the trial the
+  range of its pattern, and streamed images the library's default.
 
 The tests leave the arena dark, do not change the refresh rate (it stays in
 force until a reboot) or the Digital IO roles, and remove the temporary
 pattern they upload (``zz_hwtest.pat``, briefly renamed ``00_hwtest.pat``)
-even if a test fails.
+even if a test fails. If the card holds a file of one of these two names
+when a run begins, or has no room in its list for one more pattern, the run
+ends before it shows, writes or removes anything, and it does not stop a
+display that runs: such a file is not the tests' own (it can be brighter
+than the run may show, and it would be removed). Connecting and reading the
+list are requests like any other: the first ends an LED scan. The card is
+looked at once, so run one program at a time on a card. An upload goes
+through the card's staging file ``pattern.temp``, as every upload does.
+
+With ``ARENA_RANGE`` the controller's remembered all-on range is ``n``
+afterwards, until it restarts or another all-on names a range: a later
+all-on without a range uses it. The tests do not put the earlier range
+back: that takes an all-on at that range, which can be brighter than the
+run may show. ``dev.operating_mode_status().all_on_range`` reads it.
+
+``ARENA_RANGE`` bounds what the tests ask for. The glyph the controller
+shows after an error has the firmware's own range (1, for 0.75 s, in
+Standard mode); no test asks for something that is answered with it, and
+the tests play only patterns they uploaded themselves, which fit the arena.
 """
 
 from __future__ import annotations
@@ -52,17 +76,77 @@ def _flag(name: str) -> bool:
     return os.environ.get(name, "") not in ("", "0")
 
 
+def _range() -> int | None:
+    """``ARENA_RANGE``, or None when it is not set. Read each time, so that a
+    second run in one process does not play at the range of the first."""
+    text = os.environ.get("ARENA_RANGE", "")
+    if not text:
+        return None
+    if text not in ("0", "1", "2", "3", "4", "5", "6"):
+        raise ValueError(f"ARENA_RANGE must be one of 0 to 6, not {text!r}")
+    return int(text)
+
+
+def _range_option() -> dict[str, int]:
+    """The brightness argument of a display whose range the option sets."""
+    value = _range()
+    return {} if value is None else {"brightness_range": value}
+
+
+def _pattern_range() -> int:
+    """The range of the patterns the tests upload: 4, or the option's if dimmer."""
+    return max(4, _range() or 0)
+
+
 @pytest.fixture(scope="module")
 def dev() -> Iterator[Device]:
-    dev = Device.open(os.environ.get("ARENA_PORT") or None)
+    yield from _device_of_a_run()
+
+
+def _device_of_a_run() -> Iterator[Device]:
+    """The connection of one run: checked first, cleaned up and closed last."""
+    _range()  # a wrong ARENA_RANGE ends the run before the port is opened
+    # Until the card is checked, closing must not blank a display that runs.
+    dev = Device.open(os.environ.get("ARENA_PORT") or None, all_off_on_close=False)
     try:
-        yield dev
-    finally:
         try:
+            _refuse_card_in_use(dev)
+        except RuntimeError as exc:
+            pytest.exit(str(exc), returncode=3)
+        dev.all_off_on_close = True
+        try:
+            yield dev
+        finally:
             if dev.is_open:
                 _remove_temp_patterns(dev)
-        finally:
-            dev.close()
+    finally:
+        dev.close()
+
+
+#: Patterns the controller can list (firmware constants.h pattern_max_count).
+CARD_LIST_SIZE = 256
+
+
+def _refuse_card_in_use(dev: Device) -> None:
+    """Raise if the card holds a file of one of the tests' two names, or
+    cannot list one more pattern (an upload would then be on the card
+    without an id, and the tests could not remove it). Reads only."""
+    dev.patterns.cache = False
+    names = [entry.name.lower() for entry in dev.patterns]
+    found = [n for n in (TEMP_NAME, TEMP_FIRST) if n in names]
+    if found:
+        raise RuntimeError(
+            f"the card holds {' and '.join(found)}: the hardware tests use "
+            "these names for their own patterns and would play and remove "
+            "the files. Nothing was shown, written or removed. Remove or "
+            "rename them (for example dev.patterns.delete(name)) and run again."
+        )
+    if len(names) >= CARD_LIST_SIZE:
+        raise RuntimeError(
+            f"the card lists {len(names)} patterns, as many as the controller "
+            "can list: a pattern of the hardware tests would get no id. "
+            "Nothing was shown, written or removed."
+        )
 
 
 def _remove_temp_patterns(dev: Device) -> None:
@@ -136,7 +220,7 @@ def test_settings_read(dev: Device) -> None:
 
 def test_all_on_sends_frames(dev: Device) -> None:
     dev.reset_frames_sent()
-    dev.all_on()
+    dev.all_on(_range())
     assert _state(dev) is ArenaState.ALL_ON
     time.sleep(0.3)
     assert dev.frames_sent > 10
@@ -146,17 +230,15 @@ def test_all_on_sends_frames(dev: Device) -> None:
 
 @pytest.mark.parametrize("gray", [GrayLevel.GS2, GrayLevel.GS16])
 def test_stream_image(dev: Device, gray: GrayLevel) -> None:
-    dev.stream_image(_blank_image(dev), gray_level=gray)
+    dev.stream_image(_blank_image(dev), gray_level=gray, **_range_option())
     assert _state(dev) is ArenaState.STREAMING_FRAME
 
 
 def test_open_loop_trial_with_duration(dev: Device) -> None:
-    pid = next(
-        e.pattern_id
-        for e in dev.patterns
-        if dev.patterns.info(e.pattern_id).frame_count > 10
+    pid = _long_pattern(dev)  # the tests' own: it fits the arena
+    dev.start_trial(
+        pid, TrialMode.OPEN_LOOP, frame_rate=50, duration=0.5, **_range_option()
     )
-    dev.start_trial(pid, TrialMode.OPEN_LOOP, frame_rate=50, duration=0.5)
     first = dev.frame_position.index
     time.sleep(0.2)
     assert dev.frame_position.index != first
@@ -174,13 +256,13 @@ def test_pattern_round_trip(dev: Device) -> None:
         [[(x // 20 + f) % 16 for x in range(w)] for _ in range(h)] for f in range(6)
     ]
     assert dev.supports(Feature.RANGE)  # else the stored byte would be a duty
-    pattern = Pattern.from_frames(frames, brightness_range=4)
+    pattern = Pattern.from_frames(frames, brightness_range=_pattern_range())
     dev.stop()
     pid = dev.patterns.upload(TEMP_NAME, pattern, overwrite=True)
     try:
         info = dev.patterns.info(pid)
         assert (info.frame_count, info.rows, info.cols) == (6, rows, cols)
-        assert (info.brightness_range, info.old_file) == (4, False)
+        assert (info.brightness_range, info.old_file) == (_pattern_range(), False)
         assert Pattern.from_bytes(dev.patterns.download(pid)) == pattern
         dev.show_pattern(pid)
         for i in range(6):
@@ -197,7 +279,9 @@ def test_pattern_round_trip(dev: Device) -> None:
 
 def test_patterns_by_name_and_name_cache(dev: Device) -> None:
     h, w = dev.arena.pixel_shape
-    pattern = Pattern.from_frames(np.zeros((7, h, w), dtype=np.uint8))  # 7 frames
+    pattern = Pattern.from_frames(  # 7 dark frames
+        np.zeros((7, h, w), dtype=np.uint8), brightness_range=_pattern_range()
+    )
     dev.stop()
     dev.patterns.cache = False
     try:
@@ -217,10 +301,13 @@ def test_patterns_by_name_and_name_cache(dev: Device) -> None:
 
         # Changed behind the library's back (as another program would): the
         # pattern moves earlier, and the ids of the patterns it passes shift.
-        dev._send(m.set_pattern_filename(pid, TEMP_FIRST))
+        renamed = dev._send(m.set_pattern_filename(pid, TEMP_FIRST))
         assert dev.patterns.find(TEMP_NAME) is None
         on_card = {e.name: e.pattern_id for e in dev.patterns}
-        assert on_card[TEMP_FIRST] < pid
+        # The controller gives a name that is taken a prefix: the file of
+        # that name is then not the one that was renamed.
+        # On a card with no other pattern the id stays what it was.
+        assert on_card[TEMP_FIRST] == m.decode_u16(renamed.payload) <= pid
         for name, expected in on_card.items():
             assert dev.patterns.find(name) == expected, name
         dev.show_pattern("00_HWTEST")
@@ -241,7 +328,7 @@ def test_patterns_by_name_and_name_cache(dev: Device) -> None:
 
 
 def test_transfer_refused_while_displaying(dev: Device) -> None:
-    dev.all_on()
+    dev.all_on(_range())
     with pytest.raises(CommandError) as excinfo:
         dev.patterns.download(1)
     assert excinfo.value.status == ErrorCode.DISPLAY_ACTIVE
@@ -253,7 +340,7 @@ def test_transfer_refused_while_displaying(dev: Device) -> None:
 def test_telemetry_records_commands_with_host_times(dev: Device) -> None:
     dev.telemetry.drain()
     t0 = time.time()
-    dev.all_on()
+    dev.all_on(_range())
     dev.all_off()
     t1 = time.time()
     events = dev.telemetry.drain()
@@ -365,30 +452,55 @@ LONG_FRAMES = 100
 
 
 def _long_pattern(dev: Device) -> int:
-    """The id of a temporary pattern of 100 frames, uploaded if not there.
+    """The id of a temporary pattern of 100 frames, uploaded each time.
 
     The same pattern on every rig: what the card happens to hold (old files,
-    other arena shapes, other gray levels) does not enter the timing. It has
-    the name of the other temporary patterns and is removed with them when
-    the tests end.
+    other arena shapes, other gray levels) does not enter the timing. A file
+    of that name that is on the card is never played, whatever its length:
+    its frames can be brighter than this run may show, and the card tells
+    the range of its first frame only. It has the name of the other
+    temporary patterns and is removed with them when the tests end.
     """
     dev.patterns.cache = False
-    found = dev.patterns.find(TEMP_NAME)
-    if found is not None and dev.patterns.info(found).frame_count == LONG_FRAMES:
-        return found
     h, w = dev.arena.pixel_shape
     frames = np.zeros((LONG_FRAMES, h, w), dtype=np.uint8)
     for f in range(LONG_FRAMES):
         frames[f, :, f % w] = 15  # one bright column that moves
     dev.all_off()
     return dev.patterns.upload(
-        TEMP_NAME, Pattern.from_frames(frames, brightness_range=4), overwrite=True
+        TEMP_NAME,
+        Pattern.from_frames(frames, brightness_range=_pattern_range()),
+        overwrite=True,
     )
 
 
-def test_play_frames_timing_and_display(dev: Device) -> None:
+def _play_frames(dev: Device) -> PlaybackReport:
     pid = _long_pattern(dev)
-    report = dev.play_frames(range(100), fps=PLAYBACK_FPS, pattern=pid, verify=True)
+    return dev.play_frames(range(100), fps=PLAYBACK_FPS, pattern=pid, verify=True)
+
+
+def _play_images(dev: Device) -> PlaybackReport:
+    h, w = dev.arena.pixel_shape
+    images = [
+        [[((x + 4 * f) // 20) % 2 * 15 for x in range(w)] for _ in range(h)]
+        for f in range(100)
+    ]
+    return dev.play_images(images, fps=PLAYBACK_FPS, **_range_option())
+
+
+def _pace_frames(dev: Device) -> tuple[PlaybackReport, list[float]]:
+    pid = _long_pattern(dev)
+    dev.show_pattern(pid)
+    pacer = dev.pace(PLAYBACK_FPS, count=200)
+    lateness = []
+    for tick in pacer:
+        lateness.append(tick.late_by)
+        dev.show_frame(tick.index % 100)
+    return pacer.report, lateness
+
+
+def test_play_frames_timing_and_display(dev: Device) -> None:
+    report = _play_frames(dev)
     print(report)
     _assert_timing(report)
     # The controller's own accounting is exact; an SD read stall can still make
@@ -398,24 +510,13 @@ def test_play_frames_timing_and_display(dev: Device) -> None:
 
 
 def test_play_images_timing(dev: Device) -> None:
-    h, w = dev.arena.pixel_shape
-    images = [
-        [[((x + 4 * f) // 20) % 2 * 15 for x in range(w)] for _ in range(h)]
-        for f in range(100)
-    ]
-    report = dev.play_images(images, fps=PLAYBACK_FPS)
+    report = _play_images(dev)
     print(report)
     assert report.sent == 100
     _assert_timing(report)
 
 
 def test_pace_live_frames(dev: Device) -> None:
-    pid = _long_pattern(dev)
-    dev.show_pattern(pid)
-    pacer = dev.pace(PLAYBACK_FPS, count=200)
-    lateness = []
-    for tick in pacer:
-        lateness.append(tick.late_by)
-        dev.show_frame(tick.index % 100)
-    print(pacer.report)
-    _assert_timing(pacer.report, lateness)
+    report, lateness = _pace_frames(dev)
+    print(report)
+    _assert_timing(report, lateness)

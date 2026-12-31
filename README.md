@@ -104,11 +104,20 @@ ARENA_LOOPBACK=1 pixi run hardware-test         # with an Analog Out -> In 1 cab
 | `ARENA_NO_DAC=1` | Skip analog-output tests (unit without a working DAC) |
 | `ARENA_LOOPBACK=1` | Run the loopback linearity test (needs the cable) |
 | `ARENA_ALLOW_RESET=1` | Run the test that reboots the controller |
+| `ARENA_RANGE=n` | Brightness range 0 to 6 (6 is dimmest): no display the tests start is brighter, for a run with nobody at the arena |
 
-The hardware tests leave the arena dark, do not change the refresh rate or
-Digital IO roles, and delete the temporary pattern they upload
-(`zz_hwtest.pat`, which one test briefly renames `00_hwtest.pat`), even if a
-test fails.
+The hardware tests leave the arena dark (as long as the link holds), do not
+change the refresh rate or Digital IO roles, and delete the temporary pattern
+they upload (`zz_hwtest.pat`, which one test briefly renames
+`00_hwtest.pat`), even if a test fails. They play only that pattern. If the
+card already holds a file of one of these two names, or lists as many
+patterns as the controller can, the run ends before it shows, writes or
+removes anything, and it does not stop a display that runs. With
+`ARENA_RANGE` the controller's remembered
+all-on range is that range afterwards, until it restarts or another all-on
+names one. The option bounds what the tests ask for: the glyph the controller
+shows after an error has the firmware's own brightness, and no test asks for
+something that is answered with it.
 
 ## Development
 
