@@ -21,7 +21,13 @@ from enum import Enum, IntEnum
 from typing import TypeVar
 
 from .errors import CommandError, ProtocolError
-from .framing import Response, encode_binary, encode_stream
+from .framing import (
+    MAX_BINARY_LENGTH,
+    STREAM_FRAME_OPCODE,
+    Response,
+    encode_binary,
+    encode_stream,
+)
 from .protocol import (
     ANALOG_DEADBAND_MAX_MV,
     ANALOG_LOG_RATES_HZ,
@@ -146,6 +152,47 @@ class Request:
 
 
 # -- validation helpers ------------------------------------------------------
+
+
+def raw_request_opcode(frame: bytes) -> int:
+    """The opcode that the reply to a whole request frame echoes.
+
+    For code that sends a request as bytes (``Device.send_raw``, a strict
+    link): the bytes must be one whole request with one reply, a command
+    ``[length, opcode, parameters...]`` whose length byte is right, or a
+    stream frame of the size it names. The parameters are not looked at.
+
+    Raises:
+        ValueError: If the bytes are not one whole request with one reply.
+    """
+    if len(frame) < 2:
+        raise ValueError("a request has at least two bytes: [length, opcode]")
+    first = frame[0]
+    if first == STREAM_FRAME_OPCODE:
+        size = int.from_bytes(frame[1:3], "little")
+        if len(frame) < 3 or len(frame) != 3 + size:
+            raise ValueError(
+                f"stream frame says {size} payload bytes, has {len(frame) - 3}"
+            )
+        return STREAM_FRAME_OPCODE
+    if not 1 <= first <= MAX_BINARY_LENGTH:
+        raise ValueError(
+            f"first byte 0x{first:02x} is not a length (1..0x{MAX_BINARY_LENGTH:02x}) "
+            "or 0x32 (stream frame); the framing of an upload or a rename "
+            "is not carried"
+        )
+    if len(frame) != first + 1:
+        raise ValueError(
+            f"length byte says {first} bytes follow, {len(frame) - 1} do; the "
+            "controller would take the next command as the missing part"
+        )
+    opcode = frame[1]
+    if opcode in (Opcode.GET_PATTERN_FILE, Opcode.GET_SD_ARCHIVE):
+        raise ValueError(
+            f"0x{opcode:02x} is answered with raw bytes after the reply (a "
+            "file download)"
+        )
+    return opcode
 
 
 def _int(value: int, name: str, lo: int, hi: int) -> int:

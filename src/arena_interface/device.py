@@ -43,7 +43,7 @@ from .errors import (
     ProtocolError,
     UnsupportedCommand,
 )
-from .framing import MAX_BINARY_LENGTH, STREAM_FRAME_OPCODE, Response
+from .framing import STREAM_FRAME_OPCODE, Response
 from .messages import (
     ActiveRows,
     AnalogCal,
@@ -596,7 +596,7 @@ class Device:
             1 Expected [03 16 hz_lo hz_hi]
         """
         frame = bytes(frame)
-        expect = _raw_frame_opcode(frame)
+        expect = m.raw_request_opcode(frame)
         with self._lock:
             if not self._transport.is_open:
                 raise DeviceDisconnected(f"{self._port_name} is closed")
@@ -1817,41 +1817,6 @@ def _set_markers(link: Transport, reports_version: bool) -> None:
     else:
         # GET_CONTROLLER_INFO is the one read every build has.
         link.marker, link.marker_alt = _MARKER, None
-
-
-def _raw_frame_opcode(frame: bytes) -> int:
-    """The opcode a whole request frame is answered with, for ``send_raw``.
-
-    Raises:
-        ValueError: If the bytes are not one whole request with one reply.
-    """
-    if len(frame) < 2:
-        raise ValueError("a request has at least two bytes: [length, opcode]")
-    first = frame[0]
-    if first == STREAM_FRAME_OPCODE:
-        size = int.from_bytes(frame[1:3], "little")
-        if len(frame) < 3 or len(frame) != 3 + size:
-            raise ValueError(
-                f"stream frame says {size} payload bytes, has {len(frame) - 3}"
-            )
-        return STREAM_FRAME_OPCODE
-    if not 1 <= first <= MAX_BINARY_LENGTH:
-        raise ValueError(
-            f"first byte 0x{first:02x} is not a length (1..0x{MAX_BINARY_LENGTH:02x}) "
-            "or 0x32 (stream frame); renames and uploads go through patterns"
-        )
-    if len(frame) != first + 1:
-        raise ValueError(
-            f"length byte says {first} bytes follow, {len(frame) - 1} do; the "
-            "controller would take the next command as the missing part"
-        )
-    opcode = frame[1]
-    if opcode in (Opcode.GET_PATTERN_FILE, Opcode.GET_SD_ARCHIVE):
-        raise ValueError(
-            f"0x{opcode:02x} is answered with raw bytes after the reply; use "
-            "patterns.download() or patterns.archive()"
-        )
-    return opcode
 
 
 def _hello(link: Transport, timeout: float) -> Response:
