@@ -6,8 +6,9 @@ import pytest
 
 from arena_interface import CommandError, ProtocolError
 from arena_interface import messages as m
-from arena_interface.framing import Response
+from arena_interface.framing import MAX_BINARY_PARAMS, Response
 from arena_interface.protocol import (
+    I2C_WRITE_MAX,
     MANIFEST_BIN_INDEX,
     PATTERN_BLOCK_MAX,
     AoLutMode,
@@ -478,6 +479,35 @@ def test_decode_analog_in_config() -> None:
     for bad in (record[:-1], record + b"\x00", b"\x02" + record[1:]):
         with pytest.raises(ProtocolError, match="analog input configuration"):
             m.decode_analog_in_config(bad)
+
+
+def test_i2c_transfer_request() -> None:
+    # Write a register number, read two bytes: [len B1 addr wlen w... rlen].
+    request = m.i2c_transfer(0x44, b"\xfd", 2)
+    assert request.frame == bytes([5, 0xB1, 0x44, 1, 0xFD, 2])
+    assert request.requires is Feature.QWIIC
+    assert m.i2c_transfer(0x6A).frame == bytes([4, 0xB1, 0x6A, 0, 0])  # a probe
+    assert m.i2c_transfer(0x6A, read=64).frame == bytes([4, 0xB1, 0x6A, 0, 64])
+    # The longest write: its length byte stays below 0x32, a stream frame's.
+    longest = m.i2c_transfer(0x10, bytes(45))
+    assert longest.frame[0] == 0x31 and len(longest.frame) == 0x32
+    with pytest.raises(ValueError, match="at most 45"):
+        m.i2c_transfer(0x10, bytes(46))
+    for address in (-1, 128):
+        with pytest.raises(ValueError):
+            m.i2c_transfer(address)
+    with pytest.raises(ValueError):
+        m.i2c_transfer(0x10, read=65)
+    # Bytes only: bytes(0x0F) would be 15 zero bytes written to the device.
+    for wrong in (0x0F, True, "\x0f", [0x0F], None):
+        with pytest.raises(TypeError, match="bytes"):
+            m.i2c_transfer(0x6A, wrong, 1)  # type: ignore[arg-type]
+    for same in (bytearray(b"\x0f"), memoryview(b"\x0f")):
+        assert m.i2c_transfer(0x6A, same, 1).frame == bytes([5, 0xB1, 0x6A, 1, 0x0F, 1])
+    with pytest.raises(ValueError, match="at most 45"):
+        m.i2c_transfer(0x10, memoryview(bytes(46)))
+    assert I2C_WRITE_MAX == MAX_BINARY_PARAMS - 3  # address, both counts
+    assert request.timeout == m.I2C_TRANSFER_TIMEOUT > m.I2C_SCAN_TIMEOUT
 
 
 def test_decode_analog_in_raw() -> None:

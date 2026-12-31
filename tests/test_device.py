@@ -1248,6 +1248,8 @@ def test_digital_io_3_and_4_are_not_sent_to_firmware_without_them() -> None:
                 call()
         with pytest.raises(UnsupportedCommand, match="QWIIC"):
             dev.io.i2c_scan()
+        with pytest.raises(UnsupportedCommand, match="QWIIC"):
+            dev.io.i2c_transfer(0x44, b"\x00", 1)
         assert len(ctrl.received) == sent
         dev.io.set_digital_out(1, False)  # ports 1 and 2 as before
     # Firmware older than the brightness range had the two PWM opcodes the
@@ -1334,6 +1336,95 @@ def test_verified_playback_is_refused_while_analog_inputs_are_logged(
     assert dev.play_frames(range(8), fps=200, verify=True).displayed >= 7
     dev.io.set_analog_in_config(False, False)
     assert dev.play_frames([3, 4], fps=200, verify=True).displayed == 2
+
+
+def test_i2c_transfer() -> None:
+    ctrl = FakeController(features=FakeController().features | Feature.QWIIC)
+    ctrl.i2c_devices = [0x44]
+    ctrl.i2c_memory[0x44] = bytearray(256)
+    ctrl.i2c_memory[0x44][0x0F] = 0x6C  # an identity register
+    with Device.open(simulate=ctrl) as dev:
+        assert dev.io.i2c_transfer(0x44, b"\x0f", 1) == b"\x6c"
+        assert dev.io.i2c_transfer(0x44, b"\x20\x55") == b""  # a write
+        assert ctrl.i2c_memory[0x44][0x20] == 0x55
+        with pytest.raises(CommandError, match="NACK") as nack:
+            dev.io.i2c_transfer(0x45, read=1)
+        assert nack.value.status == 2
+        sent = len(ctrl.received)
+        with pytest.raises(ValueError):
+            dev.io.i2c_transfer(0x44, bytes(46))
+        with pytest.raises(TypeError, match="bytes"):
+            dev.io.i2c_transfer(0x44, 0x0F, 1)  # type: ignore[arg-type]
+        assert len(ctrl.received) == sent
+        assert ctrl.i2c_memory[0x44][:0x20] == bytes(0x0F) + b"\x6c" + bytes(0x10)
+
+
+def _i2c_controller() -> FakeController:
+    ctrl = FakeController(features=FakeController().features | Feature.QWIIC)
+    ctrl.i2c_devices = [0x6A]
+    ctrl.i2c_memory[0x6A] = bytearray(range(256))
+    return ctrl
+
+
+def test_i2c_reply_of_an_earlier_transfer_is_refused() -> None:
+    """A late reply of another length is not taken for this transfer."""
+    ctrl = _i2c_controller()
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.i2c_transfer(0x6A, b"\x10", 2).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        with pytest.raises(ProtocolError, match="asked for 6 bytes, got 2"):
+            dev.io.i2c_transfer(0x6A, b"\x40", 6)
+        # The reply to that transfer is dropped before the next one is sent
+        # (a bus scan comes first), also one of the same length.
+        assert dev.io.i2c_transfer(0x6A, b"\x80", 6) == bytes(range(0x80, 0x86))
+        assert [f[1] for f in ctrl.received[-2:]] == [0xB0, 0xB1]
+        assert dev.io.i2c_transfer(0x6A, b"\x90", 6) == bytes(range(0x90, 0x96))
+        assert ctrl.received[-2][1] == 0xB1  # no scan before a normal transfer
+
+
+def test_i2c_transfer_after_one_that_timed_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late reply of the same length is not taken for the next transfer."""
+    ctrl = _i2c_controller()
+    with Device.open(simulate=ctrl) as dev:
+        monkeypatch.setattr(m, "I2C_TRANSFER_TIMEOUT", 0.05)
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.io.i2c_transfer(0x6A, b"\x10", 2)
+        ctrl.response_delay = 0.0
+        # Same length as the late reply: the bytes are those asked for.
+        assert dev.io.i2c_transfer(0x6A, b"\x40", 2) == b"\x40\x41"
+        assert dev.io.i2c_transfer(0x6A, b"\x50", 2) == b"\x50\x51"
+        # A write that got no reply, then a write to a device that is not
+        # there: not taken for done.
+        ctrl.response_delay = 0.6
+        with pytest.raises(DeviceTimeout):
+            dev.io.i2c_transfer(0x6A, b"\x20\x99")
+        assert ctrl.i2c_memory[0x6A][0x20] == 0x99  # it was written all the same
+        ctrl.response_delay = 0.0
+        with pytest.raises(CommandError, match="NACK"):
+            dev.io.i2c_transfer(0x6B, b"\x20\x77")
+        assert dev.io.i2c_transfer(0x6A, b"\x20\x55") == b""
+        assert ctrl.i2c_memory[0x6A][0x20] == 0x55
+
+
+def test_i2c_bus_that_stays_busy_after_a_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctrl = _i2c_controller()
+    monkeypatch.setattr(device_module, "_I2C_SETTLE_WAIT", 0.0)
+    with Device.open(simulate=ctrl) as dev:
+        dev.io._i2c_unsettled = True
+        ctrl.i2c_busy = True
+        sent = len(ctrl.received)
+        with pytest.raises(DeviceTimeout, match="stays busy"):
+            dev.io.i2c_transfer(0x6A, b"\x10", 2)
+        assert {f[1] for f in ctrl.received[sent:]} == {0xB0}  # scans only
+        ctrl.i2c_busy = False
+        assert dev.io.i2c_transfer(0x6A, b"\x10", 2) == b"\x10\x11"
 
 
 def test_i2c_scan() -> None:

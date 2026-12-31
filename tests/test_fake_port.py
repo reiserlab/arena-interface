@@ -1984,6 +1984,40 @@ def test_analog_sampler_without_the_operating_modes() -> None:
         assert raw(link, bytes([1, 0x91])).status == ErrorCode.UNKNOWN_CMD
 
 
+def test_i2c_transfer() -> None:
+    plain = FakeController()  # a board without the jack
+    with Transport(FakePort(plain)) as link:
+        refused = raw(link, bytes([4, 0xB1, 0x44, 0, 0]))
+        assert refused.status == 1
+        assert refused.text == "No Qwiic jack on this hardware variant"
+        assert plain.state is not ArenaState.ERROR_DISPLAY  # the command is known
+    ctrl = FakeController(features=plain.features | Feature.QWIIC)
+    ctrl.i2c_devices = [0x44]
+    with Transport(FakePort(ctrl)) as link:
+        assert ok(link, m.i2c_transfer(0x44)) == b""  # the address answers
+        # Write three registers from 0x10, then read them back.
+        assert ok(link, m.i2c_transfer(0x44, bytes([0x10, 1, 2, 3]))) == b""
+        assert ok(link, m.i2c_transfer(0x44, bytes([0x10]), 3)) == bytes([1, 2, 3])
+        assert ctrl.i2c_memory[0x44][0x10:0x13] == bytes([1, 2, 3])
+        # A plain read goes on from where the last one ended.
+        ctrl.i2c_memory[0x44][0x13] = 0xAB
+        assert ok(link, m.i2c_transfer(0x44, read=1)) == b"\xab"
+        nack = send(link, m.i2c_transfer(0x45, read=1))  # nothing there
+        assert nack.status == 2 and nack.text == "I2C NACK"
+        # Refused before the bus is used.
+        for frame, reason in (
+            (bytes([3, 0xB1, 0x44, 0]), "Expected"),
+            (bytes([4, 0xB1, 0x44, 1, 0]), "wlen does not match"),
+            (bytes([4, 0xB1, 0x80, 0, 0]), "7-bit"),
+            (bytes([4, 0xB1, 0x44, 0, 65]), "rlen exceeds 64"),
+        ):
+            refused = raw(link, frame)
+            assert refused.status == 1 and reason in refused.text
+        ctrl.i2c_fault = True
+        failed = send(link, m.i2c_transfer(0x44, read=1))
+        assert failed.status == 4 and "bus error" in failed.text
+
+
 def test_i2c_scan() -> None:
     plain = FakeController()  # a board without the jack
     with Transport(FakePort(plain)) as link:

@@ -25,6 +25,8 @@ from .protocol import (
     ANALOG_LOG_RATES_HZ,
     ANALOG_SAMPLES_MAX,
     DURATION_TICK_S,
+    I2C_READ_MAX,
+    I2C_WRITE_MAX,
     MAX_AO_LUT_ENTRIES,
     MAX_AO_MV,
     MAX_PATTERN_NAME,
@@ -710,11 +712,53 @@ def get_dio34_pwm() -> Request:
 
 #: The I2C scan answers when it ends: at most 0.5 s, plus the link.
 I2C_SCAN_TIMEOUT = 2.0
+#: Seconds to wait for the reply to an I2C transfer. The transfer itself ends
+#: within 50 ms, but the reply waits for the controller's main loop, which a
+#: read of the panels can hold for seconds. A reply that came after the
+#: timeout would be taken for the reply to the next transfer.
+I2C_TRANSFER_TIMEOUT = PANEL_READ_TIMEOUT
 
 
 def get_i2c_scan() -> Request:
     """Look for devices on the board's I2C jack (GET_I2C_SCAN)."""
     return _cmd(Opcode.GET_I2C_SCAN, timeout=I2C_SCAN_TIMEOUT, requires=Feature.QWIIC)
+
+
+def i2c_transfer(address: int, write: bytes = b"", read: int = 0) -> Request:
+    """Write to a device on the board's I2C jack, then read from it (I2C_TRANSFER).
+
+    The bytes are written first; the read follows under a repeated start,
+    with no stop between, as a read of a register needs. Nothing to write
+    is a plain read, nothing to read a plain write, neither asks only
+    whether the address answers.
+
+    Args:
+        address: 7-bit address of the device, 0-127.
+        write: Bytes to write, at most ``I2C_WRITE_MAX``.
+        read: Number of bytes to read after that, at most ``I2C_READ_MAX``.
+    """
+    # bytes(15) is 15 zero bytes: a register number given as an int would
+    # write those to the device.
+    if not isinstance(write, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"write must be bytes (bytes([0x0F]) for register 0x0F), got {write!r}"
+        )
+    size = memoryview(write).nbytes
+    if size > I2C_WRITE_MAX:
+        raise ValueError(f"at most {I2C_WRITE_MAX} bytes are written, got {size}")
+    data = bytes(write)
+    params = (
+        _u8(address, "address", 0, 0x7F)
+        + bytes([len(data)])
+        + data
+        + _u8(read, "read", 0, I2C_READ_MAX)
+    )
+    return _cmd(
+        Opcode.I2C_TRANSFER,
+        params,
+        timeout=I2C_TRANSFER_TIMEOUT,
+        requires=Feature.QWIIC,
+    )
 
 
 # -- identity, health and diagnostics ---------------------------------------

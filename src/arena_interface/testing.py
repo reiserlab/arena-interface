@@ -48,6 +48,7 @@ from .protocol import (
     ANALOG_SAMPLES_MAX,
     DURATION_TICK_S,
     FRAME_PREFIX_SIZE,
+    I2C_READ_MAX,
     MANIFEST_BIN_INDEX,
     PATTERN_BLOCK_MAX,
     PWM_DUTY_MAX,
@@ -356,7 +357,16 @@ class FakeController:
         dio34_inputs: BNC levels seen on Digital IO 3 and 4 as inputs.
         i2c_devices: 7-bit addresses of the devices on the I2C jack
             (firmware with ``Feature.QWIIC``).
-        i2c_fault: When True, the I2C bus does not work: a scan fails.
+        i2c_fault: When True, the I2C bus does not work: a scan and a
+            transfer fail.
+        i2c_busy: When True, a transfer is under way on the I2C bus: a
+            scan and a transfer are refused ("I2C bus busy").
+        i2c_memory: What the devices on the I2C jack hold, ``{address: 256
+            bytes}``, made when a device is first written or read. A
+            transfer treats a device as a register file: the first byte
+            written is the register number, the bytes after it go into the
+            registers from there, and a read gives the registers from the
+            number last written.
         files: The card's files, ``{file name: contents}``: the patterns
             (``.pat``) and, if you put them there, ``MANIFEST.bin`` and
             ``MANIFEST.txt``.
@@ -442,6 +452,9 @@ class FakeController:
         self.dio34_inputs: list[bool] = [False, False]
         self.i2c_devices: list[int] = []
         self.i2c_fault = False
+        self.i2c_busy = False
+        self.i2c_memory: dict[int, bytearray] = {}
+        self._i2c_pointer: dict[int, int] = {}
         self.response_delay = 0.0
         self.muted = False
         self.received: list[bytes] = []
@@ -1908,10 +1921,46 @@ class FakeController:
     def _get_pwm(self, p: bytes) -> bytes:
         return self._pwm_record(Opcode.GET_DIO34_PWM)
 
+    def _i2c_transfer(self, p: bytes) -> bytes:
+        op = Opcode.I2C_TRANSFER
+        if Feature.QWIIC not in self.features:
+            return _resp(op, 1, "No Qwiic jack on this hardware variant")
+        if len(p) < 3:
+            return _resp(op, 1, "Expected [len B1 addr wlen w... rlen]")
+        address, wlen = p[0], p[1]
+        if len(p) != 3 + wlen:
+            return _resp(op, 1, "wlen does not match frame length")
+        written, rlen = p[2 : 2 + wlen], p[2 + wlen]
+        if address > 0x7F:
+            return _resp(op, 1, "addr must be a 7-bit address")
+        if rlen > I2C_READ_MAX:
+            return _resp(op, 1, "rlen exceeds 64")
+        if self.i2c_busy:
+            return _resp(op, 4, "I2C bus busy")
+        if self.i2c_fault:
+            return _resp(op, 4, "I2C bus error/timeout")
+        if address not in self.i2c_devices:
+            return _resp(op, 2, "I2C NACK")
+        memory = self.i2c_memory.setdefault(address, bytearray(256))
+        if written:
+            # The first byte is the register number; the rest goes into the
+            # registers from there (the number wraps at 256).
+            pointer = written[0]
+            for value in written[1:]:
+                memory[pointer] = value
+                pointer = (pointer + 1) & 0xFF
+            self._i2c_pointer[address] = pointer
+        pointer = self._i2c_pointer.get(address, 0)
+        read = bytes(memory[(pointer + i) & 0xFF] for i in range(rlen))
+        self._i2c_pointer[address] = (pointer + rlen) & 0xFF
+        return _resp(op, 0, read)
+
     def _i2c_scan(self, p: bytes) -> bytes:
         op = Opcode.GET_I2C_SCAN
         if Feature.QWIIC not in self.features:
             return _resp(op, 1, "No Qwiic jack on this hardware variant")
+        if self.i2c_busy:
+            return _resp(op, 4, "I2C bus busy")
         if self.i2c_fault:
             return _resp(op, 4, "I2C bus error/timeout during scan")
         found = sorted({a for a in self.i2c_devices if 0x08 <= a <= 0x77})
@@ -2635,6 +2684,7 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.SET_DIO34_PWM: FakeController._set_pwm,
     Opcode.GET_DIO34_PWM: FakeController._get_pwm,
     Opcode.GET_I2C_SCAN: FakeController._i2c_scan,
+    Opcode.I2C_TRANSFER: FakeController._i2c_transfer,
     Opcode.SET_METRONOME: FakeController._set_metronome,
     Opcode.SET_DIGITAL_OUT: FakeController._set_dout,
     Opcode.GET_DIGITAL_OUT: FakeController._get_dout,

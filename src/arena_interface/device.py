@@ -133,6 +133,11 @@ _PANEL_DISPLAY_MODE_REMOVED = (
 FPS_REFRESH_MARGIN = 0.9
 _T = TypeVar("_T")
 
+#: Bus scans tried, and seconds between them, to settle the I2C bus after a
+#: transfer without its reply. A transfer ends within 50 ms.
+_I2C_SETTLE_TRIES = 5
+_I2C_SETTLE_WAIT = 0.03
+
 #: Reply timeout (s) used when probing candidate ports.
 PROBE_TIMEOUT = 0.5
 #: Quick extra tries of the first request when it goes unanswered. Each sends
@@ -2007,6 +2012,9 @@ class IO:
     def __init__(self, device: Device) -> None:
         """Bind to a device."""
         self._dev = device
+        # An I2C transfer got no reply, or another one's: a reply may still
+        # be on its way (see _i2c_settle).
+        self._i2c_unsettled = False
 
     @property
     def analog_out(self) -> int:
@@ -2266,6 +2274,79 @@ class IO:
         """
         reply = self._dev._send(m.set_analog_in_config(ain1, ain2, log_hz))
         return m.decode_analog_in_config(reply.payload)
+
+    def i2c_transfer(self, address: int, write: bytes = b"", read: int = 0) -> bytes:
+        """Write to a device on the board's I2C jack, then read from it.
+
+        To read a register, write its number and read in the same call
+        (``i2c_transfer(0x6A, bytes([0x0F]), 1)``): the read follows
+        without a stop between. A device that needs time between a command
+        and its answer takes two calls, a write and then a read. The bytes
+        go to whatever is plugged in: this library does not know the
+        device, and a write can change it.
+
+        Args:
+            address: 7-bit address of the device (see ``i2c_scan``).
+            write: Bytes to write first, at most 45. Bytes, not a number:
+                ``bytes([0x0F])`` for register 0x0F.
+            read: Number of bytes to read, at most 64.
+
+        Returns:
+            The bytes read (empty for a write).
+
+        Raises:
+            UnsupportedCommand: The board has no I2C jack
+                (``Feature.QWIIC``).
+            CommandError: The device did not answer (status 2), the bus is
+                busy or does not work (status 4), or fewer bytes came than
+                asked for (status 5).
+            DeviceTimeout: No reply came. Whether the bytes were written is
+                then not known. The next transfer first waits until the
+                reply to this one cannot come any more (it scans the bus
+                for that, as ``i2c_scan`` does).
+            ProtocolError: The reply does not have the number of bytes
+                asked for: it belongs to another transfer.
+        """
+        request = m.i2c_transfer(address, write, read)
+        with self._dev._lock:
+            self._i2c_settle()
+            try:
+                reply = self._dev._send(request)
+            except DeviceTimeout:
+                self._i2c_unsettled = True
+                raise
+            if len(reply.payload) != read:
+                # The reply to this request may still be on its way.
+                self._i2c_unsettled = True
+                raise ProtocolError(
+                    f"I2C transfer: asked for {read} bytes, got {len(reply.payload)}"
+                )
+        return reply.payload
+
+    def _i2c_settle(self) -> None:
+        """After a transfer without its reply: make sure none is on its way.
+
+        A reply does not say which transfer it answers, so a late one would
+        be taken for the reply to the next transfer: a read would give
+        another register's bytes, a write would seem done. The controller
+        accepts a bus scan only when no transfer is under way and the reply
+        to the last one is sent. Replies come in the order they were sent,
+        so when the scan's reply is here, a late reply came before it and
+        was dropped.
+        """
+        if not self._i2c_unsettled:
+            return
+        for _ in range(_I2C_SETTLE_TRIES):
+            reply = self._dev._send(m.get_i2c_scan(), check=False)
+            busy = reply.status == 4 and b"busy" in reply.payload
+            if not busy:  # the scan ran (or failed on the bus itself)
+                self._i2c_unsettled = False
+                return
+            time.sleep(_I2C_SETTLE_WAIT)
+        raise DeviceTimeout(
+            "the I2C bus stays busy after a transfer that got no reply; "
+            "nothing was sent"
+        )
 
     def i2c_scan(self) -> tuple[int, ...]:
         """7-bit addresses of the devices that answer on the board's I2C jack.

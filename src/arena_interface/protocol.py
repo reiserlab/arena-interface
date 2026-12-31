@@ -62,6 +62,11 @@ MAX_AO_LUT_ENTRIES = 21
 MAX_AO_MV = 5000
 #: Log rates of the analog inputs that SET_ANALOG_IN_CONFIG takes, in Hz.
 ANALOG_LOG_RATES_HZ = (0, 10, 50, 100, 250, 500)
+#: Most bytes one I2C_TRANSFER writes. The command's first byte is 4 plus
+#: this count, and a first byte of 0x32 starts a stream frame.
+I2C_WRITE_MAX = 45
+#: Most bytes one I2C_TRANSFER reads.
+I2C_READ_MAX = 64
 #: Most 1 ms samples in one GET_ANALOG_SAMPLES reply.
 ANALOG_SAMPLES_MAX = 26
 #: 1 ms samples the controller keeps (about 4 s).
@@ -133,6 +138,7 @@ class Opcode(IntEnum):
     SET_DIO34 = 0xAE
     GET_DIO34 = 0xAF
     GET_I2C_SCAN = 0xB0
+    I2C_TRANSFER = 0xB1
     GET_ETHERNET_IP_ADDRESS = 0xC1
     GET_CONTROLLER_INFO = 0xC2
     SET_DIAG_OUTPUT = 0xC3

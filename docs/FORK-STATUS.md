@@ -46,7 +46,7 @@ Decisions that differ from upstream on purpose:
 
 ## Firmware commands
 
-Covered: 73 commands, which is every command of the firmware's `commands.h` except those
+Covered: 74 commands, which is every command of the firmware's `commands.h` except those
 below. "Covered" means: a function that builds the request, a decoder where the reply is a
 record, a `Device` method, a reply from the simulated controller, and tests against it. It
 does not mean tried on a controller. The 42 commands the bring-up test uses (list of
@@ -58,7 +58,6 @@ Not covered:
 |---|---|---|
 | 0x9A | SET_POWER_INPUT | not yet done (changes the USB-C supply; wants care) |
 | 0xA6 | SET_ANALOG_CAL | not yet done (writes calibration to EEPROM) |
-| 0xB1 | I2C_TRANSFER | not yet done |
 | 0xD3 | SET_ACTIVE_ROWS | not yet done (stored setting) |
 | 0xD9 | SET_PANEL_INFO | not yet done (writes panel labels) |
 | 0xDC, 0xDD, 0xDF | panel bank and trigger windows | not yet done (0xDC reads; 0xDD and 0xDF write panel settings) |
@@ -165,8 +164,12 @@ this; the tests are what a clone can run.
 
 Simulated controller: no edge records (kind 15); loopback samples use the present output
 level; the PWM host timeout is evaluated at the next byte from the host; an SD transfer does
-not refuse 0xD0 and 0x8C; QWIIC and the analog calibration capability are off by default
-because 0xB1 and 0xA6 are not simulated.
+not refuse 0xD0 and 0x8C; QWIIC is off by default (a board without the jack), and the
+analog calibration capability because 0xA6 is not simulated; a logged analog sample is
+the input at the start of its interval, not a mean, and samples are counted as lost only
+after 2000 intervals with no byte from the host; a simulated I2C device is a file of 256
+registers (an invention: it answers at once and never stretches a transfer); the simulated panel diagnostics record is built with the layout
+the decoder reads (no record captured from a panel yet).
 
 Commits: the I/O commit (`c5bec7d`) covers five command families and could be split before
 it is offered upstream.

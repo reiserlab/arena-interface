@@ -237,7 +237,8 @@ index space**.
 | 90 | SET_ANALOG_IN_CONFIG | `04 90 mask log_hz:u16` | as 0x91 | `mask`: bit 0 Analog In 1, bit 1 Analog In 2 active; `log_hz` 0 (off), 10, 50, 100, 250 or 500: the mean of each active input goes to the telemetry log that often. An active input is sampled at 1 kHz; firmware with the operating modes samples both from its start, and the mask then chooses what is logged. Not stored. A command with a mask other than 0 starts a new run, also one that changes nothing: counters at 0, and log samples not yet written are dropped. Status 1 during a closed-loop trial, for a wrong mask or rate, and for a rate with no active input. Feature bit 2. |
 | 91 | GET_ANALOG_IN_CONFIG | `01 91` | 21 B: `ver` = 1, `mask`, `sample_hz:u16`, `log_hz:u16`, `flags`, `samples:u32`, `missed:u32`, `log_lost:u32`, `isr_max_us:u16` | `flags`: bit 0 sampling, bit 1 log samples are being recorded (logging on and telemetry events on). Feature bit 2. |
 | 93 | GET_DIO34_PWM | `01 93` | 16 B: `ver` = 1, `flags`, `duty3:u16`, `duty4:u16`, `period_us:u32`, `periods:u32`, `timeout_s`, `timeouts` | `flags`: bit 0 the build drives the ports, bit 1 output mode, bit 2 the timer runs, bit 3 a duty was dropped by the host timeout and none was set since. `timeouts` stops at 255. Feature bit 9. |
-| B0 | GET_I2C_SCAN | `01 B0` | `count, address × count` | The 7-bit addresses (0x08–0x77) that answer on the board's I2C jack. The reply comes when the scan ends (about 12 ms on an empty bus, at most 0.5 s). Status 1 "No Qwiic jack on this hardware variant"; status 4 "I2C bus busy" or "I2C bus error/timeout during scan". Feature bit 1. 0xB1 (a transfer) is not in the library. |
+| B0 | GET_I2C_SCAN | `01 B0` | `count, address × count` | The 7-bit addresses (0x08–0x77) that answer on the board's I2C jack. The reply comes when the scan ends (about 12 ms on an empty bus, at most 0.5 s). Status 1 "No Qwiic jack on this hardware variant"; status 4 "I2C bus busy" or "I2C bus error/timeout during scan". Feature bit 1. |
+| B1 | I2C_TRANSFER | `len B1 addr wlen w… rlen` (`len` = 4 + `wlen`) | the `rlen` bytes read | Writes `wlen` bytes to the 7-bit address, then reads `rlen` bytes under a repeated start (no stop between). `wlen` = 0 is a plain read, `rlen` = 0 a plain write, both 0 ask whether the address answers. `rlen` at most 64; the library writes at most 45 bytes, so that the first byte of the command stays below 0x32 (a stream frame). The reply comes when the transfer ends (within 50 ms, when the controller is not busy). The reply does not say which transfer it answers: the library refuses one of another length than it asked for, and after a transfer without a reply it sends a scan (0xB0) before the next transfer, because the controller starts a scan only when the earlier transfer is over and its reply sent (else status 4 "I2C bus busy"). Status 1 a wrong request or "No Qwiic jack on this hardware variant"; 2 "I2C NACK"; 4 the bus is busy or does not work; 5 "I2C short read". Feature bit 1. |
 
 ### Identity, health and diagnostics
 
@@ -503,8 +504,10 @@ changes) with no gaps.
 | 11 | `CE_SD_FORMAT_ERROR` | Purge (format) failed |
 | 12 | `CE_OLD_PATTERN` | (glyph code; the reply is status 1) A frame of a pattern file holds a duty, not a brightness range |
 
-Codes 2–11 appear as reply statuses only from the SD handlers (0x83, 0x86,
-0x88, 0x8F) and from `CE_DISPLAY_ACTIVE` guards. Display-start failures
+Codes 2–11 appear as reply statuses from the SD handlers (0x83, 0x86,
+0x88, 0x8F) and from `CE_DISPLAY_ACTIVE` guards. The I2C transfer (0xB1)
+uses statuses 2, 4 and 5 with its own meanings (no answer, bus fault, short
+read), which are not these codes. Display-start failures
 (0x08, 0x03, 0x70) always reply status 1, but show the precise CE code as a
 glyph on the arena. The ASCII payload is the only way to tell status-1
 errors apart.
@@ -671,7 +674,7 @@ Firmware and JS disagree in the places below. The library follows the firmware.
 
 | Topic | Firmware | JS | Decision |
 |---|---|---|---|
-| Commands 0xB1 (I2C transfer), 0xA6 (taking an analog calibration) | Present, behind a feature bit | Encoded/decoded | Not in the library yet (0xB0, 0xA5 and 0xA7, the reads, are). They must be gated on their feature bit: a build without one answers with the CE 01 glyph. |
+| Command 0xA6 (taking an analog calibration) | Present, behind a feature bit | Encoded/decoded | Not in the library yet (0xA5 and 0xA7, the reads, are). It must be gated on its feature bit: a build without it answers with the CE 01 glyph. |
 | SET_AO_LUT (0xA2), SET_PATTERN_ID (0x03), PSRAM (0x3A) | Implemented | Not encoded | Implement. |
 | GET_AO_VOLTAGE meaning | DAC hardware readback (quantized) | "last commanded level" | Document as readback. |
 | GET_ANALOG_IN length | 5 bytes (4 before the flags byte) | Optional 5th flags byte | Decode the flags; a 4-byte reply has none set. |

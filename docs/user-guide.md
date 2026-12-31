@@ -612,7 +612,28 @@ is not known: read it (`io.pwm()`, `io.dio34()`) before you go on.
 ### I2C jack
 
 `io.i2c_scan()` gives the addresses of the devices that answer on the
-board's I2C jack (firmware with `Feature.QWIIC`).
+board's I2C jack (firmware with `Feature.QWIIC`). `io.i2c_transfer()`
+writes to one of them and reads from it:
+
+```python
+if dev.supports(Feature.QWIIC) and 0x6A in dev.io.i2c_scan():
+    # Read one register: write its number, then read, in one call.
+    who = dev.io.i2c_transfer(0x6A, bytes([0x0F]), read=1)
+    print(who.hex())      # "6c" for an LSM6DSOX motion sensor at this address
+```
+
+A reply does not say which transfer it answers. After a transfer that got
+no reply (`DeviceTimeout`), whether its bytes were written is not known; the
+next transfer first scans the bus, which the controller allows only when
+the earlier transfer is over and answered, so that a late reply is not
+taken for the new one.
+
+Give the bytes to write as `bytes`, not as a number. A device that needs
+time between a command and its answer (many temperature sensors) takes two
+calls: `i2c_transfer(address, command)`, a wait as its data sheet says,
+then `i2c_transfer(address, read=n)`. At most 45 bytes are written and 64
+read in one call. The bytes go to whatever is plugged in: the library does
+not know the device, and a write can change its settings.
 
 ## Telemetry: what the arena actually displayed
 
