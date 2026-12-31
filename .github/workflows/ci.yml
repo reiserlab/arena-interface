@@ -1,0 +1,40 @@
+# The checks a change must pass, without a controller: the same command a
+# developer runs (`pixi run ci`: lint, format, types, tests, docs, wheel).
+# The hardware tests are not part of it (pytest leaves them out by default).
+name: CI
+
+on:
+  pull_request:
+  push:
+    # main, and the branch the fork's work is on (it is pushed to directly).
+    branches: [main, fw-1.0-update]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: pixi run ci (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The lock file also covers osx-64 and win-64; they are not run here.
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          # The pixi that the lock file was last checked with; without a
+          # version the action takes the newest release.
+          pixi-version: v0.83.0
+          # Install exactly what pixi.lock names; fail if it is out of date.
+          locked: true
+          cache: true
+      - name: Lint, format, types, tests, docs, wheel
+        run: pixi run ci
