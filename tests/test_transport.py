@@ -512,7 +512,33 @@ def test_quiet_line_only_when_no_marker_can_serve() -> None:
     port.handler = lambda frame: response(frame[1], payload=b"new!")
     assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
     assert port.written[2:] == [encode_binary(0x72), encode_binary(0x72)]
-    assert t.reply_pending(0xC2)
+    # The same holds for every command that timed out, not the marker's only.
+    assert t.reply_pending(0xC2) and t.reply_pending(0x72)
+
+
+def test_reply_may_still_come_after_a_quiet_line_only() -> None:
+    """Only the answer to a marker says that a late reply will not come."""
+    port = ScriptedPort()
+    t = Transport(port)  # no marker
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    assert t.reply_pending(0x72)
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x30), expect=0x30).payload == b"new!"
+    # The line was quiet, which does not say that the reply will not come:
+    # a caller that cannot tell replies of the command apart must know.
+    assert t.reply_pending(0x72) and not t.reply_pending(0x30)
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert t.reply_pending(0x72)
+    # With a marker, its answer came after that reply or in its place.
+    port = ScriptedPort()
+    t = Transport(port, marker=_MARKER)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    port.handler = lambda frame: response(frame[1], payload=b"new!")
+    assert t.request(encode_binary(0x30), expect=0x30).payload == b"new!"
+    assert port.written == [encode_binary(0x72), _MARKER, encode_binary(0x30)]
+    assert not t.reply_pending(0x72)
 
 
 def test_late_reply_of_the_marker_command_is_no_proof() -> None:

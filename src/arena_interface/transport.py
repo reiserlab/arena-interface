@@ -259,9 +259,10 @@ class Transport:
         # The marker requests that were sent and not answered yet, in the
         # order sent: (opcode, number).
         self._markers_out: list[tuple[int, int]] = []
-        # The marker commands a request of which timed out, after which the
-        # line was only known quiet: a reply of such a command may come at
-        # any time, so a marker of it proves nothing.
+        # The commands a request of which timed out, after which the line
+        # was only known quiet: a reply of such a command may come at any
+        # time. A marker of it proves nothing, and a reply of it cannot be
+        # told from the reply to a later request.
         self._spent: set[int] = set()
         port.timeout = POLL_INTERVAL
 
@@ -296,7 +297,8 @@ class Transport:
         all the transport goes by. A marker whose command timed out then
         stays out of use, also after later timeouts, until the answer to
         the other marker has come or the port is opened anew: a late reply
-        of its command would pass for its answer.
+        of its command would pass for its answer. Every command a request of
+        which timed out is remembered for as long (``reply_pending``).
 
         The request must be a read that the firmware answers in every
         state, with no effect on the controller. A whole command,
@@ -332,8 +334,10 @@ class Transport:
     def reply_pending(self, opcode: int) -> bool:
         """A request of this command timed out, and its reply may still come.
 
-        A reply to a request of the command that is sent now with
-        ``settle=False`` can then be that earlier one.
+        Before the next exchange has settled the line, and after it when
+        the quiet line was all there was to go by (see ``marker``). A reply
+        to a request of the command that is sent now can then be that
+        earlier one, where the reply itself does not tell them apart.
         """
         with self._lock:
             return opcode in self._late or opcode in self._spent
@@ -835,18 +839,20 @@ class Transport:
                 # It does not prove that the replies have come. So a marker
                 # whose command timed out stays out of use: its late reply
                 # would pass for the answer to it, after a later timeout.
-                spent = {
+                markers = {
                     marker[1]
                     for marker in (self._marker, self._marker_alt)
-                    if marker is not None and marker[1] in self._late
+                    if marker is not None
                 }
-                if spent - self._spent:
+                if (markers & set(self._late)) - self._spent:
                     _log.warning(
                         "%s: no marker request can serve after this timeout; "
                         "going by the quiet line",
                         self.name,
                     )
-                self._spent |= spent
+                # Every command, not the markers' only: its late reply would
+                # pass for the reply to a later request of it too.
+                self._spent |= set(self._late)
                 self._late.clear()
                 self._unsettled = False
                 return
@@ -993,6 +999,9 @@ class Transport:
         if not went_quiet:
             self._unsettled = True
         elif self._marker is None and self._marker_alt is None:
+            # The quiet line is all there is to go by: a reply of these
+            # commands may still come (``reply_pending``).
+            self._spent |= set(self._late)
             self._late.clear()
             self._unsettled = False
         # With a marker, only its answer says that no reply is still to come.
