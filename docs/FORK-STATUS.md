@@ -52,6 +52,9 @@ One commit per subject, oldest first, so that pieces can be offered upstream:
 | `3614ed8` | `FrameReader`: a line that is no text is marked (`is_text`, `no_text`), and a line can be given a bound (`max_line`, `lost`) |
 | `c0215eb` | `messages.raw_request_opcode`: the check that bytes are one whole request with one reply, moved out of `Device.send_raw` |
 | `aa9f516`, `e01d7cc` | `StrictLink` (`arena_interface.strict`): a strict exchange for a program that tests a controller. Experimental (see "Known limits"). The second commit: opening passes over no byte that is no reply and no text line; a line that does not end is not a quiet line; a reply that starts a file breaks the link |
+| `634e5f0` | Hardware tests: with `ARENA_RANGE` no display they ask for is brighter than the range given (for a run with nobody at the arena). They play only patterns they uploaded in that run (the trial no longer takes a pattern of the card, the timing tests no longer a file of their name that is there), and a run ends at once (nothing shown, written or removed, a running display not stopped; connecting itself is a request and ends an LED scan) when the card holds a file of one of their two names or lists as many patterns as the controller can |
+| `ba2e117` | `messages.lacking`, `messages.meets`, `messages.OPCODE_REQUIRES`: whether a controller has what a request needs, for a program with its own link (asked for by the bring-up). `lacking` refuses an opcode the library does not know, and a request whose bytes are not one whole request or are another command than its opcode says. For bytes and for a request made by hand it checks the opcode only, not the form |
+| `ab73e86` | Records keep their payload (`raw`); `decode_sd_info` refuses another record version, `decode_pattern_info` an unknown levels code; `OPERATING_MODES`, what each mode sets (asked for by the bring-up) |
 
 Decisions that differ from upstream on purpose:
 
@@ -88,20 +91,32 @@ Changes a caller of the upstream library will notice:
   and carriage return). Nothing else changes for a caller: `FrameReader` can be given a
   bound for a line (`max_line`) and tells when held bytes cannot be a text line
   (`no_text`, `lost`), for a program that judges the link; the transport uses neither.
-- New names only, nothing changes for a `Device` but the wording of two `ValueError`
-  texts of `send_raw`: the module `arena_interface.strict`
+- `decode_sd_info` raises `ProtocolError` for a record version other than 1, and
+  `decode_pattern_info` for a levels code other than 1 and 2 (both used to read on; an
+  unknown levels code was taken for 2 levels).
+- `Device.send_raw` and `messages.raw_request_opcode` refuse `[length, opcode]` bytes
+  whose opcode is a stream frame (0x32) or an upload (0x85, 0xE0): behind a length byte
+  the controller does not know these and shows the error glyph.
+- Six records have a new field `raw`, the payload as bytes (`ControllerInfo`, `SdInfo`,
+  `Dio34Status`, `AnalogCal`, `AnalogInputs`, `PatternInfo`; `PowerInputStatus` and
+  `Health` had one). It is not compared and not in the `repr`, but
+  `dataclasses.asdict` gives it, and `json.dumps` of that fails on bytes (as it did
+  before for `SdInfo`, whose `cid` is bytes): turn bytes fields into text (`.hex()`).
+- With the strict link commits, new names only, and nothing changed for a `Device` but
+  the wording of two `ValueError` texts of `send_raw`: the module `arena_interface.strict`
   with `StrictLink`; the exceptions `LinkFault`, `NotSent` and `LinkTimeout` (a
   `LinkTimeout` is also a `DeviceTimeout`); `messages.raw_request_opcode`.
 
 ## Firmware commands
 
-Covered: 81 commands, which is every command of the firmware's `commands.h` except those
-below. "Covered" means: a function that builds the request, a decoder where the reply is a
+Covered: 81 of the 91 commands of the firmware's `commands.h`, which is every one except
+those below (counted again on 2026-12-31 against the firmware at `a3edfcb`, by the
+opcodes the library's request functions build: none is still to do). "Covered" means: a function that builds the request, a decoder where the reply is a
 record, a `Device` method, a reply from the simulated controller, and tests against it. It
 does not mean tried on a controller (see the next section). The 42 commands the bring-up
 test uses (list of 2026-12-30) are all covered.
 
-Not covered:
+Not covered, all on purpose:
 
 | Opcode | Command | Why |
 |---|---|---|
@@ -118,23 +133,55 @@ with the session notes, not in the repository):
 - The hardware tests of `tests/test_hardware.py`: 18 passed, 1 skipped (`pixi run` with
   the port given), on the working tree that was committed a minute later as `8b26f92`;
   with the analog loopback cable, the 4 analog tests, on the tree that became `8e4b9d5`.
-  The library and the tests changed after both runs; they were not run again.
+  The library and the tests changed after both runs; they were not run again that day.
 - Reads only, by hand: the health record (version 6), the raw analog counts (0xA5), one
   panel's reply counters and tail record (0xD4, 0xD8).
 
+On the same controller and build on 2026-12-31, about 03:30, with nobody at the arena
+(every display at range 4; logs with the session notes,
+`arena-interface-bench-2026-12-31/`):
+
+- The hardware tests at `14a1bbb` with a first form of the `ARENA_RANGE` option in the
+  working tree: 18 passed, 3 skipped (the two loopback tests and the restart test were
+  not asked for). After the review of that option the tests changed (they play only
+  their own patterns, and a run checks the card first); in the form of `634e5f0`
+  they ran twice at about 04:20 with `ARENA_RANGE=4`. First run: 17 passed, 1 failed, 3
+  skipped; `test_pace_live_frames` failed because 1 of 200 host-paced frames was
+  skipped (the host missed one 5 ms slot; the test allows none; of the frames that were
+  sent the latest was 4.0 ms late). Second run: 18 passed, 3 skipped. The three
+  playback tests alone, 8 more times: all passed, and their 24 printed reports show no
+  frame skipped and none late. So a
+  skipped frame came once in 10 runs of that test; the pacing code is not part of this
+  change, and four runs earlier in the night had none. A run leaves the controller's
+  all-on range at 4; it was put back to 3 by hand (one all-on at range 3, then Stop).
+- `StrictLink`, one run of read requests and a Stop: opened (no stray byte on the
+  port), a resync with GET_CONTROLLER_INFO, 26 reads each answered with its own echo
+  (a round trip took 0.1 to 0.3 ms; the I2C scan 13 ms), one request that was left
+  unanswered on purpose (a time limit of 0) and so was owed, a resync with GET_HEALTH
+  that dropped its reply and cleared it, Stop confirmed, nothing left over. That is
+  the recovery from one reply that was owed, with a controller that answered in time.
+  Nothing else was provoked: a late or missing reply of the controller, bytes that are
+  no reply, a cut write and a recovery that fails are tried on scripted ports only.
+- Through `Device`, each once: the analog input configuration read (0x91), the I2C
+  scan and one I2C register read from the device on the jack (0xB1), and for panels 1
+  and 11 the settings pages (0xDC pages 0 to 2) and the diagnostics record (0xD6).
+  The decoders read what the panels sent; the pages agree with the controller's
+  identity records.
+- SET_ACTIVE_ROWS (0xD3) once, with the value that was stored already (4): the reply
+  and the read-back are as before, and the inventory and identity records were kept.
+  A change of the rows was not tried.
+
 Not tried on a controller:
 
-- One panel's diagnostics (0xD6), the analog input configuration (0x90, 0x91), the I2C
-  transfer (0xB1), setting the active rows (0xD3), the USB-C power commands (0x9A), the
-  analog calibration (0xA6), and the panel settings (0xDC pages, 0xDD, 0xDF, 0xD9). The
-  commands that write (rows, power, calibration, panel tables and labels) were held back
-  on purpose: they change what the controller or a panel stores.
-- The recovery after a timeout (the marker), and the wait before the first request of a
-  connection. Their tests use scripted ports and the simulated controller with late or
-  missing replies and with commands that were cut off.
-- `StrictLink`, in whole: scripted ports and the simulated controller only. The
-  bring-up's own link (`rig/bringup/link.py` in webDisplayTools), whose rules it
-  started from, was run on a controller; this class was not.
+- Setting the analog input configuration (0x90), an I2C write, a change of the active
+  rows (0xD3), the USB-C power commands (0x9A), the analog calibration (0xA6), and the
+  panel writes (0xDD, 0xDF, 0xD9). A change of something that the controller or a
+  panel stores was held back on purpose.
+- The recovery after a timeout (the marker) of `Transport`, and the wait before the
+  first request of a connection as a cure for a cut command. Their tests use scripted
+  ports and the simulated controller with late or missing replies and with commands
+  that were cut off.
+- The fault paths of `StrictLink` other than one owed reply (see above).
 - Python 3.11 (the environment runs one Python version).
 
 The other tests use the simulated controller of `arena_interface.testing`, which was
@@ -145,7 +192,7 @@ tools and their simulated controller, not from a controller. The measured timing
 `docs/PROTOCOL.md` are from older firmware.
 
 Checks at the head of the branch: `pixi run ci` (lint, format, types, the tests with the
-hardware tests left out: 1337 passed, 1 skipped; the documentation build and the wheel)
+hardware tests left out: 1499 passed, 1 skipped; the documentation build and the wheel)
 passes.
 
 ## Decisions and open questions (for Michael)
@@ -201,6 +248,10 @@ Open:
    an extra (`arena-interface[patterns]`), and an error that names the extra; it changes
    what an install gives. Upstream made numpy required on purpose (`566c9fb`), so this
    would be a difference from upstream to carry.
+   The bring-up also asks that `arena_interface.messages` and `framing` can be imported
+   without pyserial and numpy (a tool that only builds or lists commands). They do not
+   use either, but importing them runs the package's `__init__`, which imports `Device`
+   and `Pattern`. That needs the package to import its names late; same decision.
 8. **Two classes that do serial I/O.** `StrictLink` reads and writes a port by itself,
    beside `Transport`. The fork's `CLAUDE.md` (Will's convention) says all serial I/O
    goes through one transport class. Both review passes asked for a shared core (open,
@@ -367,9 +418,31 @@ Transport and device:
   by the frames that follow; the pacing wait spins for its last part (CPU); verified
   playback does not say whether every frame was checked.
 
+Requirement check (`messages.lacking`, `meets`, `OPCODE_REQUIRES`):
+
+- For bytes, and for a request made by hand (beyond a `requires` it was given), only
+  the opcode is checked, not the form:
+  `02 FF 06` (all-on with a range) passes on a build without the range feature, where
+  `all_on(6)` does not. None is the same answer in both cases; the caller knows which
+  it gave. Review asked for a result that tells them apart; not done.
+- The table is a second statement of what the functions' requests carry, and the
+  simulated controller has a third. A test holds the table to exactly what the plainest
+  request of each function requires; nothing holds any of the three to the firmware but
+  the bench runs. Review asked for one registry that the functions, `Device` and the
+  table share; not done (it means touching all 92 functions).
+- `Device` itself still gates on a request's own `requires` only. A request made by
+  hand and sent through a `Device` passes its gate as before; `lacking` is for the
+  program that makes one.
+- The size of a stream frame is not held against the controller's buffer, and the
+  parameters of a command are not looked at.
+- A calibration write needs more than a capability bit (the layout of the calibration
+  record); `Device` checks that, `lacking` cannot.
+
 Strict link (`arena_interface.strict`, experimental):
 
-- Not tried on a controller. Its rules came from the bring-up's link and were changed in
+- Tried on a controller once: read requests, one owed reply recovered, a Stop (see
+  "What was tested"). Its
+  rules came from the bring-up's link and were changed in
   review, so it does not behave like that link: a resync needs a marker request (a quiet
   line alone proves nothing), a request that may have been written and was not answered
   stays *owed* until a resync succeeds, and a link is *broken* for good once bytes were
@@ -450,8 +523,13 @@ Commands:
 Tests and packaging:
 
 - The hardware tests write and delete `zz_hwtest.pat` and `00_hwtest.pat` on the card. A
-  file of the rig with one of those names is overwritten and deleted: the tests do not
-  check whose it is. On an empty card `test_open_loop_trial_with_duration` fails.
+  run ends at once when the card holds a file of one of those names; the card is not
+  looked at again during the run, so one program at a time may use a card. The clean-up
+  at the end stops at its first failure: when Stop fails (an Analog Out fault), the
+  temporary pattern stays, and the next run refuses the card until it is removed. A
+  controller without a card passes the first look (its list is empty); the tests that
+  need the card then fail. Another program that writes a file of one of the two names
+  during a run loses it at the clean-up.
 - The source distribution holds `docs/`, this note included (the site leaves it out).
   Decide before a release whether it should.
 - numpy and pyserial are listed in both the project and the pixi dependencies.
@@ -481,7 +559,17 @@ passes over nothing, which removes the rule both came from. A pass on that chang
 no fault in it and three more gaps beside it (a line that does not end at opening, bytes
 still unread at the quiet point, a reply that starts a file); those fixes were checked by
 tests and the full check run, not by a further pass. Every pass on this class has found
-something, and there is no reason to think the last one found the last. The wait at connecting went
+something, and there is no reason to think the last one found the last. The three
+commits of 2026-12-31 (`634e5f0`, `ba2e117`, `ab73e86`) went through four passes as one
+working tree, and each pass found faults that tests now cover: a pattern left on the
+card was played whatever its brightness, and a rename onto a name that was taken showed
+the old file; `lacking` passed an unknown opcode, a request whose bytes were another
+command, bytes that were two commands, and a stream or upload opcode behind a length
+byte; the refusal of a card blanked a running display; the brightness option was kept
+from an earlier run in the same process. The fixes of the fourth pass were checked by
+tests, the full check run and the bench, not by a fifth pass. Not followed: one registry
+of requirements, a result of `lacking` that tells an opcode-only check apart, file names
+that differ from run to run (see the limits above). The wait at connecting went
 through one, and so did this note (it found statements here that promised more than the
 code does: the stop, the markers, the dark frames). What the reviews raised and this
 branch did not change is in this list. The

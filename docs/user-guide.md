@@ -1147,7 +1147,8 @@ to another command is passed over, bytes that are no reply are dropped, and
 nothing is sent while the line is not quiet. A test that judges a controller
 wants a fault in each of these cases, and must still be able to send Stop at
 its end. `StrictLink` is the exchange for that. It is experimental: tried
-on scripted ports and the simulated controller, not yet on a controller.
+on scripted ports and the simulated controller, and in one run on a
+controller (reads, one owed reply recovered, a Stop).
 
 ```python
 from arena_interface import LinkFault, LinkTimeout, NotSent

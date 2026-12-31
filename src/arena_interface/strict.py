@@ -1,7 +1,8 @@
 """One request, one reply, and a fault at the first thing that does not fit.
 
-Experimental: tried on scripted ports and the simulated controller, not on
-a controller, and its rules may still change.
+Experimental: tried on scripted ports and the simulated controller, and in
+one run on a controller (reads, one owed reply recovered, a Stop); its rules
+may still change.
 
 [`Transport`][arena_interface.transport.Transport] is made for a program that
 keeps going: it passes over a reply to another command, drops bytes that are
