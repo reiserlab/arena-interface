@@ -109,8 +109,10 @@ The modules are listed here only to group the reference by topic.
         - PanelTriggerSettings
         - PanelLabel
         - PanelReplyStats
+        - PanelReplyCounts
         - PanelTailTable
         - PanelTail
+        - PanelTailRecord
         - FirmwareRecord
         - HealthOp
         - IsrId

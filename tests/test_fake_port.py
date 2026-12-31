@@ -1254,6 +1254,53 @@ def test_panel_tail(link: Transport, ctrl: FakeController) -> None:
     assert not table.check_on and table.temperature_period == 0
 
 
+def test_one_panel_of_the_reply_check_and_the_tail(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ctrl.absent_panels = {2}
+    ok(link, m.panel_inventory_scan())
+    before = m.decode_panel_reply_counts(ok(link, m.get_panel_reply_stats(1)))
+    assert before.addressed and not before.reply_known and before.match == 0
+    assert m.decode_panel_tail_record(ok(link, m.get_panel_tail(1))).accepted == 2
+    ok(link, m.all_on())
+    time.sleep(0.03)
+    ok(link, m.all_off())
+    stats = m.decode_panel_reply_stats(ok(link, m.get_panel_reply_stats()))
+    one = m.decode_panel_reply_counts(ok(link, m.get_panel_reply_stats(1)))
+    two = m.decode_panel_reply_counts(ok(link, m.get_panel_reply_stats(2)))
+    assert one.panel == 1 and one.reply_known and not one.absent_in_inventory
+    assert one.match > 0 and one.bad == 0 and one.last_class is None
+    assert two.absent_in_inventory and two.match == 0 and two.absent == one.match
+    # The panels together are the summary.
+    assert stats.match == 19 * one.match and stats.absent == two.absent
+    record = m.decode_panel_tail_record(ok(link, m.get_panel_tail(1)))
+    table = m.decode_panel_tail(ok(link, m.get_panel_tail()))
+    assert record.temperature_c == table.rows[0].temperature_c == 30.0
+    assert record.matched == one.match and record.last_error is None
+    assert record.temperature_age_s == 0.5 and record.accepted == 2
+    gone = m.decode_panel_tail_record(ok(link, m.get_panel_tail(2)))
+    assert gone.absent and gone.temperature_c is None and gone.matched == 0
+    # Clearing the counters clears each panel's too, and the tail's message
+    # counts; the latest temperature stays, and what the panel received last.
+    ok(link, m.set_panel_reply_check(clear=True))
+    cleared = m.decode_panel_reply_counts(ok(link, m.get_panel_reply_stats(1)))
+    assert cleared.match == 0 and cleared.reply_known
+    kept = m.decode_panel_tail_record(ok(link, m.get_panel_tail(1)))
+    assert (kept.accepted, kept.matched, kept.temperature_c) == (0, 0, 30.0)
+    # Switching the check forgets what the panels received last.
+    ok(link, m.set_panel_reply_check(False))
+    off = m.decode_panel_reply_counts(ok(link, m.get_panel_reply_stats(1)))
+    assert not off.reply_known
+    ok(link, m.set_panel_reply_check(True))
+    on = m.decode_panel_reply_counts(ok(link, m.get_panel_reply_stats(1)))
+    assert not on.reply_known
+    # Refused: a panel the build does not have, and a request that is too long.
+    for opcode in (0xD4, 0xD8):
+        assert raw(link, bytes([0x02, opcode, 0])).status == 1
+        assert raw(link, bytes([0x02, opcode, 21])).status == 1
+        assert raw(link, bytes([0x03, opcode, 1, 0])).status == 1
+
+
 def test_a_build_set_to_fewer_rows_reports_every_panel_of_the_build() -> None:
     ctrl = FakeController(rows=2, cols=10, build_rows=4)
     with Transport(FakePort(ctrl)) as link:
@@ -1263,6 +1310,11 @@ def test_a_build_set_to_fewer_rows_reports_every_panel_of_the_build() -> None:
         table = m.decode_panel_tail(ok(link, m.get_panel_tail()))
         assert table.panels == 20 and len(table.rows) == 40
         assert table.rows[20].temperature_c is None  # a row that is not driven
+        # One panel of such a row can be asked: it is not addressed.
+        idle = m.decode_panel_reply_counts(ok(link, m.get_panel_reply_stats(40)))
+        assert not idle.addressed and idle.match == 0
+        assert not m.decode_panel_tail_record(ok(link, m.get_panel_tail(21))).addressed
+        assert raw(link, bytes([0x02, 0xD4, 41])).status == 1
         # The identity record of a panel in a row that is not driven: refused.
         assert raw(link, bytes([0x02, 0xDE, 20])).ok
         assert raw(link, bytes([0x02, 0xDE, 21])).status == 1

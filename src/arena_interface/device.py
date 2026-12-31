@@ -64,7 +64,9 @@ from .messages import (
     PanelIdentity,
     PanelIdentitySummary,
     PanelInventory,
+    PanelReplyCounts,
     PanelReplyStats,
+    PanelTailRecord,
     PanelTailTable,
     PatternBlock,
     PatternInfo,
@@ -2455,6 +2457,26 @@ class Panels:
         reply = self._dev._send(m.get_panel_reply_stats())
         return m.decode_panel_reply_stats(reply.payload)
 
+    def reply_counts(self, panel_number: int) -> PanelReplyCounts:
+        """One panel's counters of the reply check, and its last bad reply.
+
+        ``reply_stats().bad_per_panel`` says which panels to ask; its
+        counts stop at 65535, these are 32 bits wide. One request a panel:
+        ask the panels that need it, not all of them in a fast loop.
+
+        Args:
+            panel_number: The panel; the first panel is 1. Every panel of
+                the build can be asked, also one in a row that is not driven.
+
+        Raises:
+            ProtocolError: The reply is for another panel (a late reply to
+                an earlier request).
+        """
+        reply = self._dev._send(m.get_panel_reply_stats(panel_number))
+        counts = m.decode_panel_reply_counts(reply.payload)
+        self._same_panel(counts.panel, panel_number, "reply counters")
+        return counts
+
     def set_reply_check(
         self,
         check: bool = True,
@@ -2495,3 +2517,37 @@ class Panels:
         current only while frames are sent and the reply check is on.
         """
         return m.decode_panel_tail(self._dev._send(m.get_panel_tail()).payload)
+
+    def tail_record(self, panel_number: int) -> PanelTailRecord:
+        """All the controller keeps of one panel's reply tail.
+
+        More than a row of ``tail()``: the panel's latest error event, the
+        ages of its values, and how many of its messages
+        were taken or not. Read from the controller's memory, so allowed
+        while the display runs.
+
+        Args:
+            panel_number: The panel; the first panel is 1.
+
+        Raises:
+            ProtocolError: The reply is for another panel (a late reply to
+                an earlier request).
+        """
+        reply = self._dev._send(m.get_panel_tail(panel_number))
+        record = m.decode_panel_tail_record(reply.payload)
+        self._same_panel(record.panel, panel_number, "tail record")
+        return record
+
+    def _same_panel(self, got: int, asked: int, what: str) -> None:
+        """A one-panel reply names its panel: refuse one for another panel.
+
+        Replies are matched to requests by opcode only, so the reply to a
+        request that timed out can arrive as the answer to the next one of
+        its kind. The reply to this request is then still on its way: it is
+        dropped here, so that the next request gets its own.
+        """
+        if got != asked:
+            self._dev.resync()
+            raise ProtocolError(
+                f"panel {what}: asked for panel {asked}, got panel {got}"
+            )

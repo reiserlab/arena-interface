@@ -902,9 +902,17 @@ def get_panel_identity(panel_number: int | None = None) -> Request:
     )
 
 
-def get_panel_reply_stats() -> Request:
-    """Read the counters of the panel reply check (GET_PANEL_REPLY_STATS)."""
-    return _cmd(Opcode.GET_PANEL_REPLY_STATS, requires=Feature.PANEL_REPLY_CHECK)
+def get_panel_reply_stats(panel: int | None = None) -> Request:
+    """Read the counters of the panel reply check (GET_PANEL_REPLY_STATS).
+
+    Args:
+        panel: None for the summary of all panels; a panel number (the first
+            panel is 1) for the counters of that panel.
+    """
+    params = b"" if panel is None else _u8(panel, "panel", 1)
+    return _cmd(
+        Opcode.GET_PANEL_REPLY_STATS, params, requires=Feature.PANEL_REPLY_CHECK
+    )
 
 
 def set_panel_reply_check(
@@ -933,9 +941,15 @@ def set_panel_reply_check(
     return _cmd(Opcode.SET_PANEL_REPLY_CHECK, params, requires=requires)
 
 
-def get_panel_tail() -> Request:
-    """Read every panel's latest temperature and status flags (GET_PANEL_TAIL)."""
-    return _cmd(Opcode.GET_PANEL_TAIL, requires=Feature.PANEL_TAIL)
+def get_panel_tail(panel: int | None = None) -> Request:
+    """Read the panels' latest temperature and status flags (GET_PANEL_TAIL).
+
+    Args:
+        panel: None for the table of all panels; a panel number (the first
+            panel is 1) for the full record of that panel.
+    """
+    params = b"" if panel is None else _u8(panel, "panel", 1)
+    return _cmd(Opcode.GET_PANEL_TAIL, params, requires=Feature.PANEL_TAIL)
 
 
 # -- response checking -------------------------------------------------------
@@ -3176,6 +3190,95 @@ def decode_panel_reply_stats(payload: bytes) -> PanelReplyStats:
 
 
 @dataclass(frozen=True)
+class PanelReplyCounts:
+    """Counters of the panel reply check for one panel.
+
+    The kinds of reply are those of
+    [`PanelReplyStats`][arena_interface.messages.PanelReplyStats].
+
+    Attributes:
+        panel: Panel number (the first panel is 1).
+        addressed: The panel is in a row the controller drives.
+        reply_known: The controller knows what this panel received last, so
+            its next reply can be judged.
+        absent_in_inventory: The controller takes this place as empty: the
+            last presence scan found no panel, and nothing has driven the
+            return line here since.
+        last_class: Kind of the panel's last reply that was not a match: 1
+            empty, 2 none, 3 mismatch; 5, 6 and 7 the same after a
+            stored-frame block. None if there was none.
+        match: Replies that confirm the block the controller sent.
+        empty: The panel answered that it took no block.
+        no_reply: Nothing drove the return line.
+        mismatch: The panel confirmed something else than was sent.
+        psram_empty: As ``empty``, after a stored-frame block.
+        psram_no_reply: As ``no_reply``, after such a block.
+        psram_mismatch: As ``mismatch``, after such a block.
+        absent: "No reply" while the presence scan had found no panel here:
+            not an error.
+        last_received: First 4 bytes of that last reply, as received.
+        last_expected: The 3 bytes that were expected.
+    """
+
+    panel: int
+    addressed: bool
+    reply_known: bool
+    absent_in_inventory: bool
+    last_class: int | None
+    match: int
+    empty: int
+    no_reply: int
+    mismatch: int
+    psram_empty: int
+    psram_no_reply: int
+    psram_mismatch: int
+    absent: int
+    last_received: bytes
+    last_expected: bytes
+
+    @property
+    def bad(self) -> int:
+        """Bad replies, as the firmware counts them: empty, none and mismatch."""
+        return self.empty + self.no_reply + self.mismatch
+
+    @property
+    def psram_unsettled(self) -> int:
+        """Replies after a stored-frame block that were not a match."""
+        return self.psram_empty + self.psram_no_reply + self.psram_mismatch
+
+
+def decode_panel_reply_counts(payload: bytes) -> PanelReplyCounts:
+    """Decode one panel's counters of the reply check (43 bytes).
+
+    Raises:
+        ProtocolError: The record has another version or length.
+    """
+    c = _Cursor(payload, "panel reply counters")
+    _version(c, "panel reply counters")
+    if len(payload) != 43:
+        raise ProtocolError(f"panel reply counters: {len(payload)} bytes, expected 43")
+    panel, flags, last_class = c.u8(), c.u8(), c.u8()
+    counts = [c.u32() for _ in range(8)]
+    return PanelReplyCounts(
+        panel=panel,
+        addressed=bool(flags & 0x01),
+        reply_known=bool(flags & 0x02),
+        absent_in_inventory=bool(flags & 0x04),
+        last_class=None if last_class == 0xFF else last_class,
+        match=counts[0],
+        empty=counts[1],
+        no_reply=counts[2],
+        mismatch=counts[3],
+        psram_empty=counts[4],
+        psram_no_reply=counts[5],
+        psram_mismatch=counts[6],
+        absent=counts[7],
+        last_received=c.raw(4),
+        last_expected=c.raw(3),
+    )
+
+
+@dataclass(frozen=True)
 class PanelTail:
     """Latest temperature and status flags of one panel.
 
@@ -3252,4 +3355,102 @@ def decode_panel_tail(payload: bytes) -> PanelTailTable:
         temperature_period=period,
         panels=panels,
         rows=tuple(rows),
+    )
+
+
+@dataclass(frozen=True)
+class PanelTailRecord:
+    """Everything the controller keeps of one panel's reply tail.
+
+    Attributes:
+        panel: Panel number (the first panel is 1).
+        addressed: The panel is in a row the controller drives.
+        absent: The controller takes this place as empty: the last presence
+            scan found no panel, and nothing has driven the return line
+            here since.
+        temperature_c: Latest temperature in degrees Celsius; None before
+            the first value.
+        flags: Latest status flags; None before the first value.
+        last_error: Latest error event the panel reported: 0 = ERR, 1 to 99
+            = PE01 to PE99, 100 to 127 = a CE code. None if there was none.
+        temperature_age_s: Age of the temperature in seconds; None without
+            one.
+        status_age_s: Age of the status flags in seconds; None without them.
+        error_age_s: Age of the error event in seconds; None without one.
+        accepted: Temperature, status and error messages taken.
+        rejected: Messages with a wrong check value, or a jump in
+            temperature that the next message did not confirm.
+        stale: Messages on the first reply after a pause, not taken.
+        unknown: Messages with a right check value and a type this firmware
+            does not know.
+        error_events: Error events received (stops at 65535).
+        matched: Replies of this panel that matched (the reply check's
+            count). A panel that matches and never reports has firmware
+            without the tail.
+
+    The four message counts and ``error_events`` are cleared with the reply
+    check's counters; the latest values stay. An age counts milliseconds in
+    32 bits: a value kept for more than 49.7 days shows its age modulo that.
+    """
+
+    panel: int
+    addressed: bool
+    absent: bool
+    temperature_c: float | None
+    flags: PanelTailFlag | None
+    last_error: int | None
+    temperature_age_s: float | None
+    status_age_s: float | None
+    error_age_s: float | None
+    accepted: int
+    rejected: int
+    stale: int
+    unknown: int
+    error_events: int
+    matched: int
+
+
+def decode_panel_tail_record(payload: bytes) -> PanelTailRecord:
+    """Decode one panel's reply tail record (41 bytes).
+
+    Raises:
+        ProtocolError: The record has another version or length, or an age
+            for a value it does not have.
+    """
+    c = _Cursor(payload, "panel tail record")
+    _version(c, "panel tail record")
+    if len(payload) != 41:
+        raise ProtocolError(f"panel tail record: {len(payload)} bytes, expected 41")
+    panel, flags = c.u8(), c.u8()
+    temp, status, error = c.u16(), c.u8(), c.u8()
+    ages = [c.u32() for _ in range(3)]
+    # The value says whether there is one: an age counts in ms modulo 2**32,
+    # so 0xFFFFFFFF beside a value is an age like any other.
+    missing = (temp == 0xFFFF, status == 0xFF, error == 0xFF)
+    for name, none, age in zip(
+        ("temperature", "status", "error event"), missing, ages, strict=True
+    ):
+        if none and age != 0xFFFFFFFF:
+            raise ProtocolError(
+                f"panel tail record: panel {panel} has an age without a {name}"
+            )
+    seconds = [
+        None if none else age / 1000 for none, age in zip(missing, ages, strict=True)
+    ]
+    return PanelTailRecord(
+        panel=panel,
+        addressed=bool(flags & 0x01),
+        absent=bool(flags & 0x02),
+        temperature_c=None if temp == 0xFFFF else temp / 10,
+        flags=None if status == 0xFF else PanelTailFlag(status),
+        last_error=None if error == 0xFF else error,
+        temperature_age_s=seconds[0],
+        status_age_s=seconds[1],
+        error_age_s=seconds[2],
+        accepted=c.u32(),
+        rejected=c.u32(),
+        stale=c.u32(),
+        unknown=c.u32(),
+        error_events=c.u16(),
+        matched=c.u32(),
     )

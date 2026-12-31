@@ -526,6 +526,13 @@ class FakeController:
         self._reply_check = True  # on after a start
         self._reply_frames = 0.0  # part of a frame not yet counted
         self._reply_counts = [0, 0]  # replies that matched; of absent panels
+        # The same for each panel: number -> [matched, counted as absent].
+        self._reply_panel: dict[int, list[int]] = {}
+        # The controller knows what the panels received last (a frame went
+        # out since the check was last switched); tail messages taken from
+        # each present panel since the counters were last cleared.
+        self._reply_known = False
+        self._tail_accepted = 2
         self._tail_period = 10  # temperature log period, 100 ms units
         self._scan_id = 0
         self._panel_status: dict[int, PanelStatus] = {}
@@ -630,6 +637,10 @@ class FakeController:
                 )
                 self._reply_counts[0] += whole * (self.panel_count - absent)
                 self._reply_counts[1] += whole * absent
+                self._reply_known = self._reply_known or whole > 0
+                for number in range(1, self.panel_count + 1) if whole else ():
+                    gone = self._panel_status.get(number) == PanelStatus.ABSENT
+                    self._reply_panel.setdefault(number, [0, 0])[gone] += whole
         self._frames_clock = now
         if self._state == ArenaState.ERROR_DISPLAY and now >= self._error_until:
             self._enter_all_off()
@@ -2360,10 +2371,24 @@ class FakeController:
         return _resp(op, 0, payload + bytes(2 * self._build_panels))
 
     def _reply_stats(self, p: bytes) -> bytes:
-        if p:
-            # [02 D4 panel], one panel's counters, is not simulated.
-            return _resp(Opcode.GET_PANEL_REPLY_STATS, 1, "Expected [01 D4]")
-        return self._reply_stats_reply(Opcode.GET_PANEL_REPLY_STATS)
+        op = Opcode.GET_PANEL_REPLY_STATS
+        if len(p) > 1:
+            return _resp(op, 1, "Expected [01 D4] or [02 D4 panel]")
+        if not p:
+            return self._reply_stats_reply(op)
+        number = p[0]
+        if not 1 <= number <= self._build_panels:
+            return _resp(op, 1, "Panel number out of range")
+        self._tick()
+        match, absent = (c & 0xFFFFFFFF for c in self._reply_panel.get(number, (0, 0)))
+        flags = (
+            (0x01 if number <= self.panel_count else 0)
+            | (0x02 if self._reply_known and number <= self.panel_count else 0)
+            | (0x04 if self._panel_status.get(number) == PanelStatus.ABSENT else 0)
+        )
+        # No bad reply: class 0xFF, and no bytes received or expected.
+        counts = (match, 0, 0, 0, 0, 0, 0, absent)
+        return _resp(op, 0, struct.pack("<4B8I7x", 1, number, flags, 0xFF, *counts))
 
     def _set_reply_check(self, p: bytes) -> bytes:
         op = Opcode.SET_PANEL_REPLY_CHECK
@@ -2378,16 +2403,24 @@ class FakeController:
         self._tick()
         if len(p) == 2:
             self._tail_period = p[1]
-        self._reply_check = bool(p[0] & 0x01)
+        if self._reply_check != bool(p[0] & 0x01):
+            # Switching the check forgets what the panels received last.
+            self._reply_check = bool(p[0] & 0x01)
+            self._reply_known = False
         if p[0] & 0x02:
+            # The counts go, the tail's message counts with them; the latest
+            # temperature and status of each panel stay.
             self._reply_counts = [0, 0]
+            self._reply_panel = {}
+            self._tail_accepted = 0
         return self._reply_stats_reply(op)
 
     def _panel_tail(self, p: bytes) -> bytes:
         op = Opcode.GET_PANEL_TAIL
+        if len(p) > 1:
+            return _resp(op, 1, "Expected [01 D8] or [02 D8 panel]")
         if p:
-            # [02 D8 panel], one panel's full record, is not simulated.
-            return _resp(op, 1, "Expected [01 D8]")
+            return self._panel_tail_record(p[0])
         flags = (0x01 if self._reply_check else 0) | (
             0x02 if self._telemetry_events else 0
         )
@@ -2399,6 +2432,30 @@ class FakeController:
                 # 30.0 to 33.0 degrees, half a second old, no status flag.
                 payload += struct.pack("<HBB", 300 + 6 * ((number - 1) % 6), 0, 5)
         return _resp(op, 0, payload)
+
+    def _panel_tail_record(self, number: int) -> bytes:
+        op = Opcode.GET_PANEL_TAIL
+        if not 1 <= number <= self._build_panels:
+            return _resp(op, 1, "Panel number out of range")
+        self._tick()
+        status = self._panel_status.get(number, PanelStatus.ABSENT)
+        flags = (0x01 if number <= self.panel_count else 0) | (
+            0x02 if number in self._panel_status and status == PanelStatus.ABSENT else 0
+        )
+        matched = self._reply_panel.get(number, (0, 0))[0] & 0xFFFFFFFF
+        if status == PanelStatus.ABSENT:
+            # Nothing received: no temperature, status or error, no ages.
+            values = (0xFFFF, 0xFF, 0xFF, *(0xFFFFFFFF,) * 3, 0)
+        else:
+            # As the table: 30.0 to 33.0 degrees and no status flag, half a
+            # second old; never an error event; two messages taken (none
+            # since the counters were cleared).
+            temp = 300 + 6 * ((number - 1) % 6)
+            values = (temp, 0, 0xFF, 500, 500, 0xFFFFFFFF, self._tail_accepted)
+        record = struct.pack(
+            "<3BH2B7IHI", 1, number, flags, *values, 0, 0, 0, 0, matched
+        )
+        return _resp(op, 0, record)
 
     def _verify(self, p: bytes) -> bytes:
         return self._panel_isp(Opcode.VERIFY_PANEL, p, "verifying")

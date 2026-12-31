@@ -341,6 +341,22 @@ def test_reply_later_than_the_quiet_time_keeps_its_place_in_line(
         assert dev.refresh_rate == before
 
 
+@pytest.mark.parametrize("read", ["reply_counts", "tail_record"])
+def test_one_panel_reply_for_another_panel_is_refused(read: str) -> None:
+    """A late reply of the same kind names another panel: not taken for this one."""
+    ctrl = FakeController()
+    build = {"reply_counts": m.get_panel_reply_stats, "tail_record": m.get_panel_tail}
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(build[read](1).frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        with pytest.raises(ProtocolError, match="asked for panel 2, got panel 1"):
+            getattr(dev.panels, read)(2)
+        # The reply for panel 2 was dropped: the next request gets its own.
+        assert getattr(dev.panels, read)(3).panel == 3
+
+
 def test_resync_waits_for_a_slow_reply(ctrl: FakeController) -> None:
     with Device.open(simulate=ctrl) as dev:
         ctrl.response_delay = 0.5
@@ -1599,6 +1615,12 @@ def test_panel_identity_reply_check_and_tail(dev: Device, ctrl: FakeController) 
     assert dev.panels.set_reply_check(clear=True).checked < stats.checked
     assert not dev.panels.set_reply_check(False).check_on
     assert dev.panels.tail().rows[0].temperature_c == 30.0
+    counts = dev.panels.reply_counts(3)  # allowed while the display runs
+    assert counts.panel == 3 and counts.addressed and counts.bad == 0
+    record = dev.panels.tail_record(3)
+    assert record.temperature_c == 31.2 and record.flags == 0
+    with pytest.raises(CommandError, match="out of range"):
+        dev.panels.reply_counts(21)
     with pytest.raises(CommandError, match="Stop display"):
         dev.panels.scan()
     dev.stop()
@@ -1617,6 +1639,10 @@ def test_panel_commands_are_not_sent_to_firmware_without_them() -> None:
             dev.panels.reply_stats()
         with pytest.raises(UnsupportedCommand, match="PANEL_TAIL"):
             dev.panels.tail()
+        with pytest.raises(UnsupportedCommand, match="PANEL_REPLY_CHECK"):
+            dev.panels.reply_counts(1)
+        with pytest.raises(UnsupportedCommand, match="PANEL_TAIL"):
+            dev.panels.tail_record(1)
         assert len(ctrl.received) == sent
         assert ctrl.state is ArenaState.ALL_OFF
 

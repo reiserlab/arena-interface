@@ -683,10 +683,14 @@ if dev.supports(Feature.PANEL_REPLY_CHECK):
     after = dev.panels.reply_stats()
     print(after.checked - before.checked, after.bad - before.bad)
     print(after.bad_per_panel)
+    for number, bad in enumerate(after.bad_per_panel, start=1):
+        if bad:                         # one panel: its counters, its last bad reply
+            print(dev.panels.reply_counts(number))
 
 if dev.supports(Feature.PANEL_TAIL):
     for row in dev.panels.tail().rows:
         print(row.panel, row.temperature_c)
+    print(dev.panels.tail_record(1))    # one panel: ages, last error, message counts
 ```
 
 The controller looks for the panels by itself after a start, and reads their

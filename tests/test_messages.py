@@ -959,6 +959,142 @@ def test_panel_fleet_requests() -> None:
     assert m.set_panel_reply_check().requires is Feature.PANEL_REPLY_CHECK
     assert m.get_panel_tail().frame == bytes([0x01, 0xD8])
     assert m.get_panel_tail().requires is Feature.PANEL_TAIL
+    # One panel: the number follows; the same feature bits.
+    assert m.get_panel_reply_stats(7).frame == bytes([0x02, 0xD4, 0x07])
+    assert m.get_panel_reply_stats(7).requires is Feature.PANEL_REPLY_CHECK
+    assert m.get_panel_tail(40).frame == bytes([0x02, 0xD8, 40])
+    assert m.get_panel_tail(40).requires is Feature.PANEL_TAIL
+    for build in (m.get_panel_reply_stats, m.get_panel_tail):
+        with pytest.raises(ValueError):
+            build(0)
+        with pytest.raises(ValueError):
+            build(256)
+
+
+def test_decode_panel_reply_counts() -> None:
+    payload = struct.pack(
+        "<4B8I4s3s",
+        1,
+        7,
+        0x03,  # addressed, expected reply known
+        3,  # last bad reply: a mismatch
+        *(5000, 1, 2, 3, 4, 5, 6, 0),
+        bytes.fromhex("8101ff00"),
+        bytes.fromhex("8101fe"),
+    )
+    assert len(payload) == 43
+    counts = m.decode_panel_reply_counts(payload)
+    assert counts == m.PanelReplyCounts(
+        panel=7,
+        addressed=True,
+        reply_known=True,
+        absent_in_inventory=False,
+        last_class=3,
+        match=5000,
+        empty=1,
+        no_reply=2,
+        mismatch=3,
+        psram_empty=4,
+        psram_no_reply=5,
+        psram_mismatch=6,
+        absent=0,
+        last_received=bytes.fromhex("8101ff00"),
+        last_expected=bytes.fromhex("8101fe"),
+    )
+    assert counts.bad == 6 and counts.psram_unsettled == 15
+    quiet = bytearray(payload)
+    quiet[2:4] = 0x04, 0xFF  # no panel here, no bad reply
+    none = m.decode_panel_reply_counts(bytes(quiet))
+    assert none.absent_in_inventory and not none.addressed and none.last_class is None
+    for bad in (payload[:-1], payload + b"\x00", b"\x02" + payload[1:]):
+        with pytest.raises(ProtocolError):
+            m.decode_panel_reply_counts(bad)
+
+
+def test_decode_one_panel_records_of_a_controller() -> None:
+    # Read from the bench controller (firmware 4e66698, 4 rows of 10 with the
+    # lower two rows fitted): panel 21 is in a driven row with no panel there.
+    counts = m.decode_panel_reply_counts(
+        bytes.fromhex(
+            "01 15 07 02 00000000 00000000 08000000 00000000 00000000 00000000"
+            "00000000 a2090000 00000000 0111fd"
+        )
+    )
+    assert counts.panel == 21 and counts.addressed and counts.absent_in_inventory
+    assert (counts.match, counts.no_reply, counts.absent, counts.bad) == (0, 8, 2466, 8)
+    assert counts.last_class == 2 and counts.last_expected == bytes.fromhex("0111fd")
+    record = m.decode_panel_tail_record(
+        bytes.fromhex(
+            "01 0b 01 4c01 00 ff 86dc0700 88dc0700 ffffffff 64000000 00000000"
+            "01000000 00000000 0000 aa090000"
+        )
+    )
+    assert record.panel == 11 and record.temperature_c == 33.2
+    assert record.flags == PanelTailFlag(0) and record.last_error is None
+    assert (record.temperature_age_s, record.status_age_s) == (515.206, 515.208)
+    assert record.error_age_s is None
+    assert (record.accepted, record.stale, record.matched) == (100, 1, 2474)
+
+
+def test_decode_panel_tail_record() -> None:
+    payload = struct.pack(
+        "<3BH2B7IHI",
+        1,
+        12,
+        0x01,  # addressed
+        314,  # 31.4 degrees
+        0x05,  # restarted, error event
+        4,  # PE04
+        *(250, 1200, 60_000),  # ages in ms
+        *(900, 2, 1, 0),  # accepted, rejected, stale, unknown
+        3,
+        123_456,
+    )
+    assert len(payload) == 41
+    record = m.decode_panel_tail_record(payload)
+    assert record == m.PanelTailRecord(
+        panel=12,
+        addressed=True,
+        absent=False,
+        temperature_c=31.4,
+        flags=PanelTailFlag.RESTARTED | PanelTailFlag.ERROR_EVENT,
+        last_error=4,
+        temperature_age_s=0.25,
+        status_age_s=1.2,
+        error_age_s=60.0,
+        accepted=900,
+        rejected=2,
+        stale=1,
+        unknown=0,
+        error_events=3,
+        matched=123_456,
+    )
+    # A panel that never sent anything: no values and no ages.
+    silent = struct.pack(
+        "<3BH2B7IHI", 1, 2, 0x03, 0xFFFF, 0xFF, 0xFF, *(0xFFFFFFFF,) * 3, *(0,) * 6
+    )
+    quiet = m.decode_panel_tail_record(silent)
+    assert quiet.absent and quiet.temperature_c is None and quiet.flags is None
+    assert quiet.last_error is None
+    assert (quiet.temperature_age_s, quiet.status_age_s, quiet.error_age_s) == (
+        None,
+        None,
+        None,
+    )
+    # An age without a value is not a record.
+    for offset in (7, 11, 15):
+        broken = bytearray(silent)
+        broken[offset : offset + 4] = bytes(4)
+        with pytest.raises(ProtocolError, match="an age without"):
+            m.decode_panel_tail_record(bytes(broken))
+    # The value decides: ages count modulo 2**32 ms, so beside a value
+    # 0xFFFFFFFF is an age.
+    old = bytearray(silent)
+    old[3:5] = b"\x2c\x01"
+    assert m.decode_panel_tail_record(bytes(old)).temperature_age_s == 4294967.295
+    for bad in (payload[:-1], payload + b"\x00", b"\x02" + payload[1:]):
+        with pytest.raises(ProtocolError):
+            m.decode_panel_tail_record(bad)
 
 
 def _inventory_page(first: int, statuses: list[int], flags: int = 0x0B) -> bytes:
