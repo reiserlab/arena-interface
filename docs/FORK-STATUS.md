@@ -49,6 +49,9 @@ One commit per subject, oldest first, so that pieces can be offered upstream:
 | `eeb9c15` | Panel settings: read a page (0xDC), set and erase the scan table (0xDD), the Triggered table (0xDF) and the label (0xD9) |
 | `9698c2a` | Connecting waits 0.3 s before its first request, which lowers the risk that the request completes a command that was cut off |
 | `d8aa8c6` | Test: when a panel write and the marker after it both time out, no ALL_OFF is sent and the error says so |
+| `3614ed8` | `FrameReader`: a line that is no text is marked (`is_text`, `no_text`), and a line can be given a bound (`max_line`, `lost`) |
+| `c0215eb` | `messages.raw_request_opcode`: the check that bytes are one whole request with one reply, moved out of `Device.send_raw` |
+| `aa9f516`, `e01d7cc` | `StrictLink` (`arena_interface.strict`): a strict exchange for a program that tests a controller. Experimental (see "Known limits"). The second commit: opening passes over no byte that is no reply and no text line; a line that does not end is not a quiet line; a reply that starts a file breaks the link |
 
 Decisions that differ from upstream on purpose:
 
@@ -63,7 +66,8 @@ Decisions that differ from upstream on purpose:
   capability or flag it needs. This is about the controller: an identity sweep, a panel
   query and a panel write can still make panels with older panel firmware show their error
   display (PE04), because the controller cannot tell which firmware a panel runs.
-  `Device.send_raw` is the one way around the check, for tests of the controller.
+  `Device.send_raw` is the one way around the check in a `Device`, for tests of the
+  controller; a `StrictLink` checks no feature bits at all.
 - **pixi** in place of uv, as in the lab's other repositories (decided 2026-12-30).
 - American spelling.
 
@@ -84,6 +88,10 @@ Changes a caller of the upstream library will notice:
   and carriage return). Nothing else changes for a caller: `FrameReader` can be given a
   bound for a line (`max_line`) and tells when held bytes cannot be a text line
   (`no_text`, `lost`), for a program that judges the link; the transport uses neither.
+- New names only, nothing changes for a `Device` but the wording of two `ValueError`
+  texts of `send_raw`: the module `arena_interface.strict`
+  with `StrictLink`; the exceptions `LinkFault`, `NotSent` and `LinkTimeout` (a
+  `LinkTimeout` is also a `DeviceTimeout`); `messages.raw_request_opcode`.
 
 ## Firmware commands
 
@@ -124,6 +132,9 @@ Not tried on a controller:
 - The recovery after a timeout (the marker), and the wait before the first request of a
   connection. Their tests use scripted ports and the simulated controller with late or
   missing replies and with commands that were cut off.
+- `StrictLink`, in whole: scripted ports and the simulated controller only. The
+  bring-up's own link (`rig/bringup/link.py` in webDisplayTools), whose rules it
+  started from, was run on a controller; this class was not.
 - Python 3.11 (the environment runs one Python version).
 
 The other tests use the simulated controller of `arena_interface.testing`, which was
@@ -133,8 +144,9 @@ shared command and reply bytes (`tests/test_wire_vectors.py`) come from the Java
 tools and their simulated controller, not from a controller. The measured timing tables in
 `docs/PROTOCOL.md` are from older firmware.
 
-Checks at the head of the branch: `pixi run ci` (lint, format, types, 1019 tests, the
-hardware tests left out, the documentation build and the wheel) passes.
+Checks at the head of the branch: `pixi run ci` (lint, format, types, the tests with the
+hardware tests left out: 1337 passed, 1 skipped; the documentation build and the wheel)
+passes.
 
 ## Decisions and open questions (for Michael)
 
@@ -183,12 +195,32 @@ Open:
    longer be set by itself; PWM needs both the PWM and the range feature bit (older builds
    had the two PWM opcodes the other way round).
 
+7. **numpy as an optional dependency** (asked for by the bring-up, not done). numpy is
+   used in `pattern.py` only, but the package and `device.py` import `Pattern`, so a
+   plain `import arena_interface` needs it. Making it optional means importing it late,
+   an extra (`arena-interface[patterns]`), and an error that names the extra; it changes
+   what an install gives. Upstream made numpy required on purpose (`566c9fb`), so this
+   would be a difference from upstream to carry.
+8. **Two classes that do serial I/O.** `StrictLink` reads and writes a port by itself,
+   beside `Transport`. The fork's `CLAUDE.md` (Will's convention) says all serial I/O
+   goes through one transport class. Both review passes asked for a shared core (open,
+   read, write, trace) under two policies. Not done: it means taking `transport.py`
+   apart. The strict link is one commit on top of a small one (`c0215eb`) and can be
+   left out of what is offered upstream, or the bring-up can keep its own link.
+9. **A rule in the transport for a line that is no text.** The reader can now tell one;
+   the transport does not act on it (see "Known limits"). A first rule was tried and
+   dropped because it stopped the last Stop. What a rule needs: "may I write" kept
+   apart from "may I trust a reply", as the strict link does.
+
 ## Firmware follow-ups this work turned up
 
 None of these is fixed here; each would remove a limit listed below.
 
-- A request number in the reply (or an echo command with a nonce) would replace the whole
-  marker recovery.
+- A request number in every reply would replace the marker recovery, and would close
+  most of what the strict link cannot give (a reply from before, a reply to another
+  program), if the numbers differ from one connection to the next. An echo command with
+  a nonce would only make the marker safe. Neither finds where a reply starts after
+  bytes were lost: that needs a check byte.
 - A request held in part is dropped after 250 ms (`SerialManager`), and within that
   time the next bytes complete it, also into a command that stores something. The library
   now keeps away for 0.3 s when it connects. That is no proof: `serviceUsb` reads new
@@ -335,6 +367,69 @@ Transport and device:
   by the frames that follow; the pacing wait spins for its last part (CPU); verified
   playback does not say whether every frame was checked.
 
+Strict link (`arena_interface.strict`, experimental):
+
+- Not tried on a controller. Its rules came from the bring-up's link and were changed in
+  review, so it does not behave like that link: a resync needs a marker request (a quiet
+  line alone proves nothing), a request that may have been written and was not answered
+  stays *owed* until a resync succeeds, and a link is *broken* for good once bytes were
+  thrown away that were no whole reply or text line, a read failed or was interrupted,
+  or a write did not end. A broken link still writes with `request_last` (Stop), and
+  never confirms.
+- A reply the link does not owe passes for the reply to a request with the same opcode
+  when it comes after the write: a late reply to a program that used the port before,
+  or to another program on the same controller. That holds for the marker of a resync
+  too. Only a request number in the protocol closes it.
+- After a write that did not end, `request_last` waits 0.4 s and writes. A controller
+  that is busy for longer takes the Stop for the missing bytes of the cut command:
+  `02 D3`, then `01 30`, stores one active row (a test in `tests/test_strict.py` shows
+  it on the simulated controller, with the wait set to 0). The link says that the Stop
+  is not confirmed; it cannot prevent this, and what the controller stored must be
+  read back.
+- A marker has side effects: GET_CONTROLLER_INFO ends a running LED scan; any marker
+  renews the PWM host timeout and ends a block read. The caller chooses the marker
+  (there is no default), and the link checks no feature bits: GET_FIRMWARE_VERSION and
+  GET_HEALTH need a build that has them. Of the marker's reply the echo and the status
+  are checked, not the payload. A marker that is not answered is owed itself and cannot
+  be the next marker: on a build that has GET_CONTROLLER_INFO only, one resync that
+  fails leaves none. A new link forgets what was owed; that brings back the exchange,
+  not the knowledge of what the controller did with a request that was not confirmed
+  (read the setting back).
+- `leftover()` is one look at the line. A second reply that comes in a later read is
+  found by the next look or the next request, not when it comes.
+- The look at the line before a write has a bound in reads (64) and in time (0.5 s),
+  looked at between two reads: a trace function that is slow in one read overruns it.
+  The reading before a marker is written has the bound in reads only (64 reads of up to
+  4096 bytes). The reader logs each dropped byte.
+- Faults are told as text (`broken`, `resync_fault`, `leftover()`), not as codes.
+- `StrictLink.open` asks for the port exclusively, which is advisory and POSIX only: it
+  holds against a program that asks for the same, not against a `Device` of this
+  library, which does not ask. A second program on the port can write between the
+  link's look at the line and its write.
+- At opening, any byte that is no whole reply and no whole text line makes `open` fail,
+  the start of a reply and a text line that does not end too; whole replies and text
+  lines are dropped. (A first version passed over single bytes that can start no reply.
+  Review showed twice that such a byte can hide the start of a reply, depending on how
+  the bytes were read.) What it does not give:
+    - It sees only what comes after the port was opened: pyserial empties the input
+      when it opens a port, which can cut a reply in two. The tests use a port that
+      keeps those bytes.
+    - A caller that opens again gets a link, and no more knowledge. The tail of a reply
+      whose start was lost can read as a whole reply, at opening as later: `04 06 00 72
+      0A` is dropped as a reply, and `02 00 30` after it passes for the reply to a Stop
+      (`02 00 C2` for a marker's).
+    - A link that did not open sends nothing, a Stop neither. A link made on a port
+      object of the caller reads and sends nothing by itself, and can.
+- A request goes out while the start of a text line is held, since a line in work ends
+  before the reply. A line that lost its newline then takes the reply along: the fault
+  comes after the command was carried out, the request is owed and the link broken.
+  A resync and `open` wait for the line to end, and fail when it does not.
+- A reply that starts a file (0x84, 0x8A with status 0) breaks the link wherever it
+  comes: the file's bytes are no replies. A block read (0x8C) is not looked for.
+- No file transfers, one thread, a stream frame with a payload of at most `stream_max`
+  bytes (4064 by default, a frame of 20 panels with 16 levels; the firmware reads a
+  frame that is larger than its buffer as commands).
+
 Commands:
 
 - No reader that follows the analog samples continuously (the caller pages with
@@ -371,7 +466,22 @@ made (standard and adversarial pass); what they found was fixed or is listed her
 recovery change went through six passes; the fixes of the sixth were checked by tests and
 the full check run, not by a seventh pass. The panel settings change went through two (the
 second found that a late settings page could be taken for another panel's); the fixes of
-the second were checked by tests and the full check run. The wait at connecting went
+the second were checked by tests and the full check run. The frame reader change
+(`3614ed8`) went through seven: a rule that closed the connection on a bad line was tried
+and dropped,
+and the last adversarial pass asked to leave the new reader properties out, which was not
+followed. The strict link went through five, each of which still asked for changes; the
+fixes of the fifth (an interrupt during a read, a stretch of bytes thrown away at opening,
+the count of replies nobody asked for, a time limit of 0, claims in the documentation)
+were checked by tests and the full check run, not by a sixth pass; it is in the branch
+as experimental, with what it cannot give listed above. The two reviews of this note
+then each found a way to a false confirmation at opening (a stray byte in front of a bad
+line; a stray `01`, which the reader drops together with the byte after it). Opening now
+passes over nothing, which removes the rule both came from. A pass on that change found
+no fault in it and three more gaps beside it (a line that does not end at opening, bytes
+still unread at the quiet point, a reply that starts a file); those fixes were checked by
+tests and the full check run, not by a further pass. Every pass on this class has found
+something, and there is no reason to think the last one found the last. The wait at connecting went
 through one, and so did this note (it found statements here that promised more than the
 code does: the stop, the markers, the dark frames). What the reviews raised and this
 branch did not change is in this list. The
