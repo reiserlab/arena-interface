@@ -103,7 +103,7 @@ from .protocol import (
 from .streaming import Sampler, Telemetry
 from .telemetry import FrameRecord
 from .testing import FakeController, FakePort
-from .transport import Transport
+from .transport import TraceHook, Transport
 
 __all__ = [
     "Device",
@@ -224,6 +224,7 @@ class Device:
         all_off_on_close: bool = True,
         arena_shape: tuple[int, int] | None = None,
         cache_patterns: bool = False,
+        trace: TraceHook | None = None,
     ) -> Device:
         """Connect to a controller.
 
@@ -242,6 +243,16 @@ class Device:
             cache_patterns: Read the SD card's pattern names now and keep them,
                 so choosing a pattern by name is fast (see
                 [`PatternLibrary.cache`][arena_interface.device.PatternLibrary.cache]).
+            trace: A function ``trace(kind, data)`` that is given every request
+                and reply as bytes (see
+                [`TraceHook`][arena_interface.transport.TraceHook]). Probes of
+                other candidate ports are not reported.
+
+        Connecting to a port sends three read commands: for the controller
+        info, and where the firmware has them for the version record and the
+        health record. The controller info is asked for again if the
+        controller does not answer the first time. ``cache_patterns`` adds
+        the reads of the file names; nothing else is sent.
 
         Returns:
             The connected device.
@@ -262,7 +273,7 @@ class Device:
                 simulate if isinstance(simulate, FakeController) else FakeController()
             )
             dev = cls(
-                Transport(FakePort(controller)),
+                Transport(FakePort(controller), trace=trace),
                 all_off_on_close=all_off_on_close,
                 arena_shape=arena_shape,
                 simulator=controller,
@@ -271,7 +282,7 @@ class Device:
             if port is None:
                 port = cls._detect(probe)
             dev = cls(
-                Transport.open(port),
+                Transport.open(port, trace=trace),
                 all_off_on_close=all_off_on_close,
                 arena_shape=arena_shape,
             )
@@ -439,6 +450,7 @@ class Device:
                 different controller answers.
         """
         with self._lock:
+            trace = self._transport.trace
             self._transport.close()
             old_mac = self.info.mac
             deadline = time.monotonic() + timeout
@@ -450,9 +462,9 @@ class Device:
                 link: Transport | None = None
                 try:
                     if self._simulator is not None:
-                        link = Transport(FakePort(self._simulator))
+                        link = Transport(FakePort(self._simulator), trace=trace)
                     else:
-                        link = Transport.open(self._port_name)
+                        link = Transport.open(self._port_name, trace=trace)
                     identity = self._read_identity(link)
                     break
                 except DeviceError as exc:

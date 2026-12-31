@@ -17,7 +17,9 @@ threads (each call is atomic; sequences of calls are not).
 
 Traffic is logged at DEBUG level on the ``arena_interface.transport`` logger.
 Diagnostic text lines from DEBUG_SERIAL firmware builds are logged at INFO
-level on ``arena_interface.firmware``.
+level on ``arena_interface.firmware``. A ``trace`` function given to the
+transport receives the same traffic as bytes (see
+[`TraceHook`][arena_interface.transport.TraceHook]).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from types import TracebackType
 from typing import NoReturn, Protocol
 
@@ -37,6 +40,7 @@ __all__ = [
     "DEFAULT_BULK_IDLE_TIMEOUT",
     "DEFAULT_TIMEOUT",
     "SerialPortLike",
+    "TraceHook",
     "Transport",
 ]
 
@@ -57,12 +61,52 @@ _BULK_SIZE_BYTES = 8
 _WRITE_CHUNK = 64 * 1024
 #: Longest hex dump written to the traffic log.
 _LOG_LIMIT = 48
+#: Longest time (s) spent reading the port's input buffer empty before it is reset.
+_DRAIN_TIME = 0.25
+
+TraceHook = Callable[[str, bytes], None]
+"""A function ``trace(kind, data)`` that is given all bytes that cross the port.
+
+``kind`` says what ``data`` is:
+
+* ``"tx"``: a request frame (or the header of a bulk write), before it is
+  written;
+* ``"tx-raw"``: raw bytes of a bulk write, in chunks;
+* ``"rx"``: one response frame, ``[length, status, echo, payload...]``, also
+  one that is skipped because it answers an earlier request;
+* ``"rx-raw"``: raw bytes of a bulk read, in chunks;
+* ``"text"``: one text line of the firmware, ``0xFF ... newline``;
+* ``"drop"``: bytes that were received and thrown away (not a valid frame,
+  or left over after a timeout).
+
+Events come in the order in which the transport handles the bytes. That is
+the order on the wire, with one exception: the transport reads only during an
+exchange, so what the controller sends between two exchanges (text of a debug
+build) is reported after the ``"tx"`` of the next one, and what is still
+unread when the port is closed is not reported. For proof of what was on the
+wire, byte for byte, record in a port object of your own (see
+[`SerialPortLike`][arena_interface.transport.SerialPortLike]).
+
+The function is called with the transport's lock held and inside the
+exchange: it must not use the transport or the device (that would block for
+good), and the time it takes delays the exchange, so a display that is paced
+by the computer slows down with a slow function. If it raises, the error is
+logged and the exchange goes on.
+"""
 
 
 class SerialPortLike(Protocol):
     """The subset of ``serial.Serial`` used by the transport.
 
     ``arena_interface.testing.FakePort`` implements it for tests and examples.
+    A port object of your own works as well (a link to another simulated
+    controller, a recording wrapper): ``read`` must return after at most
+    ``timeout`` seconds, with ``b""`` when nothing came (the transport sets
+    ``timeout`` to 10 ms); ``write`` returns how many bytes it took (the
+    transport sends the rest again) or None for all; bytes must arrive in the
+    order the other side sent them; and a failed link must raise ``OSError``
+    or ``serial.SerialException``, which the transport reports as
+    [`DeviceDisconnected`][arena_interface.errors.DeviceDisconnected].
     """
 
     timeout: float | None
@@ -102,6 +146,11 @@ class Transport:
         port: An open pyserial-like port. The transport sets its read timeout
             and takes ownership: closing the transport closes the port.
         name: Port name used in log and error messages.
+        trace: A function that is given all traffic as bytes (see
+            [`TraceHook`][arena_interface.transport.TraceHook]). It can also be
+            set or replaced later through the ``trace`` attribute.
+
+    Wrapping a port sends nothing and reads nothing.
 
     Example:
         >>> from arena_interface.framing import encode_binary
@@ -110,21 +159,36 @@ class Transport:
         ...     print(int.from_bytes(reply.payload, "little"), "Hz")
     """
 
-    def __init__(self, port: SerialPortLike, *, name: str | None = None) -> None:
+    def __init__(
+        self,
+        port: SerialPortLike,
+        *,
+        name: str | None = None,
+        trace: TraceHook | None = None,
+    ) -> None:
         """Wrap an already open port."""
         self._port: SerialPortLike | None = port
         self.name = name or str(getattr(port, "port", None) or "<port>")
-        self._reader = FrameReader()
+        self.trace: TraceHook | None = trace
+        """Function that is given all traffic as bytes, or None."""
+        self._reader = FrameReader(on_drop=self._dropped)
         self._lock = threading.Lock()
         port.timeout = POLL_INTERVAL
 
     @classmethod
-    def open(cls, port_name: str, *, baudrate: int = 115200) -> Transport:
+    def open(
+        cls,
+        port_name: str,
+        *,
+        baudrate: int = 115200,
+        trace: TraceHook | None = None,
+    ) -> Transport:
         """Open a serial port by name.
 
         Args:
             port_name: OS port name, e.g. ``"/dev/ttyACM0"`` or ``"COM5"``.
             baudrate: Ignored by the device (USB CDC); kept for completeness.
+            trace: A function that is given all traffic as bytes.
 
         Returns:
             A connected transport.
@@ -141,7 +205,7 @@ class Transport:
             )
         except (serial.SerialException, OSError, ValueError) as exc:
             raise DeviceNotFound(f"cannot open {port_name}: {exc}") from exc
-        return cls(port, name=port_name)
+        return cls(port, name=port_name, trace=trace)
 
     # -- lifecycle --------------------------------------------------------
 
@@ -175,7 +239,11 @@ class Transport:
     # -- exchanges --------------------------------------------------------
 
     def request(
-        self, frame: bytes, *, expect: int, timeout: float = DEFAULT_TIMEOUT
+        self,
+        frame: bytes,
+        *,
+        expect: int,
+        timeout: float = DEFAULT_TIMEOUT,
     ) -> Response:
         """Send a frame and return the device's response to it.
 
@@ -228,7 +296,8 @@ class Transport:
         """
         with self._lock:
             self._write(frame)
-            header = self._await_response(expect, timeout)
+            # The raw bytes follow the header at once: take no text after it.
+            header = self._await_response(expect, timeout, text_after=False)
             if not header.ok or len(header.payload) < _BULK_SIZE_BYTES:
                 return header, b""
             size = int.from_bytes(header.payload[:_BULK_SIZE_BYTES], "little")
@@ -263,7 +332,7 @@ class Transport:
             self._write(header)
             view = memoryview(data)
             for start in range(0, len(view), _WRITE_CHUNK):
-                self._write(bytes(view[start : start + _WRITE_CHUNK]), log=False)
+                self._write(bytes(view[start : start + _WRITE_CHUNK]), raw=True)
             _log.debug("-> %d raw bytes", len(data))
             return self._await_response(expect, timeout)
 
@@ -279,12 +348,33 @@ class Transport:
             raise DeviceDisconnected(f"{self.name} is closed")
         return self._port
 
-    def _write(self, data: bytes, *, log: bool = True) -> None:
-        port = self._require_port()
-        if log:
-            _log.debug("-> %s", _hex(data))
+    def _trace(self, kind: str, data: bytes) -> None:
+        hook = self.trace
+        if hook is None or not data:
+            return
         try:
-            port.write(data)
+            hook(kind, bytes(data))
+        except Exception:
+            _log.exception("the trace function failed (%s, %d bytes)", kind, len(data))
+
+    def _dropped(self, data: bytes) -> None:
+        self._trace("drop", data)
+
+    def _write(self, data: bytes, *, raw: bool = False) -> None:
+        port = self._require_port()
+        if not raw:
+            _log.debug("-> %s", _hex(data))
+        self._trace("tx-raw" if raw else "tx", data)
+        try:
+            view = memoryview(data)
+            while len(view):
+                # A port may take only part of the bytes (pyserial takes all).
+                taken = port.write(bytes(view) if len(view) < len(data) else data)
+                if taken is None:
+                    break
+                if taken <= 0:
+                    raise OSError("the port took no bytes")
+                view = view[taken:]
         except serial.SerialTimeoutException as exc:
             raise DeviceTimeout(f"write to {self.name} timed out") from exc
         except (serial.SerialException, OSError) as exc:
@@ -303,7 +393,13 @@ class Transport:
         self.close()
         raise DeviceDisconnected(f"connection to {self.name} lost: {exc}") from exc
 
-    def _await_response(self, expect: int, timeout: float) -> Response:
+    def _text(self, item: DiagnosticLine) -> None:
+        _device_log.info("%s", item.text)
+        self._trace("text", item.raw)
+
+    def _await_response(
+        self, expect: int, timeout: float, *, text_after: bool = True
+    ) -> Response:
         deadline = time.monotonic() + timeout
         while True:
             item = self._reader.next()
@@ -314,7 +410,12 @@ class Transport:
                     item.opcode,
                     _hex(item.payload),
                 )
+                self._trace("rx", item.frame)
                 if item.opcode == expect:
+                    # Text that came in with the response belongs before the
+                    # next request, in the log and in a trace.
+                    while text_after and (line := self._reader.next_text()):
+                        self._text(line)
                     return item
                 _log.warning(
                     "skipping stale response for 0x%02x (waiting for 0x%02x)",
@@ -323,7 +424,7 @@ class Transport:
                 )
                 continue
             if isinstance(item, DiagnosticLine):
-                _device_log.info("%s", item.text)
+                self._text(item)
                 continue
             if time.monotonic() >= deadline:
                 dropped = self._discard_input()
@@ -336,12 +437,14 @@ class Transport:
 
     def _read_raw(self, size: int, idle_timeout: float) -> bytes:
         chunks = [self._reader.take_raw(size)]
+        self._trace("rx-raw", chunks[0])
         received = len(chunks[0])
         last_progress = time.monotonic()
         while received < size:
             data = self._read_some()
             if data:
                 chunk = data[: size - received]
+                self._trace("rx-raw", chunk)
                 chunks.append(chunk)
                 received += len(chunk)
                 if len(chunk) < len(data):  # pragma: no cover - device never does this
@@ -357,12 +460,29 @@ class Transport:
         return b"".join(chunks)
 
     def _discard_input(self) -> int:
-        dropped = self._reader.clear()
+        held = self._drain()
+        self._trace("drop", held)
+        return len(held)
+
+    def _drain(self) -> bytes:
+        """Take all bytes received so far off the reader and the port."""
+        held = self._reader.take_raw(len(self._reader))
         port = self._port
         if port is not None:
             try:
-                dropped += port.in_waiting
+                # Read rather than reset, so that a trace shows the bytes.
+                deadline = time.monotonic() + _DRAIN_TIME
+                while (waiting := port.in_waiting) > 0:
+                    read = port.read(waiting)
+                    held += read
+                    if not read or time.monotonic() >= deadline:
+                        break
+                unseen = port.in_waiting
+                if unseen > 0:  # a port that never runs empty
+                    _log.warning(
+                        "%d more byte(s) from %s discarded unread", unseen, self.name
+                    )
                 port.reset_input_buffer()
             except (serial.SerialException, OSError) as exc:
                 self._lost(exc)
-        return dropped
+        return held

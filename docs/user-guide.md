@@ -53,6 +53,33 @@ dev.capabilities            # Capability flags
 dev.supports(Capability.IO_EXT)
 ```
 
+Connecting to a port sends three read commands: for the controller
+information (again, if the controller does not answer the first time) and,
+where the firmware has them, for the version record and the health record.
+`cache_patterns=True` adds the reads of the file names. Nothing else is sent.
+
+### A port object of your own
+
+`Device.open` opens a serial port by name. To talk through something else (a
+link to another simulated controller, a wrapper that records), wrap your port
+object in a `Transport` and hand that to `Device`:
+
+```python
+from arena_interface import Device
+from arena_interface.transport import Transport
+
+link = Transport(my_port, name="simulated")
+dev = Device(link, all_off_on_close=False)
+```
+
+The object needs what
+[`SerialPortLike`](api.md#arena_interface.transport.SerialPortLike) lists:
+`timeout`, `in_waiting`, `read`, `write`, `reset_input_buffer` and `close`.
+`read` must return after at most `timeout` seconds, bytes must come in the
+order they were sent, and a failed link must raise `OSError`. The transport
+closes the object when the device is closed. `reconnect()` opens a serial
+port by its name, so it does not work with such a device: make a new one.
+
 ### Closing
 
 Close with a `with` block or `dev.close()`. Closing sends ALL_OFF first so
@@ -747,6 +774,27 @@ import logging
 logging.basicConfig(level=logging.WARNING)
 logging.getLogger("arena_interface.transport").setLevel(logging.DEBUG)
 ```
+
+For a record of the traffic as bytes, give a function to `Device.open` (or to
+`Transport`). It is called with every request, every reply, every text line
+of a debug build and every byte that was thrown away:
+
+```python
+import json, time
+
+def trace(kind: str, data: bytes) -> None:      # kind: "tx", "rx", "text", ...
+    log.write(json.dumps({"t": time.time(), "kind": kind, "hex": data.hex()}) + "\n")
+
+dev = Device.open(trace=trace)
+```
+
+The kinds are listed under
+[`TraceHook`](api.md#arena_interface.transport.TraceHook). The function runs
+inside the exchange: do not call the device from it, and keep it short,
+because the time it takes delays the command (a display paced by the
+computer writes about 8 kB per frame). Text that a debug build prints between
+two commands is reported with the next command. Ports that are only probed
+during auto-detection are not reported.
 
 ## Testing your own code
 

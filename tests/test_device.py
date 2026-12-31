@@ -97,6 +97,81 @@ def test_close_after_unplug_does_not_raise(dev: Device, ctrl: FakeController) ->
     assert not dev.is_open
 
 
+class _OwnPort:
+    """A port object of the caller: not a FakePort, not a serial port."""
+
+    def __init__(self, ctrl: FakeController) -> None:
+        self._inner = FakePort(ctrl)
+        self.closed = False
+
+    @property
+    def timeout(self) -> float | None:
+        return self._inner.timeout
+
+    @timeout.setter
+    def timeout(self, value: float | None) -> None:
+        self._inner.timeout = value
+
+    @property
+    def in_waiting(self) -> int:
+        return self._inner.in_waiting
+
+    def read(self, size: int = 1) -> bytes:
+        return self._inner.read(size)
+
+    def write(self, data: bytes, /) -> int:
+        return self._inner.write(data)
+
+    def reset_input_buffer(self) -> None:
+        self._inner.reset_input_buffer()
+
+    def close(self) -> None:
+        self.closed = True
+        self._inner.close()
+
+
+def _sent(events: list[tuple[str, bytes]]) -> list[int]:
+    """Opcodes of the requests in a trace."""
+    return [data[1] for kind, data in events if kind == "tx"]
+
+
+def test_device_on_a_port_object_of_the_caller(ctrl: FakeController) -> None:
+    events: list[tuple[str, bytes]] = []
+    port = _OwnPort(ctrl)
+    link = Transport(port, name="sim", trace=lambda k, d: events.append((k, d)))
+    with Device(link, all_off_on_close=False) as dev:
+        assert dev.port_name == "sim"
+        assert dev.arena_shape == (2, 10)
+        # Opening only reads: controller info, version record, health record.
+        assert _sent(events) == [0xC2, 0xCB, 0xCA]
+        dev.all_on()
+        assert dev.frame_position.frame_count == 0
+    assert _sent(events) == [0xC2, 0xCB, 0xCA, 0xFF, 0x72]  # nothing at close
+    assert ctrl.state is ArenaState.ALL_ON
+    assert port.closed
+    # Every request and every reply, in order, as whole frames.
+    assert [kind for kind, _ in events] == ["tx", "rx"] * 5
+    assert all(d[0] == len(d) - 1 for _, d in events)
+
+
+def test_open_with_trace_and_default_close(ctrl: FakeController) -> None:
+    events: list[tuple[str, bytes]] = []
+    with Device.open(simulate=ctrl, trace=lambda k, d: events.append((k, d))):
+        pass
+    assert _sent(events) == [0xC2, 0xCB, 0xCA, 0x00]  # ALL_OFF unless switched off
+
+
+def test_trace_is_kept_over_a_reconnect(ctrl: FakeController) -> None:
+    events: list[tuple[str, bytes]] = []
+    with Device.open(
+        simulate=ctrl, all_off_on_close=False, trace=lambda k, d: events.append((k, d))
+    ) as dev:
+        dev.reset()
+        events.clear()
+        dev.reconnect()
+        assert _sent(events)[:3] == [0xC2, 0xCB, 0xCA]
+
+
 def test_old_firmware_without_build_info() -> None:
     ctrl = FakeController(capabilities=Capability.G6_MODE)
     with Device.open(simulate=ctrl) as dev:

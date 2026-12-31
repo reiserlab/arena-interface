@@ -1,8 +1,8 @@
 # API reference
 
-Everything below is importable from the package itself, e.g.
-`from arena_interface import Device, Pattern, TrialMode`. The modules are
-listed here only to group the reference by topic.
+Everything below, except the [transport](#transport), is importable from the
+package itself, e.g. `from arena_interface import Device, Pattern, TrialMode`.
+The modules are listed here only to group the reference by topic.
 
 ## Connecting and controlling
 
@@ -142,6 +142,24 @@ listed here only to group the reference by topic.
         - PanelTailFlag
         - PdState
         - ErrorCode
+
+## Transport
+
+The layer under `Device`: one request and its reply at a time, as bytes.
+Import these from their modules, e.g.
+`from arena_interface.transport import Transport`.
+
+::: arena_interface.transport
+    options:
+      members:
+        - Transport
+        - SerialPortLike
+        - TraceHook
+
+::: arena_interface.framing
+    options:
+      members:
+        - Response
 
 ## Exceptions
 

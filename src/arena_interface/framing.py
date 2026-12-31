@@ -22,7 +22,8 @@ Device output:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 __all__ = [
     "DIAGNOSTIC_SENTINEL",
@@ -136,6 +137,11 @@ class Response:
         """The payload decoded as an ASCII message (invalid bytes replaced)."""
         return self.payload.decode("ascii", errors="replace")
 
+    @property
+    def frame(self) -> bytes:
+        """The bytes of the response: ``[length, status, echo, payload...]``."""
+        return bytes([len(self.payload) + 2, self.status, self.opcode]) + self.payload
+
 
 @dataclass(frozen=True)
 class DiagnosticLine:
@@ -143,9 +149,18 @@ class DiagnosticLine:
 
     Attributes:
         text: The line without the sentinel byte and trailing newline.
+        raw: The line as it was on the wire, sentinel and newline included
+            (not compared: two lines with the same text are equal).
     """
 
     text: str
+    raw: bytes = field(default=b"", compare=False, repr=False)
+
+    @classmethod
+    def from_raw(cls, raw: bytes) -> DiagnosticLine:
+        """Make a line from its bytes, ``0xFF ... newline``."""
+        text = raw[1:-1].decode("ascii", errors="replace")
+        return cls(text.rstrip("\r"), bytes(raw))
 
 
 class FrameReader:
@@ -167,9 +182,15 @@ class FrameReader:
         Response(status=0, opcode=23, payload=b',\x01')
     """
 
-    def __init__(self) -> None:
-        """Create an empty reader."""
+    def __init__(self, on_drop: Callable[[bytes], None] | None = None) -> None:
+        """Create an empty reader.
+
+        Args:
+            on_drop: Called with the bytes the reader drops because they
+                cannot start a valid frame.
+        """
         self._buf = bytearray()
+        self._on_drop = on_drop
         #: Number of bytes dropped while resynchronising.
         self.discarded = 0
 
@@ -189,9 +210,9 @@ class FrameReader:
                 end = self._buf.find(b"\n")
                 if end < 0:
                     return None
-                line = bytes(self._buf[1:end]).decode("ascii", errors="replace")
+                raw = bytes(self._buf[: end + 1])
                 del self._buf[: end + 1]
-                return DiagnosticLine(line.rstrip("\r"))
+                return DiagnosticLine.from_raw(raw)
             if first > MAX_RESPONSE_LENGTH:
                 self._drop(1, f"invalid length byte 0x{first:02x}")
                 continue
@@ -205,6 +226,20 @@ class FrameReader:
             del self._buf[:total]
             return Response(status=frame[1], opcode=frame[2], payload=frame[3:])
         return None
+
+    def next_text(self) -> DiagnosticLine | None:
+        """Return the next item only if it is a complete text line.
+
+        For text the device sent right after a response: it can be taken
+        without touching bytes that may be the raw part of a bulk transfer.
+        """
+        if not self._buf or self._buf[0] != DIAGNOSTIC_SENTINEL:
+            return None
+        if self._buf.find(b"\n") < 0:
+            return None
+        item = self.next()
+        assert isinstance(item, DiagnosticLine)
+        return item
 
     def take_raw(self, max_bytes: int) -> bytes:
         """Remove and return up to ``max_bytes`` buffered bytes, unparsed."""
@@ -220,5 +255,7 @@ class FrameReader:
 
     def _drop(self, n: int, reason: str) -> None:
         _log.warning("dropping %d byte(s) from device: %s", n, reason)
+        if self._on_drop is not None:
+            self._on_drop(bytes(self._buf[:n]))
         del self._buf[:n]
         self.discarded += n

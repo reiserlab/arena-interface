@@ -129,3 +129,31 @@ def test_reader_take_raw_and_clear() -> None:
     r.feed(b"xyz")
     assert r.clear() == 3
     assert len(r) == 0
+
+
+def test_response_frame_is_the_bytes_on_the_wire() -> None:
+    r = FrameReader()
+    wire = bytes([0x04, 0x01, 0x17, 0x2C, 0x01])
+    r.feed(wire)
+    reply = r.next()
+    assert isinstance(reply, Response)
+    assert reply.frame == wire
+    assert Response(status=0, opcode=0x30, payload=b"").frame == b"\x02\x00\x30"
+
+
+def test_diagnostic_line_keeps_its_bytes() -> None:
+    r = FrameReader()
+    r.feed(b"\xff[1] hi\r\n")
+    line = r.next()
+    assert isinstance(line, DiagnosticLine)
+    assert line.raw == b"\xff[1] hi\r\n"
+    assert line == DiagnosticLine("[1] hi")  # the bytes are not compared
+
+
+def test_reader_reports_the_bytes_it_drops() -> None:
+    dropped: list[bytes] = []
+    r = FrameReader(on_drop=dropped.append)
+    r.feed(b"\xfe\x01\x00" + bytes([0x02, 0x00, 0x30]))
+    assert r.next() == Response(status=0, opcode=0x30, payload=b"")
+    assert dropped == [b"\xfe", b"\x01\x00"]  # bad length byte, then a runt
+    assert r.discarded == 3
