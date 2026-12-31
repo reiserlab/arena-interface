@@ -7,7 +7,9 @@ from arena_interface.framing import (
     DiagnosticLine,
     FrameReader,
     Response,
+    check_request,
     encode_binary,
+    encode_request,
     encode_stream,
 )
 
@@ -57,6 +59,58 @@ def test_encode_stream_header() -> None:
     frame = encode_stream(payload)
     assert frame[:3] == bytes([0x32, 0x28, 0x04])
     assert frame[3:] == payload
+
+
+def test_encode_request_chooses_the_framing() -> None:
+    assert encode_request(0x17) == encode_binary(0x17)
+    assert encode_request(0x16, bytes([5, 0])) == bytes([0x03, 0x16, 5, 0])
+    assert encode_request(0x32, b"FR\0\0") == encode_stream(b"FR\0\0")
+    # Opcode first, no length: the rename and the two upload headers.
+    assert encode_request(0x83, bytes([1, 0, 1, 97])) == bytes([0x83, 1, 0, 1, 97])
+    assert encode_request(0x85, bytes(10)) == bytes([0x85]) + bytes(10)
+    assert encode_request(0xE0, bytes(8)) == bytes([0xE0]) + bytes(8)
+    with pytest.raises(ValueError):
+        encode_request(0x100)
+
+
+@pytest.mark.parametrize(
+    ("opcode", "body"),
+    [
+        (0x17, bytes(49)),
+        (0x32, b""),
+        (0x32, bytes(0x10000)),
+        # A rename that is cut would take the next command as its name; one
+        # with bytes behind the name would have them read as a command.
+        (0x83, b""),
+        (0x83, bytes([1, 0, 0])),
+        (0x83, bytes([1, 0, 3, 97, 98])),
+        (0x83, bytes([1, 0, 1, 97, 0x01, 0xFF])),
+        (0x83, bytes([1, 0, 64]) + b"a" * 64),
+        # The header of an upload has one size.
+        (0x85, bytes(9)),
+        (0x85, bytes(11)),
+        (0xE0, b""),
+        (0xE0, bytes(9)),
+    ],
+)
+def test_a_request_that_is_not_whole_is_not_encoded(opcode: int, body: bytes) -> None:
+    with pytest.raises(ValueError):
+        check_request(opcode, body)
+    with pytest.raises(ValueError):
+        encode_request(opcode, body)
+
+
+def test_check_request_passes_what_is_encoded() -> None:
+    for opcode, body in (
+        (0x17, b""),
+        (0x17, bytes(48)),
+        (0x32, bytes(0xFFFF)),
+        (0x83, bytes([0, 0, 63]) + b"a" * 63),
+        (0x85, bytes(10)),
+        (0xE0, bytes(8)),
+    ):
+        check_request(opcode, body)
+        assert encode_request(opcode, body).endswith(body)
 
 
 @pytest.mark.parametrize("size", [0, 0x10000])

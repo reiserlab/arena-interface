@@ -200,6 +200,8 @@ Import these from their modules, e.g.
 ::: arena_interface.framing
     options:
       members:
+        - encode_request
+        - check_request
         - Response
         - DiagnosticLine
         - FrameReader

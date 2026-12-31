@@ -664,9 +664,7 @@ def test_unsupported_command_is_not_sent() -> None:
 
 def test_feature_bits_gate_commands() -> None:
     ctrl = FakeController(features=Feature.PANEL_INVENTORY | Feature.RANGE)
-    request = m.Request(
-        m.Opcode.GET_CONTROLLER_INFO, b"\x01\xc2", requires=Feature.PANEL_RAW
-    )
+    request = m.Request(m.Opcode.GET_CONTROLLER_INFO, requires=Feature.PANEL_RAW)
     with Device.open(simulate=ctrl) as dev:
         assert dev.features == Feature.PANEL_INVENTORY | Feature.RANGE
         assert dev.supports(Feature.RANGE)

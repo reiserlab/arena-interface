@@ -2128,7 +2128,16 @@ def test_opcode_requires_covers_the_simulated_gates() -> None:
 @pytest.mark.parametrize("name", _builders())
 def test_a_built_request_begins_with_its_own_opcode(name: str) -> None:
     request = _plain(name)
-    assert m._request_opcode(request) == request.opcode
+    opcode, body = int(request.opcode), request.body
+    # The envelope, written out here a second time.
+    if opcode == 0x32:
+        frame = bytes([0x32]) + len(body).to_bytes(2, "little") + body
+    elif opcode in (0x83, 0x85, 0xE0):
+        frame = bytes([opcode]) + body
+    else:
+        frame = bytes([len(body) + 1, opcode]) + body
+        assert m._whole_frame_opcode(frame) == opcode
+    assert request.frame == frame
     everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
     assert m.lacking(request, everything, _firmware(9, 0xFF)) is None
 
@@ -2173,8 +2182,8 @@ def test_lacking_checks_a_request_made_by_hand_by_its_opcode() -> None:
         + bytes([4])
         + int(Feature.MODES).to_bytes(4, "little")
     )
-    by_hand = m.Request(Opcode.GET_OPERATING_MODE, bytes([0x01, 0x1E]))
-    assert by_hand.requires is None
+    by_hand = m.Request(Opcode.GET_OPERATING_MODE)
+    assert by_hand.requires is None and by_hand.frame == bytes([0x01, 0x1E])
     assert m.lacking(by_hand, old) is Feature.MODES and m.lacking(by_hand, new) is None
     assert m.lacking(bytes([0x01, 0x1E]), old) is Feature.MODES
     assert m.lacking(bytes([0x01, 0x1E]), new) is None
@@ -2209,7 +2218,7 @@ def test_lacking_knows_three_commands_that_have_no_function() -> None:
     assert m.lacking(bytes([0x02, 0xDB, 0]), old) is Feature.LED_SCAN
     assert m.lacking(bytes([0x01, 0xDA]), scan) is None
     assert m.lacking(bytes([0x03, 0xD7, 1, 0]), scan) is Feature.PANEL_RAW
-    by_hand = m.Request(0xDA, bytes([0x01, 0xDA]))  # type: ignore[arg-type]
+    by_hand = m.Request(0xDA)  # type: ignore[arg-type]
     assert m.lacking(by_hand, old) is Feature.LED_SCAN
 
 
@@ -2220,77 +2229,130 @@ def test_lacking_does_not_pass_an_opcode_it_does_not_know(opcode: int) -> None:
     with pytest.raises(ValueError, match="not a command this library knows"):
         m.lacking(bytes([0x01, opcode]), everything)
     with pytest.raises(ValueError, match="not a command this library knows"):
-        m.lacking(m.Request(opcode, bytes([0x01, opcode])), everything)  # type: ignore[arg-type]
+        m.lacking(m.Request(opcode), everything)  # type: ignore[arg-type]
 
 
-def test_lacking_refuses_a_request_whose_bytes_are_another_command() -> None:
-    """A strict link sends the bytes: the check must be of the same command."""
-    old = _info(bytes([1, int(Capability.G6_MODE)]))
-    wrong = m.Request(Opcode.GET_REFRESH_RATE, bytes([0x01, 0x1E]))
-    with pytest.raises(ValueError, match="its bytes are command 0x1e"):
-        m.lacking(wrong, old)
+def test_a_request_holds_its_opcode_and_arguments_not_the_envelope() -> None:
+    """The envelope is made from the two, in ``framing.encode_request``."""
+    rate = m.Request(Opcode.SET_REFRESH_RATE, body=bytearray([5, 0]))
+    assert rate.body == bytes([5, 0]) and isinstance(rate.body, bytes)
+    assert rate.frame == bytes([0x03, 0x16, 5, 0])
+    stream = m.Request(Opcode.STREAM_FRAME, body=b"FR\0\0")
+    assert stream.frame == bytes([0x32, 4, 0]) + b"FR\0\0"
+    rename = m.Request(Opcode.SET_PATTERN_FILENAME, body=bytes([1, 0, 2, 97, 98]))
+    assert rename.frame == bytes([0x83, 1, 0, 2, 97, 98])
+    assert m.get_refresh_rate() == m.Request(Opcode.GET_REFRESH_RATE)
 
 
-_REFRESH = int(Opcode.GET_REFRESH_RATE)
+def test_a_frame_is_not_taken_for_the_arguments() -> None:
+    """The second value of a request used to be the whole frame.
+
+    Taken as the arguments it would be sent behind a second length and
+    opcode: ``02 c3 00`` (diagnostics off) as ``04 c3 02 c3 00``, which a
+    controller reads as diagnostics on.
+    """
+    with pytest.raises(TypeError):
+        m.Request(Opcode.SET_DIAG_OUTPUT, bytes.fromhex("02 c3 00"))  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        m.Request(Opcode.GET_REFRESH_RATE, b"")  # type: ignore[misc]
+
+
+def test_a_request_keeps_the_bytes_it_was_made_with() -> None:
+    data = bytearray(b"ab")
+    header = bytes([1, 0]) + (2).to_bytes(8, "little")
+    upload = m.Request(
+        Opcode.SET_PATTERN_FILE, body=header, exchange=m.Exchange.BULK_WRITE, data=data
+    )
+    data += b"\x01\xff"  # an all-on, were it sent behind the file
+    assert upload.data == b"ab"
+    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
+    assert m.lacking(upload, everything) is None
+
+
+@pytest.mark.parametrize(
+    ("opcode", "body"),
+    [
+        (Opcode.GET_REFRESH_RATE, bytes(49)),  # more than a length byte counts
+        (Opcode.STREAM_FRAME, b""),
+        (Opcode.STREAM_FRAME, bytes(0x10000)),
+        # Opcode first: a rename whose name is shorter or longer than it says
+        # (the controller would take the next command as the rest of the
+        # name, or read the rest as a command: here an all-on).
+        (Opcode.SET_PATTERN_FILENAME, bytes([1, 0, 3, 97, 98])),
+        (Opcode.SET_PATTERN_FILENAME, bytes([1, 0, 1, 97, 1, 0xFF])),
+        (Opcode.SET_PATTERN_FILENAME, bytes([1, 0, 0])),
+        (Opcode.SET_PATTERN_FILENAME, b""),
+        # A name of 64 characters: the controller drops the rename unanswered.
+        (Opcode.SET_PATTERN_FILENAME, bytes([1, 0, 64]) + b"a" * 64),
+        # The header of an upload that is cut, or too long.
+        (Opcode.SET_FIRMWARE_FILE, bytes([8, 0, 0, 0])),
+        (Opcode.SET_FIRMWARE_FILE, b""),
+        (Opcode.SET_FIRMWARE_FILE, bytes(9)),
+        (Opcode.SET_PATTERN_FILE, bytes(8)),
+        (Opcode.SET_PATTERN_FILE, bytes(11)),
+    ],
+)
+def test_a_request_no_frame_can_carry_is_not_made(opcode: Opcode, body: bytes) -> None:
+    with pytest.raises(ValueError):
+        m.Request(opcode, body=body)
 
 
 @pytest.mark.parametrize(
     "request_",
     [
-        m.Request(Opcode.GET_REFRESH_RATE, b""),
-        m.Request(Opcode.GET_REFRESH_RATE, bytes([0x01])),  # cut
-        # A length of 0: the controller reads the all-on that follows.
-        m.Request(Opcode.ALL_OFF, bytes([0x00, 0x01, 0xFF])),
-        # Two commands: a read, then an all-on.
-        m.Request(Opcode.GET_REFRESH_RATE, bytes([0x01, _REFRESH, 0x01, 0xFF])),
-        m.Request(Opcode.GET_REFRESH_RATE, bytes([0x02, _REFRESH])),  # too short
-        m.Request(Opcode.STREAM_FRAME, bytes([0x32, 4, 0, 1, 2, 3])),
-        # Opcode first: a rename whose name is shorter or longer than it says.
-        m.Request(Opcode.SET_PATTERN_FILENAME, bytes([0x83, 1, 0, 3, 97, 98])),
-        m.Request(Opcode.SET_PATTERN_FILENAME, bytes([0x83, 1, 0, 1, 97, 1, 0xFF])),
-        m.Request(Opcode.SET_PATTERN_FILENAME, bytes([0x83, 1, 0, 0])),
         # An upload header that is not followed by the data it names.
         m.Request(
             Opcode.SET_PATTERN_FILE,
-            bytes([0x85, 1, 0, 9, 0, 0, 0, 0, 0, 0, 0]),
+            body=bytes([1, 0, 9, 0, 0, 0, 0, 0, 0, 0]),
             exchange=m.Exchange.BULK_WRITE,
             data=bytes(8),
         ),
         m.Request(
             Opcode.SET_PATTERN_FILE,
-            bytes([0x85, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0]),
+            body=bytes([1, 0, 8, 0, 0, 0, 0, 0, 0, 0]),
             data=bytes(8),  # carried as a command: the data would not be sent
         ),
-        m.Request(Opcode.SET_FIRMWARE_FILE, bytes([0xE0, 8, 0, 0, 0])),
         # The request of a download carried as a command, and the other way.
-        m.Request(Opcode.GET_SD_ARCHIVE, bytes([0x01, 0x8A])),
+        m.Request(Opcode.GET_SD_ARCHIVE),
+        m.Request(Opcode.GET_REFRESH_RATE, exchange=m.Exchange.BULK_READ),
         m.Request(
-            Opcode.GET_REFRESH_RATE,
-            bytes([0x01, _REFRESH]),
+            Opcode.SET_PATTERN_FILENAME,
+            body=bytes([1, 0, 1, 97]),
             exchange=m.Exchange.BULK_READ,
         ),
-        m.Request(Opcode.ALL_OFF, bytes([0xFF, 0x01, 0xFF])),  # 0xFF first
-        # Behind a length byte the controller does not know these three.
-        m.Request(Opcode.STREAM_FRAME, bytes([0x01, 0x32])),
-        m.Request(Opcode.SET_PATTERN_FILE, bytes([0x01, 0x85])),
-        m.Request(Opcode.SET_FIRMWARE_FILE, bytes([0x01, 0xE0])),
-        # A name of 64 characters: the controller drops the rename unanswered.
-        m.Request(Opcode.SET_PATTERN_FILENAME, bytes([0x83, 1, 0, 64]) + b"a" * 64),
         # An upload of nothing.
         m.Request(
-            Opcode.SET_FIRMWARE_FILE,
-            bytes([0xE0]) + bytes(8),
-            exchange=m.Exchange.BULK_WRITE,
+            Opcode.SET_FIRMWARE_FILE, body=bytes(8), exchange=m.Exchange.BULK_WRITE
         ),
     ],
 )
-def test_lacking_refuses_bytes_that_are_not_one_whole_request(
+def test_lacking_refuses_a_request_that_is_not_carried_as_its_command_is(
     request_: m.Request,
 ) -> None:
     """A program with its own link has no other check of a request by hand."""
     everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
     with pytest.raises(ValueError):
         m.lacking(request_, everything, _firmware(9, 0xFF))
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        b"",
+        bytes([0x01]),  # cut
+        # A length of 0: the controller reads the all-on that follows.
+        bytes([0x00, 0x01, 0xFF]),
+        # Two commands: a read, then an all-on.
+        bytes([0x01, 0x17, 0x01, 0xFF]),
+        bytes([0x02, 0x17]),  # too short
+        bytes([0x32, 4, 0, 1, 2, 3]),
+        bytes([0xFF, 0x01, 0xFF]),  # 0xFF first
+    ],
+)
+def test_lacking_refuses_bytes_that_are_not_one_whole_request(frame: bytes) -> None:
+    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
+    with pytest.raises(ValueError):
+        m.lacking(frame, everything, _firmware(9, 0xFF))
 
 
 @pytest.mark.parametrize("opcode", [0x32, 0x85, 0xE0])
@@ -2309,8 +2371,9 @@ def test_lacking_takes_a_rename_in_both_framings() -> None:
     assert longest.frame[3] == 63 and m.lacking(longest, everything) is None
     behind_a_length = bytes([0x06, 0x83, 1, 0, 2, 97, 98])
     assert m.lacking(behind_a_length, everything) is None
-    by_hand = m.Request(Opcode.SET_PATTERN_FILENAME, behind_a_length)
+    by_hand = m.Request(Opcode.SET_PATTERN_FILENAME, body=behind_a_length[2:])
     assert m.lacking(by_hand, everything) is None
+    assert by_hand.frame == behind_a_length[1:]  # sent with the opcode first
 
 
 def test_lacking_takes_a_download_as_a_request_only() -> None:

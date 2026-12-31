@@ -16,7 +16,7 @@ from __future__ import annotations
 import datetime
 import struct
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from enum import Enum, IntEnum
 from types import MappingProxyType
 from typing import TypeVar
@@ -26,8 +26,8 @@ from .framing import (
     MAX_BINARY_LENGTH,
     STREAM_FRAME_OPCODE,
     Response,
-    encode_binary,
-    encode_stream,
+    check_request,
+    encode_request,
 )
 from .protocol import (
     ANALOG_DEADBAND_MAX_MV,
@@ -132,24 +132,47 @@ Requirement = Capability | FirmwareFlag | Feature | FirmwareRecord
 
 @dataclass(frozen=True)
 class Request:
-    """A command ready to send.
+    """A command ready to send: its opcode and its arguments.
+
+    The envelope that carries it on the wire is not part of a request:
+    ``frame`` asks [`framing`][arena_interface.framing] for it. Everything
+    but the opcode is given by name (``Request(opcode, body=...)``): the
+    second value used to be the whole frame.
 
     Attributes:
-        opcode: Opcode the reply echoes.
-        frame: Bytes to write (for bulk writes: the header only).
+        opcode: The command, which the reply echoes.
+        body: The command's arguments (for a stream frame: the payload; for
+            a bulk write: the fields of the header).
         timeout: Seconds to wait for the reply.
         exchange: How the request is carried out.
-        data: Raw payload sent after ``frame`` for bulk writes.
+        data: Raw payload sent after the header of a bulk write.
         requires: Capability, firmware flag, feature or version of the
             firmware version record the device must report.
+
+    Raises:
+        ValueError: If the arguments are not ones the command's framing
+            carries as one whole request (see
+            [`check_request`][arena_interface.framing.check_request]).
     """
 
     opcode: Opcode
-    frame: bytes
+    _: KW_ONLY
+    body: bytes = b""
     timeout: float = DEFAULT_TIMEOUT
     exchange: Exchange = Exchange.COMMAND
     data: bytes = field(default=b"", repr=False)
     requires: Requirement | None = None
+
+    def __post_init__(self) -> None:
+        """Keep the bytes as given now; refuse what no frame can carry."""
+        object.__setattr__(self, "body", bytes(self.body))
+        object.__setattr__(self, "data", bytes(self.data))
+        check_request(self.opcode, self.body)
+
+    @property
+    def frame(self) -> bytes:
+        """The bytes to write (for a bulk write: the header only)."""
+        return encode_request(self.opcode, self.body)
 
 
 #: What the PWM commands need. Both bits: firmware older than the brightness
@@ -230,49 +253,32 @@ function for (0xD7, 0xDA, 0xDB) are here by number.
 """
 
 
-def _request_opcode(request: Request) -> int:
-    """The opcode a controller reads from a request's bytes.
+def _check_whole(request: Request) -> None:
+    """Check that a request is carried out the way its command is.
 
-    The bytes must be one whole request of the kind ``exchange`` says: a
-    command or a stream frame, the request of a download, or one of the
-    three whose opcode comes first (a rename, the header of an upload).
+    The arguments are ones a frame carries (a request cannot be made
+    otherwise). What is left: ``exchange`` must be the one the command
+    has, and the header of an upload must name the size of its data.
 
     Raises:
-        ValueError: If they are not.
+        ValueError: If it is not.
     """
-    frame, exchange = request.frame, request.exchange
-    first = frame[0] if frame else None
-    if first == Opcode.SET_PATTERN_FILENAME:
-        whole = (
-            len(frame) >= 5
-            and 1 <= frame[3] <= MAX_PATTERN_NAME
-            and len(frame) == 4 + frame[3]
-            and exchange is Exchange.COMMAND
-        )
-    elif first in (Opcode.SET_PATTERN_FILE, Opcode.SET_FIRMWARE_FILE):
-        sizes = 11 if first == Opcode.SET_PATTERN_FILE else 9
-        whole = (
-            len(frame) == sizes
-            and exchange is Exchange.BULK_WRITE
+    opcode, exchange = request.opcode, request.exchange
+    if opcode in (Opcode.SET_PATTERN_FILE, Opcode.SET_FIRMWARE_FILE):
+        if not (
+            exchange is Exchange.BULK_WRITE
             # The controller reads the low four bytes of the size.
             and 0 < len(request.data) < 2**32
-            and int.from_bytes(frame[-8:], "little") == len(request.data)
-        )
-    else:
-        opcode = _whole_frame_opcode(frame)
-        download = opcode in (Opcode.GET_PATTERN_FILE, Opcode.GET_SD_ARCHIVE)
-        if exchange is not (Exchange.BULK_READ if download else Exchange.COMMAND):
+            and int.from_bytes(request.body[-8:], "little") == len(request.data)
+        ):
             raise ValueError(
-                f"command 0x{opcode:02x} is not carried as a {exchange.value}"
+                f"the header of upload 0x{opcode:02x} is not followed by the "
+                "data whose size it names"
             )
-        return opcode
-    if not whole:
-        raise ValueError(
-            f"the bytes begin 0x{first:02x} (opcode first) and are not one "
-            "whole rename or upload header with its data"
-        )
-    assert first is not None
-    return first
+        return
+    download = opcode in (Opcode.GET_PATTERN_FILE, Opcode.GET_SD_ARCHIVE)
+    if exchange is not (Exchange.BULK_READ if download else Exchange.COMMAND):
+        raise ValueError(f"command 0x{opcode:02x} is not carried as a {exchange.value}")
 
 
 _OPCODES = frozenset(int(opcode) for opcode in Opcode)
@@ -352,11 +358,11 @@ def lacking(
         request's own), or None.
 
     Raises:
-        ValueError: If the bytes (given, or of the request) are not one
-            whole request, if they are another command than the request's
-            ``opcode`` says, or if the opcode is one this library does not
-            know (it cannot say what the command requires: do not send it
-            unchecked).
+        ValueError: If the bytes are not one whole request, if the request
+            is not carried out the way its command is (an upload without
+            its data, a download carried as a command), or if the opcode is
+            one this library does not know (it cannot say what the command
+            requires: do not send it unchecked).
 
     Example:
         >>> info = decode_controller_info(bytes([1, 0xE3]))  # no feature list
@@ -368,12 +374,7 @@ def lacking(
     if isinstance(request, Request):
         opcode: int = request.opcode
         own = request.requires
-        sent = _request_opcode(request)
-        if sent != opcode:
-            raise ValueError(
-                f"the request says opcode 0x{opcode:02x}, its bytes are "
-                f"command 0x{sent:02x}"
-            )
+        _check_whole(request)
     else:
         opcode, own = raw_request_opcode(bytes(request)), None
     by_opcode = OPCODE_REQUIRES.get(opcode)
@@ -481,9 +482,7 @@ def _cmd(
     timeout: float = DEFAULT_TIMEOUT,
     requires: Requirement | None = None,
 ) -> Request:
-    return Request(
-        opcode, encode_binary(opcode, params), timeout=timeout, requires=requires
-    )
+    return Request(opcode, body=params, timeout=timeout, requires=requires)
 
 
 def _enum(cls: type[IntEnum], value: int, name: str) -> IntEnum:
@@ -613,7 +612,7 @@ def stream_frame(payload: bytes) -> Request:
     byte of every panel block is a brightness range, which only firmware with
     the RANGE feature reads as one.
     """
-    return Request(Opcode.STREAM_FRAME, encode_stream(payload), requires=Feature.RANGE)
+    return Request(Opcode.STREAM_FRAME, body=payload, requires=Feature.RANGE)
 
 
 def display_psram_index(index: int, brightness_range: int) -> Request:
@@ -722,13 +721,8 @@ def set_pattern_filename(pattern_id: int, name: str) -> Request:
     framing so names up to 63 characters fit.
     """
     raw = _pattern_name(name)
-    frame = (
-        bytes([Opcode.SET_PATTERN_FILENAME])
-        + _u16(pattern_id, "pattern_id")
-        + bytes([len(raw)])
-        + raw
-    )
-    return Request(Opcode.SET_PATTERN_FILENAME, frame, timeout=SD_TIMEOUT)
+    body = _u16(pattern_id, "pattern_id") + bytes([len(raw)]) + raw
+    return Request(Opcode.SET_PATTERN_FILENAME, body=body, timeout=SD_TIMEOUT)
 
 
 def _pattern_name(name: str) -> bytes:
@@ -749,7 +743,7 @@ def get_pattern_file(pattern_id: int) -> Request:
     """Download a pattern file (GET_PATTERN_FILE); display must be off."""
     return Request(
         Opcode.GET_PATTERN_FILE,
-        encode_binary(Opcode.GET_PATTERN_FILE, _u16(pattern_id, "pattern_id", 1)),
+        body=_u16(pattern_id, "pattern_id", 1),
         timeout=SD_TIMEOUT,
         exchange=Exchange.BULK_READ,
     )
@@ -767,14 +761,9 @@ def set_pattern_file(pattern_id: int, data: bytes) -> Request:
     data = bytes(data)
     if not 0 < len(data) < 2**32:
         raise ValueError("pattern data must be 1 byte .. 4 GiB")
-    header = (
-        bytes([Opcode.SET_PATTERN_FILE])
-        + _u16(pattern_id, "pattern_id")
-        + _u64(len(data))
-    )
     return Request(
         Opcode.SET_PATTERN_FILE,
-        header,
+        body=_u16(pattern_id, "pattern_id") + _u64(len(data)),
         timeout=SD_TIMEOUT,
         exchange=Exchange.BULK_WRITE,
         data=data,
@@ -798,7 +787,6 @@ def get_sd_archive() -> Request:
     """Download the SD card contents as a ZIP (GET_SD_ARCHIVE); display must be off."""
     return Request(
         Opcode.GET_SD_ARCHIVE,
-        encode_binary(Opcode.GET_SD_ARCHIVE),
         timeout=SD_TIMEOUT,
         exchange=Exchange.BULK_READ,
     )
@@ -1398,7 +1386,7 @@ def set_firmware_file(data: bytes) -> Request:
         raise ValueError("firmware image must be 1 byte .. 4 GiB")
     return Request(
         Opcode.SET_FIRMWARE_FILE,
-        bytes([Opcode.SET_FIRMWARE_FILE]) + _u64(len(data)),
+        body=_u64(len(data)),
         timeout=SD_TIMEOUT,
         exchange=Exchange.BULK_WRITE,
         data=data,

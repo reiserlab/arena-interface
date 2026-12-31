@@ -125,6 +125,14 @@ Changes a caller of the upstream library will notice:
   the wording of two `ValueError` texts of `send_raw`: the module `arena_interface.strict`
   with `StrictLink`; the exceptions `LinkFault`, `NotSent` and `LinkTimeout` (a
   `LinkTimeout` is also a `DeviceTimeout`); `messages.raw_request_opcode`.
+- On the branch `frame-v2` (local): a `messages.Request` holds its opcode and its
+  arguments (`body`), not the frame. `Request(opcode, frame_bytes)` raises `TypeError`:
+  everything but the opcode is given by name, so that a frame is not taken for the
+  arguments. `Request.frame` is still there and is computed
+  (`framing.encode_request`); a request whose arguments its framing cannot carry as one
+  whole request (a rename whose name is not as long as it says, a cut upload header)
+  raises `ValueError` when it is made, no longer in `lacking`. A request pickled by an
+  earlier version does not load as the same request.
 
 ## Firmware commands
 

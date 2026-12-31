@@ -309,7 +309,8 @@ def test_a_late_reply_is_not_taken_for_the_next(link: StrictLink, port: Port) ->
 
 def test_the_timeout_of_a_request_object(port: Port) -> None:
     port.handler = lambda frame: b""
-    request = m.Request(m.stop_display().opcode, STOP, timeout=0.03)
+    request = m.Request(m.stop_display().opcode, timeout=0.03)
+    assert request.frame == STOP
     start = time.monotonic()
     with pytest.raises(LinkTimeout):
         StrictLink(port).request(request)
