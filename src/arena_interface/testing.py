@@ -1629,10 +1629,13 @@ class FakeController:
         first = max(self._ain_log_count, ended - _AIN_LOG_QUEUE)
         self._ain_log_lost += first - self._ain_log_count
         self._ain_log_count = ended
+        # In whole microseconds from the start of the first interval, so that
+        # the stamps are evenly spaced whatever the start time rounds to.
+        start_us = round((self._ain_log_start - self._boot_time) * 1e6)
         for interval in range(first, ended):
             when = self._ain_log_start + interval * period
             values = self._analog_at(when)
-            stamp = round((when - self._boot_time) * 1e6) & 0xFFFFFFFF
+            stamp = (start_us + round(interval * 1e6 * period)) & 0xFFFFFFFF
             for channel in (1, 2):
                 if not self._ain_mask & channel:
                     continue
