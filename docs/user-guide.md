@@ -757,9 +757,9 @@ the controller has sent nothing for 0.3 s (text of a debug build aside) and
 drops what comes in meanwhile. If the controller is still sending after 3 s
 (a download that keeps running), the command is not sent and fails with
 `DeviceTimeout`. A reply that is later than 0.3 s can still be taken for the
-reply to the next command of the same kind; `dev.resync(quiet=...)` waits
-longer (one step of a panel sweep on a panel that does not answer can hold a
-reply for about 3.4 s). Closing waits in the same way before it sends
+reply to the next command of the same kind (one step of a panel sweep on a
+panel that does not answer can hold a reply for about 3.4 s);
+`dev.resync(quiet=3.5, limit=10)` waits that long. Closing waits in the same way before it sends
 ALL_OFF, and logs a warning if ALL_OFF was not confirmed.
 
 Two failures close the connection, because the library can no longer know
