@@ -21,6 +21,7 @@ from arena_interface import (
     GrayLevel,
     Pattern,
     PerformanceWarning,
+    playback,
 )
 from arena_interface import messages as m
 from arena_interface.protocol import ArenaState, Opcode
@@ -255,6 +256,52 @@ def test_wait_timeout(dev: Device) -> None:
     with pytest.raises(TimeoutError):
         player.wait(timeout=0.01)
     player.stop()
+
+
+# -- the schedule ---------------------------------------------------------------
+
+
+def test_slot_is_on_time_when_waits_last_longer_than_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wait that lasts half as long again as asked must not end after the slot.
+
+    macOS does this to a process in the background. The clock here is not
+    the real one: a wait moves it on by 1.5 times what was asked.
+    """
+
+    class Clock:
+        now = 100.0
+
+        def perf_counter(self) -> float:
+            self.now += 1e-6
+            return self.now
+
+        def time(self) -> float:
+            return self.now
+
+    class Stop:
+        def is_set(self) -> bool:
+            return False
+
+        waits = 0
+
+        def wait(self, timeout: float) -> bool:
+            assert timeout > 0
+            self.waits += 1
+            clock.now += 1.5 * timeout
+            return False
+
+    clock = Clock()
+    monkeypatch.setattr(playback, "time", clock)
+    stop = Stop()
+    schedule = playback._Schedule(200, "send", stop)  # type: ignore[arg-type]
+    schedule.start()
+    for slot in range(20):
+        assert schedule.next_slot(slot, None) == (slot, 0)
+        clock.now += 0.001  # the work of one frame
+    assert max(schedule.lateness) < 50e-6
+    assert stop.waits >= 20  # it slept, it did not only spin
 
 
 # -- pace ---------------------------------------------------------------------

@@ -195,7 +195,11 @@ class _Schedule:
             if remaining <= 0:
                 break
             if remaining > _SPIN_S:
-                self.stop.wait(remaining - _SPIN_S)
+                # Half of what is left, then look again: a wait may last
+                # longer than asked by a share of its length (macOS, for a
+                # process in the background: half as long again), and one
+                # wait for all of it would then end after the slot.
+                self.stop.wait((remaining - _SPIN_S) / 2)
         late_by = time.perf_counter() - due
         self.lateness.append(late_by)
         if late_by > self.period / 2:
