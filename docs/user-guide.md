@@ -352,7 +352,9 @@ possibly late, so the sequence runs long. Either way:
   per second);
 - `play_frames(..., verify=True)` reads the controller's log afterwards and
   reports how many frame changes actually reached the panels (`displayed`,
-  to compare with `changes`) and how many were replaced unseen.
+  to compare with `changes`) and how many were replaced unseen. The last
+  frame is shown at the next refresh after its command, so the check waits
+  for its record: a few refresh periods at most.
 
 ### How fast?
 

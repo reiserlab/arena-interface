@@ -167,6 +167,11 @@ CHUNK_TRIES = 2
 UPLOAD_JUMPS = 3
 #: Reply timeout (s) for the ALL_OFF sent while closing.
 CLOSE_TIMEOUT = 0.5
+#: A verified playback waits this long for the record of its last frame: a
+#: frame is shown at the next refresh after its command, and the record is
+#: written then. In refresh periods, plus seconds.
+LAST_FRAME_REFRESHES = 3
+LAST_FRAME_EXTRA = 0.01
 #: Times a file is read again in blocks when the card's files changed meanwhile.
 BLOCK_READ_TRIES = 3
 
@@ -1364,7 +1369,9 @@ class Device:
                 force until the controller restarts (see ``refresh_rate``).
             verify: Afterwards, read the controller's log to count the frame
                 changes actually displayed (needs telemetry); the report's
-                ``displayed`` then equals ``changes`` if none was lost.
+                ``displayed`` then equals ``changes`` if none was lost. The
+                last frame's record is waited for, a few refresh periods
+                at most.
 
         Returns:
             What happened: a
@@ -1576,17 +1583,31 @@ class Device:
             )
             extra: dict[str, Any] = {"refresh_rate": refresh}
             if verify:
-                shown = [
-                    e.record
-                    for e in self.telemetry.drain()
-                    if isinstance(e.record, FrameRecord)
-                ]
+                changes: int | None = None
                 sent_frames = sequence[:sent] if not schedule.skipped else None
                 if sent_frames is not None:
                     previous = [showing, *sent_frames[:-1]]
-                    extra["changes"] = sum(
+                    changes = extra["changes"] = sum(
                         a != b for a, b in zip(previous, sent_frames, strict=True)
                     )
+                # The last frame is shown at the next refresh after its
+                # command: its record may not be written yet.
+                shown: list[FrameRecord] = []
+                deadline = (
+                    time.monotonic() + LAST_FRAME_REFRESHES / refresh + LAST_FRAME_EXTRA
+                )
+                while True:
+                    shown += [
+                        e.record
+                        for e in self.telemetry.drain()
+                        if isinstance(e.record, FrameRecord)
+                    ]
+                    counted = len(shown) + sum(f.superseded for f in shown)
+                    if changes is not None and counted >= changes:
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.5 / refresh)
                 extra["displayed"] = len(shown)
                 extra["superseded"] = sum(f.superseded for f in shown)
             return schedule.report(sent, **extra)

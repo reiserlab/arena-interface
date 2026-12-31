@@ -2131,6 +2131,60 @@ def test_verified_playback_is_refused_while_analog_inputs_are_logged(
     assert dev.play_frames([3, 4], fps=200, verify=True).displayed == 2
 
 
+def _late_frame_records(
+    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch, delay: float
+) -> None:
+    """Frame records become readable ``delay`` seconds after their frame."""
+    held: list[tuple[float, tuple[Any, ...]]] = []
+    record = ctrl._record
+
+    def hold(rtype: int, body: bytes, t_us: int | None = None) -> None:
+        if rtype == 2:  # a frame
+            held.append((time.monotonic() + delay, (rtype, body, t_us)))
+        else:
+            record(rtype, body, t_us)
+
+    def release(self: FakeController, p: bytes, old: Any) -> Any:
+        while held and held[0][0] <= time.monotonic():
+            record(*held.pop(0)[1])
+        return old(self, p)
+
+    monkeypatch.setattr(ctrl, "_record", hold)
+    monkeypatch.setitem(
+        testing._HANDLERS,
+        Opcode.GET_TELEMETRY_BLOCK,
+        lambda self, p, old=testing._HANDLERS[Opcode.GET_TELEMETRY_BLOCK]: release(
+            self, p, old
+        ),
+    )
+
+
+def test_verified_playback_waits_for_the_record_of_the_last_frame(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A frame is shown at the next refresh: its record is written then."""
+    dev.show_pattern(1)
+    dev.show_frame(0)
+    _late_frame_records(ctrl, monkeypatch, 1.5 / dev.refresh_rate)
+    report = dev.play_frames([1, 2, 3, 4], fps=200, verify=True)
+    assert report.changes == 4
+    assert report.displayed + report.superseded == 4
+
+
+def test_verified_playback_does_not_wait_for_ever_for_a_frame(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dev.show_pattern(1)
+    dev.show_frame(0)
+    _late_frame_records(ctrl, monkeypatch, 3600.0)
+    limit = device_module.LAST_FRAME_REFRESHES / dev.refresh_rate
+    limit += device_module.LAST_FRAME_EXTRA
+    start = time.monotonic()
+    report = dev.play_frames([1, 2], fps=200, verify=True)
+    assert (report.changes, report.displayed) == (2, 0)
+    assert time.monotonic() - start < 2 / 200 + limit + 0.5
+
+
 def test_i2c_transfer() -> None:
     ctrl = FakeController(features=FakeController().features | Feature.QWIIC)
     ctrl.i2c_devices = [0x44]
