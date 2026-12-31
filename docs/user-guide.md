@@ -1139,3 +1139,92 @@ and a file download (0x84, 0x8A) is followed by bytes that are not a reply.
 A stream frame may not be larger than a frame of this arena with 16 levels.
 The command does what it says: a raw command can also format the card or
 restart the controller.
+
+### A strict exchange
+
+`Device` and its transport are made for a program that keeps going: a reply
+to another command is passed over, bytes that are no reply are dropped, and
+nothing is sent while the line is not quiet. A test that judges a controller
+wants a fault in each of these cases, and must still be able to send Stop at
+its end. `StrictLink` is the exchange for that. It is experimental: tried
+on scripted ports and the simulated controller, not yet on a controller.
+
+```python
+from arena_interface import LinkFault, LinkTimeout, NotSent
+from arena_interface import messages as m
+from arena_interface.strict import StrictLink
+
+stop = m.stop_display()
+marker = m.get_controller_info()                 # ends an LED scan; see below
+good = stopped = False
+with StrictLink.open("/dev/ttyACM0") as link:    # waits for a quiet line, sends nothing
+    if not link.resync(marker):                  # drops replies that are still on their way
+        raise SystemExit(link.resync_fault)
+    try:
+        reply = link.request(m.get_refresh_rate())
+        good = reply.opcode == m.get_refresh_rate().opcode and reply.ok
+        reply = link.request(bytes([0x02, 0x16, 0x00]))   # bytes, as they are
+        good = good and reply.opcode == 0x16 and reply.status == 1
+    except NotSent:
+        good = False   # nothing was written: the line was not clean
+    except LinkTimeout:
+        good = False   # written, and no reply in time: the reply is owed
+    except LinkFault:
+        good = False   # what came is not one reply
+    finally:
+        try:
+            reply = link.request_last(stop)       # is written in every case
+            stopped = reply.opcode == stop.opcode and reply.ok
+        except LinkFault:
+            pass       # no reply confirms Stop (`NotSent`: it was not even written)
+        clean = link.leftover() == "" and link.unasked == 0
+# The run counts only when `good`, `stopped` and `clean` all hold.
+```
+
+The reply is the first frame after the request, whatever command it answers
+and whatever its status: compare the echo and look at the status yourself,
+for Stop too. A second frame with it, bytes that are neither a reply nor a
+text line of a debug build, and anything on the line before the request are
+faults; the port stays open after every one of them.
+
+A request that may have been written and was not answered (with its own
+echo, and alone) leaves its reply *owed* (`link.owed`): it may still come,
+and replies carry no request number. `request` then sends nothing until
+`resync`; `request_last` still writes, and raises whatever comes back.
+`resync(marker)` waits for a quiet line (0.3 s). A reply can outlast that
+(one step of a panel sweep holds any reply for about 3.4 s), so it then
+sends the marker and drops replies until the marker's own has come: the
+controller answers in the order it receives, so no older reply can follow.
+The marker is one of three reads. GET_CONTROLLER_INFO is in every build,
+and ends a running LED scan; `m.get_firmware_version()` and
+`m.get_health()` end no display and no scan, and need a build with the
+health capability. Like every command a marker renews the PWM host timeout
+and ends a block read. It may not be a command that is itself owed.
+
+Some states have no way back. Once bytes were lost or thrown away that
+were no whole reply and no whole text line (a read that failed or was
+interrupted counts), nothing says where a reply starts; after a write that
+did not end, the controller may hold a part of a command (`link.broken`
+says which). And while the start of a reply is held whose rest does not
+come, no marker can be sent. End the run then, send Stop with
+`request_last`, and open the port anew. That Stop goes out and nothing
+confirms it; after a cut write the controller can even take its bytes for
+the missing bytes of the cut command, which is then carried out instead.
+
+What a strict link cannot give, because a reply carries no request number:
+a reply that the link does not owe (of another program, or of the program
+that used the port before) passes for the reply to a request with the same
+opcode when it comes after the write. The resync at the start drops late
+replies to every other command, and can itself be answered by a late reply
+to the marker's command. `leftover()` is one look at the end, not a proof
+that nothing follows; a second reply that comes in a later read than the
+first is found only there or by the next request.
+
+The bytes of a request must be one whole request with one reply, as for
+`send_raw`; a stream frame is one, up to `stream_max` bytes (the largest
+frame of 20 panels unless you give the arena's own). The module's
+documentation has the [rules](api.md#strict-link). A strict link has no
+`Device` on top: build requests with `arena_interface.messages` and decode
+replies with the functions there. It checks no feature bits, so the caution
+about opcodes above holds here too. Do not use a strict link and a `Device`
+on the same port at the same time.

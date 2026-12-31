@@ -65,6 +65,26 @@ class CommandError(DeviceError):
         super().__init__(f"{text}: {message}" if message else text)
 
 
+class LinkFault(DeviceError):
+    """What came over a strict link cannot be trusted, or the link failed.
+
+    Raised by [`StrictLink`][arena_interface.strict.StrictLink]. The port
+    stays open: a later request may still go out.
+    """
+
+
+class NotSent(LinkFault):
+    """Nothing was written for this request (strict link)."""
+
+
+class LinkTimeout(LinkFault, DeviceTimeout):
+    """No reply came in time over a strict link.
+
+    The command was written: whether the controller carried it out is not
+    known.
+    """
+
+
 class UnsupportedCommand(DeviceError):
     """The connected firmware does not advertise support for this command.
 

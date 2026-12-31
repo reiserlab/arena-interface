@@ -1,7 +1,8 @@
 # API reference
 
-Everything below, except the [transport](#transport), is importable from the
-package itself, e.g. `from arena_interface import Device, Pattern, TrialMode`.
+Everything below, except the [transport](#transport) and the
+[strict link](#strict-link), is importable from the package itself, e.g.
+`from arena_interface import Device, Pattern, TrialMode`.
 The modules are listed here only to group the reference by topic.
 
 ## Connecting and controlling
@@ -175,6 +176,25 @@ Import these from their modules, e.g.
     options:
       members:
         - Response
+        - DiagnosticLine
+        - FrameReader
+        - MAX_TEXT_LINE
+
+## Strict link
+
+For a program that tests a controller: see
+[Testing the controller itself](user-guide.md#testing-the-controller-itself).
+Import it from its module, `from arena_interface.strict import StrictLink`.
+
+::: arena_interface.strict
+    options:
+      members:
+        - StrictLink
+        - RESYNC_QUIET
+        - RESYNC_LIMIT
+        - MARKER_TIMEOUT
+        - PARTIAL_COMMAND_WAIT
+        - STREAM_MAX
 
 ## Exceptions
 
