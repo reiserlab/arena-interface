@@ -41,7 +41,7 @@ from .errors import (
     ProtocolError,
     UnsupportedCommand,
 )
-from .framing import Response
+from .framing import MAX_BINARY_LENGTH, STREAM_FRAME_OPCODE, Response
 from .messages import (
     ActiveRows,
     AnalogCal,
@@ -95,6 +95,7 @@ from .protocol import (
     Feature,
     FirmwareFlag,
     GrayLevel,
+    Opcode,
     OperatingMode,
     PanelScan,
     TrialMode,
@@ -443,6 +444,69 @@ class Device:
         with self._lock:
             return self._transport.resync(quiet, limit)
 
+    def send_raw(self, frame: bytes, *, timeout: float = m.DEFAULT_TIMEOUT) -> Response:
+        """Send a command as bytes and return the reply as it is.
+
+        For tests of the controller itself, which must send what the library
+        would refuse to build: a command with too few or too many parameters,
+        a value out of range, a command the controller has to refuse in its
+        present state. The reply comes back whatever its status.
+
+        Nothing about the command is checked. In particular the library does
+        not look whether the firmware has it: an opcode the build does not
+        know lights the error pattern on the panels and ends a display. This
+        object also does not learn what the command changed: call
+        ``patterns.refresh()`` after a change to the card.
+
+        The command does what it says, whatever that is: a raw command can
+        format the card, restart the controller or switch an output.
+
+        The bytes must still be one whole command that is answered by one
+        reply, so that the commands after it stay in step: a command
+        ``[length, opcode, parameters...]`` whose length byte is right, or a
+        stream frame ``[0x32, size (2 bytes), payload...]`` whose size is
+        right and not larger than a frame of this arena with 16 levels. A
+        command with fewer bytes than its length byte says would make the
+        controller take the next command as the missing part, and a stream
+        frame that is too large for the controller's buffer is thrown away
+        there in a way that lets its payload be read as commands.
+
+        Args:
+            frame: The complete request.
+            timeout: Seconds to wait for the reply.
+
+        Returns:
+            The reply, whatever its status; ``reply.frame`` gives its bytes.
+
+        Raises:
+            ValueError: If ``frame`` is not one whole command, or asks for a
+                file (0x84, 0x8A; the reply is followed by raw bytes: use
+                ``patterns.download`` and ``patterns.archive``).
+            DeviceTimeout: If no reply arrives in time.
+            DeviceDisconnected: If the connection is closed or lost.
+
+        Example:
+            >>> with Device.open(simulate=True) as dev:
+            ...     reply = dev.send_raw(bytes([0x02, 0x16, 0x00]))  # one byte short
+            ...     print(reply.status, reply.text)
+            1 Expected [03 16 hz_lo hz_hi]
+        """
+        frame = bytes(frame)
+        expect = _raw_frame_opcode(frame)
+        if expect == STREAM_FRAME_OPCODE:
+            largest = stream_frame_size(self.panel_count or 20, GrayLevel.GS16)
+            if len(frame) - 3 > largest:
+                raise ValueError(
+                    f"stream payload of {len(frame) - 3} bytes is larger than a "
+                    f"frame of this arena ({largest}); the controller's buffer "
+                    "may not hold it"
+                )
+        with self._lock:
+            if not self._transport.is_open:
+                raise DeviceDisconnected(f"{self._port_name} is closed")
+            self._frame_count = None  # the command may load another pattern
+            return self._transport.request(frame, expect=expect, timeout=timeout)
+
     def reset(self) -> None:
         """Reboot the controller (SYSTEM_RESET).
 
@@ -768,10 +832,14 @@ class Device:
                 locally, because the controller would stop the display).
             CommandError: If no pattern is loaded.
         """
-        count = self._frame_count
-        if count is not None and not 0 <= index < count:
-            raise ValueError(f"frame index must be 0..{count - 1}, got {index}")
-        self._send(m.set_frame_position(index))
+        with self._lock:
+            count = self._frame_count
+            if count is None:  # not loaded through this object: ask
+                count = self.frame_position.frame_count
+                self._frame_count = count or None
+            if count and not 0 <= index < count:
+                raise ValueError(f"frame index must be 0..{count - 1}, got {index}")
+            self._send(m.set_frame_position(index))
 
     @property
     def frame_position(self) -> FramePosition:
@@ -1389,6 +1457,41 @@ class Device:
             )
         m.check(header)
         return data
+
+
+def _raw_frame_opcode(frame: bytes) -> int:
+    """The opcode a whole request frame is answered with, for ``send_raw``.
+
+    Raises:
+        ValueError: If the bytes are not one whole request with one reply.
+    """
+    if len(frame) < 2:
+        raise ValueError("a request has at least two bytes: [length, opcode]")
+    first = frame[0]
+    if first == STREAM_FRAME_OPCODE:
+        size = int.from_bytes(frame[1:3], "little")
+        if len(frame) < 3 or len(frame) != 3 + size:
+            raise ValueError(
+                f"stream frame says {size} payload bytes, has {len(frame) - 3}"
+            )
+        return STREAM_FRAME_OPCODE
+    if not 1 <= first <= MAX_BINARY_LENGTH:
+        raise ValueError(
+            f"first byte 0x{first:02x} is not a length (1..0x{MAX_BINARY_LENGTH:02x}) "
+            "or 0x32 (stream frame); renames and uploads go through patterns"
+        )
+    if len(frame) != first + 1:
+        raise ValueError(
+            f"length byte says {first} bytes follow, {len(frame) - 1} do; the "
+            "controller would take the next command as the missing part"
+        )
+    opcode = frame[1]
+    if opcode in (Opcode.GET_PATTERN_FILE, Opcode.GET_SD_ARCHIVE):
+        raise ValueError(
+            f"0x{opcode:02x} is answered with raw bytes after the reply; use "
+            "patterns.download() or patterns.archive()"
+        )
+    return opcode
 
 
 def _hello(link: Transport, timeout: float) -> Response:

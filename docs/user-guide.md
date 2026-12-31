@@ -836,3 +836,30 @@ with Device.open(simulate=ctrl) as dev:
 
 `dev.simulator` gives access to the controller of a simulated device. The
 simulator does not render pixels.
+
+## Testing the controller itself
+
+A test of the firmware must send what the library refuses to build: a command
+with a wrong length, a value out of range, a command the controller has to
+refuse in its present state. `dev.send_raw(frame)` sends the bytes as they
+are and returns the reply as it is, whatever its status:
+
+```python
+reply = dev.send_raw(bytes([0x02, 0x16, 0x00]))    # SET_REFRESH_RATE, one byte short
+reply.status, reply.text                           # 1, "Expected [03 16 hz_lo hz_hi]"
+reply.frame                                        # the reply's bytes
+```
+
+Nothing about the command is checked. In particular the library does not
+look whether the firmware has it, and an opcode a build does not know lights
+the error pattern on the panels and ends a display. Use the ordinary methods
+for everything else: they refuse such a command before it is sent.
+
+The bytes must be one whole command with one reply: `[length, opcode,
+parameters...]` with the right length byte, or a stream frame with the right
+size. `send_raw` refuses anything else (`ValueError`), because a command that
+is cut short makes the controller take the next command as its missing part,
+and a file download (0x84, 0x8A) is followed by bytes that are not a reply.
+A stream frame may not be larger than a frame of this arena with 16 levels.
+The command does what it says: a raw command can also format the card or
+restart the controller.

@@ -173,6 +173,76 @@ def test_trace_is_kept_over_a_reconnect(ctrl: FakeController) -> None:
         assert _sent(events)[:3] == [0xC2, 0xCB, 0xCA]
 
 
+def test_send_raw_returns_a_refusal_as_it_is(dev: Device, ctrl: FakeController) -> None:
+    reply = dev.send_raw(bytes([0x02, 0x16, 0x00]))  # SET_REFRESH_RATE, one byte short
+    assert (reply.status, reply.opcode) == (1, 0x16)
+    assert reply.text == "Expected [03 16 hz_lo hz_hi]"
+    assert reply.frame == bytes([2 + len(reply.payload), 1, 0x16]) + reply.payload
+    assert ctrl.received[-1] == bytes([0x02, 0x16, 0x00])
+    ok = dev.send_raw(m.get_refresh_rate().frame)
+    assert ok.ok and int.from_bytes(ok.payload, "little") == dev.refresh_rate
+
+
+def test_send_raw_is_not_gated(ctrl: FakeController) -> None:
+    ctrl.features &= ~Feature.MODES
+    with Device.open(simulate=ctrl) as dev:
+        with pytest.raises(UnsupportedCommand):
+            _ = dev.operating_mode
+        reply = dev.send_raw(m.get_operating_mode().frame)
+        assert reply.status == ErrorCode.UNKNOWN_CMD
+        assert ctrl.state is ArenaState.ERROR_DISPLAY  # the price of not checking
+
+
+def test_send_raw_takes_a_stream_frame(dev: Device, ctrl: FakeController) -> None:
+    frame = m.stream_frame(bytes(stream_frame_size(20, GrayLevel.GS2))).frame
+    assert dev.send_raw(frame).opcode == 0x32
+    # The size is right for the frame, wrong for the arena: the controller's call.
+    reply = dev.send_raw(bytes([0x32, 0x04, 0x00, 1, 2, 3, 4]))
+    assert (reply.status, reply.opcode) == (1, 0x32)
+
+
+@pytest.mark.parametrize(
+    ("frame", "why"),
+    [
+        (b"", "at least two bytes"),
+        (b"\x01", "at least two bytes"),
+        (bytes([0x03, 0xAA, 0x01]), "length byte says 3 bytes follow, 2 do"),
+        (bytes([0x01, 0x30, 0x00]), "length byte says 1 bytes follow, 2 do"),
+        (bytes([0x32, 0x04, 0x00, 1, 2]), "stream frame says 4 payload bytes, has 2"),
+        (bytes([0x85, 0x01, 0x00]) + bytes(8), "not a length"),
+        (bytes([0x83, 0x01, 0x00, 0x01, 0x41]), "not a length"),
+        (bytes([0x03, 0x84, 0x01, 0x00]), "raw bytes after the reply"),
+        (bytes([0x01, 0x8A]), "raw bytes after the reply"),
+    ],
+)
+def test_send_raw_refuses_what_would_put_the_link_out_of_step(
+    dev: Device, ctrl: FakeController, frame: bytes, why: str
+) -> None:
+    """One whole command with one reply, or nothing is sent."""
+    before = len(ctrl.received)
+    with pytest.raises(ValueError, match=why):
+        dev.send_raw(frame)
+    assert len(ctrl.received) == before
+    assert dev.refresh_rate == 400  # still in step
+
+
+def test_send_raw_refuses_a_stream_frame_the_buffer_may_not_hold(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The controller throws such a frame away and reads its payload as commands."""
+    largest = stream_frame_size(20, GrayLevel.GS16)
+    payload = bytes([0x01, 0xFF]) * 2048  # 4096 bytes of ALL_ON
+    assert len(payload) > largest
+    before = len(ctrl.received)
+    with pytest.raises(ValueError, match="larger than a frame of this arena"):
+        dev.send_raw(bytes([0x32]) + len(payload).to_bytes(2, "little") + payload)
+    assert len(ctrl.received) == before
+    assert ctrl.state is not ArenaState.ALL_ON
+    # The largest real frame goes through.
+    frame = bytes([0x32]) + largest.to_bytes(2, "little") + bytes(largest)
+    assert dev.send_raw(frame).opcode == 0x32
+
+
 def test_close_says_when_all_off_was_not_confirmed(
     ctrl: FakeController, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -215,6 +285,71 @@ def test_failed_open_does_not_blank_the_display(
         Device.open(simulate=ctrl, cache_patterns=True)
     assert ctrl.state is ArenaState.ALL_ON
     assert ctrl.received[-1] != bytes([0x01, 0x00])
+
+
+def test_send_raw_on_a_closed_device(dev: Device) -> None:
+    dev.close()
+    with pytest.raises(DeviceDisconnected):
+        dev.send_raw(bytes([0x01, 0x30]))
+
+
+def test_frame_index_is_still_checked_after_a_raw_command(
+    dev: Device, ctrl: FakeController
+) -> None:
+    dev.show_pattern(1)
+    count = dev.frame_position.frame_count
+    assert dev.send_raw(m.get_refresh_rate().frame).ok
+    with pytest.raises(ValueError, match="frame index"):
+        dev.show_frame(count)  # would end the display on the controller
+    assert ctrl.state is not ArenaState.ERROR_DISPLAY
+    dev.show_frame(count - 1)
+    # A pattern loaded by a raw command is the one the check uses.
+    assert dev.send_raw(m.set_pattern_id(2).frame).ok
+    other = dev.frame_position.frame_count
+    with pytest.raises(ValueError, match="frame index"):
+        dev.show_frame(other)
+
+
+def test_lost_reply_does_not_shift_later_replies(ctrl: FakeController) -> None:
+    """A reply that comes too late is dropped, not taken for the next one."""
+    events: list[tuple[str, bytes]] = []
+    with Device.open(simulate=ctrl, trace=lambda k, d: events.append((k, d))) as dev:
+        before = dev.refresh_rate
+        assert before != 250
+        ctrl.response_delay = 0.15
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        dev.refresh_rate = 250  # set while the old reply is still on its way
+        assert dev.refresh_rate == 250
+        late = bytes([0x04, 0x00, 0x17]) + before.to_bytes(2, "little")
+        assert b"".join(data for kind, data in events if kind == "drop") == late
+
+
+def test_reply_later_than_the_quiet_time_keeps_its_place_in_line(
+    ctrl: FakeController,
+) -> None:
+    """The simulated port hands out bytes in the order they were sent."""
+    with Device.open(simulate=ctrl) as dev:
+        before = dev.refresh_rate
+        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        # Another command: its reply comes after the late one, which is skipped.
+        assert dev.frame_position.frame_count == 0
+        assert dev.refresh_rate == before
+
+
+def test_resync_waits_for_a_slow_reply(ctrl: FakeController) -> None:
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.response_delay = 0.5
+        with pytest.raises(DeviceTimeout):
+            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+        ctrl.response_delay = 0.0
+        assert dev.resync(quiet=0.7) is True
+        dev.refresh_rate = 250
+        assert dev.refresh_rate == 250
 
 
 def test_old_firmware_without_build_info() -> None:
