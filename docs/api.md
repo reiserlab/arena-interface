@@ -196,7 +196,7 @@ Import these from their modules, e.g.
 
 ## The command frame
 
-The envelope of the controller link's wire format, version 1a: what the
+The envelope of the controller link's wire format, version 2: what the
 transport writes and reads. The names are not in the package itself: import
 them from the module, `from arena_interface.frame import encode_frame`.
 
@@ -204,6 +204,7 @@ them from the module, `from arena_interface.frame import encode_frame`.
     options:
       members:
         - encode_frame
+        - escape
         - command_parts
         - check_command
         - Frame
@@ -212,6 +213,7 @@ them from the module, `from arena_interface.frame import encode_frame`.
         - crc16
         - next_request_number
         - FRAME_MARKER
+        - FRAME_ESCAPE
         - MAX_COMMAND_LENGTH
         - MAX_PLAIN_LENGTH
         - LONG_COMMANDS

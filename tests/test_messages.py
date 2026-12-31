@@ -204,7 +204,7 @@ def test_upload_requests() -> None:
     # an upload open.
     assert whole.timeout == m.UPLOAD_CHUNK_TIMEOUT < 30
     assert m.upload_cancel().timeout == m.UPLOAD_CHUNK_TIMEOUT
-    assert m.upload_commit().timeout == m.SD_TIMEOUT
+    assert m.upload_commit().timeout == m.UPLOAD_COMMIT_TIMEOUT == 10
     for request in (begin, whole, m.upload_commit(), m.upload_cancel()):
         assert request.requires == Feature.FRAMED_LINK
     # The data is kept as it was when the request was made.
@@ -231,15 +231,21 @@ def test_upload_requests() -> None:
 
 def test_link_counters() -> None:
     assert m.get_link_counters().requires == Feature.FRAMED_LINK
-    payload = bytes([1]) + struct.pack("<6I", 10, 1, 2, 3, 400, 9)
+    payload = bytes([2]) + struct.pack("<7I", 10, 1, 2, 3, 400, 9, 4)
     counters = m.decode_link_counters(payload)
-    assert counters == m.LinkCounters(1, 10, 1, 2, 3, 400, 9)
-    assert counters.raw == payload
+    assert counters == m.LinkCounters(2, 10, 1, 2, 3, 400, 9, 4)
+    assert (counters.commands_run, counters.bad_frames) == (10, 1)
+    assert (counters.unfinished_frames, counters.refused) == (2, 3)
+    assert (counters.bytes_dropped, counters.replies_sent) == (400, 9)
+    assert counters.replies_dropped == 4 and counters.raw == payload
     # A later version of the record may be longer.
-    longer = m.decode_link_counters(bytes([2]) + payload[1:] + bytes(4))
-    assert longer.version == 2 and longer.replies_sent == 9
+    longer = m.decode_link_counters(bytes([3]) + payload[1:] + bytes(4))
+    assert longer.version == 3 and longer.replies_dropped == 4
     with pytest.raises(ProtocolError):
         m.decode_link_counters(payload[:-1])
+    # Version 1 had six numbers and was on no controller.
+    with pytest.raises(ProtocolError, match="version 1"):
+        m.decode_link_counters(bytes([1]) + payload[1:])
 
 
 def test_stream_frame() -> None:

@@ -13,6 +13,7 @@ __all__ = [
     "RANGE_MAX",
     "PATTERN_BLOCK_MAX",
     "UPLOAD_CHUNK_MAX",
+    "DURING_UPLOAD",
     "UPLOAD_TARGET_STAGING",
     "UPLOAD_TARGET_FIRMWARE",
     "MANIFEST_BIN_INDEX",
@@ -192,6 +193,21 @@ class Opcode(IntEnum):
     ALL_ON = 0xFF
 
 
+#: The commands the controller runs while an upload is open: Stop, the four
+#: upload commands, and the reads (every command the firmware names
+#: ``GET_``; 0xDA, the LED scan's read, has no member of ``Opcode``). Any
+#: other command gets ``ErrorCode.UPLOAD_OPEN`` and changes nothing.
+DURING_UPLOAD = frozenset(
+    {Opcode.STOP_DISPLAY, 0x87, 0x89, 0x8B, 0x8D}
+    | set(
+        bytes.fromhex(
+            "17 1C 1E 33 72 80 82 88 8C 91 93 95 97 9B 9C A1 A4 A5 A7 A9 AB AD"
+            " AF B0 C1 C2 C4 C6 CA CB CC CD D1 D2 D4 D6 D8 DA DC DE E3"
+        )
+    )
+)
+
+
 class ErrorCode(IntEnum):
     """Controller error codes (``CE_*``), used as status bytes and error glyphs.
 
@@ -214,8 +230,8 @@ class ErrorCode(IntEnum):
     """A pattern file stores a duty (a byte above 6), not a brightness range."""
     NO_UPLOAD = 13
     """No upload is open (a chunk or a commit without a begin, or after its end)."""
-    LIST_CHANGED = 14
-    """The pattern list changed since the upload began."""
+    UPLOAD_OPEN = 15
+    """An upload is open: only Stop, the upload commands and reads run."""
 
 
 class ArenaState(IntEnum):
@@ -540,9 +556,10 @@ class Feature(IntFlag):
     PANEL_RAW = 1 << 19
     """PANEL_RAW (0xD7)."""
     FRAMED_LINK = 1 << 20
-    """The command frame (wire format version 1): every command and reply in a
-    frame with a request number and a check sum; files in frames (UPLOAD_BEGIN
-    0x87 and the commands with it, 4096-byte block reads); GET_LINK_COUNTERS (0x9C)."""
+    """The command frame (wire format version 2): every command and reply in a
+    frame with a request number and a check sum, its start marked by a byte
+    that stands nowhere else; files in frames (UPLOAD_BEGIN 0x87 and the
+    commands with it, 4096-byte block reads); GET_LINK_COUNTERS (0x9C)."""
 
 
 class FirmwareFlag(IntFlag):

@@ -10,16 +10,25 @@ kept out of the built documentation site (`exclude_docs`).
 ## Branch `frame-v2`: the command frame (2026-12-31)
 
 `frame-v2` starts at `fw-1.0-update` (`0c4e2fb`) and speaks the controller link's wire
-format version 1a only (see `PROTOCOL.md`, "Message framing"): every command and every
+format version 2 only (see `PROTOCOL.md`, "Message framing"): every command and every
 reply is a frame with a marker, a length, a request number, the opcode, the body and a
-CRC-16. It follows the firmware work's `command-frame-spec-2026-12-31.md`, its test
-vectors (`tests/data/command_frame_vectors.json`) and firmware commit `257a88e` on
-`claude/fw-command-frame`. The rest of this note describes `fw-1.0-update`, which stays
-as it is: it is the library for firmware that speaks the earlier form.
+CRC-16; behind the marker its value is sent as two bytes, so the marker stands on the
+wire at the start of a frame and nowhere else. It follows the firmware work's
+`command-frame-spec-v2-2026-12-31.md` and its test vectors
+(`tests/data/command_frame_vectors.json`: 24 frames, 19 sequences for a controller's
+reader, 6 byte streams for a host's). The rest of this note describes `fw-1.0-update`,
+which stays as it is: it is the library for firmware that speaks the earlier form.
 
-**Not run on a controller.** When this was written no controller had the new firmware.
-Everything below was shown on the simulated controller, which reads commands by the
-controller's rules and runs the 14 sequences of the vector file with their times.
+The branch's first state (`08b8880`) spoke version 1a, the form of the morning of
+2026-12-31 without the two-byte forms and with three timing rules. No controller ran
+it. Version 2 replaced it the same day.
+
+**Not run on a controller.** Everything below was shown on the library's simulated
+controller. It was written from the spec's text and then compared, by reading, with the
+firmware's version 2 (branch `claude/fw-command-frame`, `a67f2ce` and `84402ff`): the
+reader's counters, the order of the checks on a command, status 15 and its text, the
+commit that may be sent again, the chunk that the card does not take. What the
+simulated controller still does differently is listed under "Limits and open points".
 
 What a caller notices:
 
@@ -54,7 +63,12 @@ What a caller notices:
   (0x8A) and `SET_FIRMWARE_FILE` (0xE0) are gone; `UPLOAD_BEGIN` (0x87), `UPLOAD_CHUNK`
   (0x89), `UPLOAD_COMMIT` (0x8B), `UPLOAD_CANCEL` (0x8D) and `GET_LINK_COUNTERS` (0x9C)
   are new, behind `Feature.FRAMED_LINK` (bit 20). `ErrorCode.NO_UPLOAD` (13) and
-  `ErrorCode.LIST_CHANGED` (14) are new. The names follow the firmware's.
+  `ErrorCode.UPLOAD_OPEN` (15) are new; the name of 15 is the library's.
+- While an upload is open the controller runs only Stop, the upload commands and reads
+  (`protocol.DURING_UPLOAD`). The library sends nothing else during its own upload. When
+  it gets status 15 with no upload of its own, it cancels the upload that was left
+  open, logs a warning and sends its command again.
+- A chunk and a commit whose reply did not come are sent a second time.
 - A trace function gets the kinds `tx`, `rx`, `unasked` and `drop`, each with a whole
   frame (or the bytes that were no frame).
 
@@ -62,13 +76,13 @@ What went with the request number, against `0c4e2fb` (lines of `src/arena_interf
 
 | | Before | After |
 |---|---|---|
-| `transport.py` | 1016 | 433 |
+| `transport.py` | 1016 | 432 |
 | `framing.py` (earlier forms) | 415 | gone |
-| `frame.py` (the frame) | 0 | 429 |
-| `device.py` | 3750 | 3690 |
-| `messages.py` | 4795 | 4733 |
+| `frame.py` (the frame) | 0 | 511 |
+| `device.py` | 3750 | 3717 |
+| `messages.py` | 4795 | 4757 |
 | `strict.py` | 1005 | gone |
-| `testing.py` (simulated controller) | 3595 | 3704 |
+| `testing.py` (simulated controller) | 3595 | 3634 |
 
 Gone from the host: the wait for a quiet line after a timeout, the library's own marker
 requests and their bookkeeping, the repeated first request at connect and its 0.3 s
@@ -79,9 +93,36 @@ built from block reads.
 
 Limits and open points of the branch:
 
-- The frame's boundary is in one module (`frame.py`). The firmware work has open
-  questions on it (escaping the marker, a CRC-32): either is a change there and in the
-  vectors.
+- The frame's boundary is in one module (`frame.py`): the marker, the two-byte forms,
+  the check sum and the reader's three rules.
+- Points the spec's text leaves open, as the firmware has them and the simulated
+  controller follows: the escape byte followed by a marker counts as an unfinished
+  frame, not a bad one; a command that is too long gets status 1 before status 15 is
+  looked at; a command refused with status 15 counts as refused, not as run (the
+  spec's section 8 names only number 0 and too long); a begin that is refused for its
+  length or for the display leaves an open upload as it is, every other begin ends it;
+  the text of status 15 is "An upload is open: commit or cancel it first".
+- Where the simulated controller differs from the firmware: no reply is ever dropped
+  (the seventh counter stays 0), so what the firmware does when USB takes no bytes is
+  not shown by these tests. The simulated controller is a build without the LED scan:
+  the scan's read (`DA`) gets status 15 during an upload, as in such a firmware build.
+- The simulated controller reads commands with the library's own `FrameReader`. What
+  keeps the two from agreeing on one mistake is the vectors file, which the firmware
+  session wrote and the firmware's own parser passes.
+- With many `F5` or `F6` in the data a frame is up to twice as long on the wire (a
+  stream frame of 8131 bytes up to 16261). The frame rates in `PROTOCOL.md` were
+  measured with the earlier form: measure again on a controller, also with such data.
+- A commit that is sent again carries nothing that names its upload. With one program
+  on the port (the rule of this link) the answer is that program's own commit. Two
+  programs that upload through one controller could take each other's answer.
+- A command that gets status 15 outside this library's own upload ends that upload: the
+  library sends a cancel and the command once more. It cannot tell whose upload it was;
+  an upload sent by hand with `send_raw` is ended in the same way.
+- The reader undoes the two-byte forms one byte at a time: about 4 ms for a block of
+  4096 bytes that are all `F5`, against well under 1 ms for other data.
+- The reply timeouts are the library's earlier ones where they are longer than the
+  spec suggests (30 s for a begin, a rename and a delete, where the spec suggests 5 s).
+  The commit waits 10 s, as suggested, and is sent twice.
 - This library still sends at most 21 entries in one SET_AO_LUT and writes at most 45
   bytes in one I2C_TRANSFER, the limits of the earlier form. A frame would carry more.
 - `tests/data/wire_vectors.json` (shared with the JavaScript tools) is still in the
@@ -90,8 +131,17 @@ Limits and open points of the branch:
 - The reply checks that told a late reply from the right one by its content (the same
   panel, the echoed rows, the calibration action) are kept as checks of the controller's
   answer. They are no longer needed against late replies.
-- After a commit whose reply did not come, whether the file is in place is not known
-  (a commit sent again answers status 13): read the file.
+- After a commit whose reply did not come twice, whether the file is in place is not
+  known. The library sends a cancel, as after every upload that failed, so that none
+  is left open; the controller then no longer remembers a commit it did. The way on is
+  to upload again (a new pattern's bytes may be in the staging file, which has no
+  name). A commit must not be sent to learn the outcome: if the first two never
+  arrived, it is the commit.
+- What came before a command is read for at most 0.25 s, but all of it is then gone
+  through: a megabyte of bytes that are no frame holds the next command (a Stop too)
+  for about half a second.
+- A read that the controller refuses for its arguments lights the error glyph, also
+  during an upload; chunks and the commit then get status 10 until a Stop.
 - An upload and an archive hold the device's lock from the first frame to the last, so
   another thread's `stop()` waits until they end. The display is off during both.
 - The request number has 255 values and says nothing about the connection. With the
@@ -100,22 +150,19 @@ Limits and open points of the branch:
   A reply to a request of an earlier connection has 1 chance in 255 of carrying the
   number that waits (the first number of a connection is drawn at random).
 - A `messages.Request` pickled by an earlier version does not load as the same request.
-- The simulated controller does not model the full list of 256 patterns, and it counts
-  a start's 250 ms by its clock, not in passes of the main loop of at most 20 ms.
+- The simulated controller does not model the full list of 256 patterns, nor a USB
+  buffer that fills (the 1 s after which a reply is dropped).
 - `overwrite=True` looks the pattern's id up by name and checks the name again when the
-  upload is open; the controller refuses the commit when its list of files changed
-  after that. A change in between gives `ProtocolError`, and nothing is replaced.
+  upload is open; the list cannot change after that. A change in between gives
+  `ProtocolError`, and nothing is replaced.
 - A file name on the card that is not ASCII is read with a replacement character. When
   two such names come out the same, `archive()` refuses (`ProtocolError`): download the
   patterns by id.
 - The controller lists 256 patterns. An upload to a full list leaves the file on the card
   without an id; `patterns.upload` says so (`ProtocolError`).
 - The archive is built in memory: the card's files and the ZIP, twice the card's size.
-- What the frame cannot tell apart is not the library's to mend: a whole frame inside
-  the bytes of a reply that was cut is read as a reply (see the firmware work's notes
-  on the frame boundary). The library gives the start of a reply up when its request
-  times out; the rest, when it still comes, is then read as bytes that are no frame
-  (`discarded_bytes`), not as one late reply (`stale_replies`).
+- The start of a reply that was cut is dropped before the next command is written
+  (`discarded_bytes`). Its rest, when it still comes, has no marker and is dropped too.
 
 ## What changed against upstream `2f0f248`
 

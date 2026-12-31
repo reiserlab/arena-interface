@@ -15,7 +15,7 @@ import test_hardware as hw
 
 from arena_interface import ArenaState, Device, GrayLevel, Pattern, ProtocolError
 from arena_interface import messages as m
-from arena_interface.frame import FRAME_MARKER, FRAME_OVERHEAD
+from arena_interface.frame import FRAME_MARKER, MAX_COMMAND_LENGTH, FrameReader
 from arena_interface.protocol import Opcode
 from arena_interface.testing import FakeController
 
@@ -51,9 +51,11 @@ def test_a_wrong_option_is_refused(monkeypatch: pytest.MonkeyPatch, text: str) -
 def _command(frame: bytes) -> bytes:
     """The opcode and the arguments in a frame as it was written."""
     assert frame[0] == FRAME_MARKER
-    # The length counts the opcode and the arguments: one whole frame.
-    assert int.from_bytes(frame[1:3], "little") == len(frame) - FRAME_OVERHEAD + 1
-    return frame[4:-2]
+    reader = FrameReader(max_length=MAX_COMMAND_LENGTH)
+    reader.feed(frame)
+    command = reader.next()
+    assert command is not None and len(reader) == 0  # one whole frame
+    return bytes([command.opcode]) + command.body
 
 
 def _stream_ranges(command: bytes, panels: int) -> set[int]:
@@ -130,12 +132,12 @@ def test_no_display_is_asked_for_brighter_than_the_option(
     """Every test that starts a display, run on the simulated controller: the
     range in every all-on, trial and streamed image, and of every upload."""
     monkeypatch.setenv("ARENA_RANGE", str(option))
-    sent: list[bytes] = []
+    written: list[bytes] = []
     uploaded: list[Pattern] = []
 
     def trace(kind: str, data: bytes) -> None:
         if kind == "tx":
-            sent.append(_command(data))
+            written.append(data)
 
     with Device.open(simulate=True, trace=trace) as dev:
         upload = dev.patterns.upload
@@ -154,6 +156,7 @@ def test_no_display_is_asked_for_brighter_than_the_option(
         hw._remove_temp_patterns(dev)
         assert [entry.name for entry in dev.patterns] == before
 
+    sent = [_command(frame) for frame in written]
     all_on = [f for f in sent if f[0] == Opcode.ALL_ON]
     assert len(all_on) == 3 and set(all_on) == {m.all_on(option).command}
     streamed = [f for f in sent if f[0] == Opcode.STREAM_FRAME]

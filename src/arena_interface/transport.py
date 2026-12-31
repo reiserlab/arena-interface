@@ -21,12 +21,14 @@ number of the request that waits only after 255 requests in a row with no
 reply to any of them, and it would be taken only if it also has the same
 opcode.
 
-A frame carries a check sum, and the reader finds a frame by its marker.
-So bytes that are no frame (a reply that was cut, noise) are skipped and
-counted, and what follows them is still read. The controller does the same
-with a command that was not written whole: it finds the next command behind
-it, so the transport may write again at once, after a timeout and after a
-write that did not end.
+A frame carries a check sum, and the reader finds a frame by its marker,
+which stands on the wire nowhere else: inside a frame its value is sent as
+two bytes. So bytes that are no frame (a reply that was cut, noise) are
+skipped and counted, and the next frame is read whatever came before it: a
+cut reply ends at the next marker, and nothing among its bytes can be taken
+for a frame. The controller does the same with a command that was not
+written whole, so the transport may write again at once, after a timeout
+and after a write that did not end.
 
 Traffic is logged at DEBUG level on the ``arena_interface.transport`` logger.
 What the controller sends unasked (text of a debug build) is logged at INFO
@@ -181,6 +183,7 @@ class Transport:
         self.trace: TraceHook | None = trace
         """Function that is given all traffic as bytes, or None."""
         self._reader = FrameReader(on_drop=self._dropped)
+        self._skipped = 0  # bytes that were no frame, not yet in the log
         self._lock = threading.Lock()
         # The number of the request sent last. The first number is drawn, so
         # that a reply still owed to the program that had the port before
@@ -296,10 +299,13 @@ class Transport:
             self._require_port()
             number = next_request_number(self._number)
             frame = encode_frame(number, opcode, body)
-            self._take_early()
-            self._number = number
-            self._write(frame)
-            return self._await(number, opcode, timeout)
+            try:
+                self._take_early()
+                self._number = number
+                self._write(frame)
+                return self._await(number, opcode, timeout)
+            finally:
+                self._say_skipped()
 
     # -- internals --------------------------------------------------------
 
@@ -318,10 +324,18 @@ class Transport:
             _log.exception("the trace function failed (%s, %d bytes)", kind, len(data))
 
     def _dropped(self, data: bytes) -> None:
-        _log.warning(
-            "skipping %d byte(s) from %s that are no frame", len(data), self.name
-        )
+        self._skipped += len(data)
         self._trace("drop", data)
+
+    def _say_skipped(self) -> None:
+        # Once for an exchange: a run of markers is that many pieces.
+        if self._skipped:
+            _log.warning(
+                "skipping %d byte(s) from %s that are no frame",
+                self._skipped,
+                self.name,
+            )
+            self._skipped = 0
 
     def _lost(self, exc: BaseException) -> NoReturn:
         self.close()
@@ -362,8 +376,10 @@ class Transport:
     def _take_early(self) -> None:
         """Take what came since the last exchange: it answers no request to come.
 
-        Afterwards the reader holds nothing: the start of a frame that is
-        not whole is given up too.
+        Afterwards the reader holds nothing. The start of a frame that is
+        not whole is dropped too: its rest, when it still comes, would make
+        a reply that began before the command was written. Without its
+        marker that rest is no frame.
         """
         port = self._require_port()
         try:
@@ -374,8 +390,9 @@ class Transport:
                     break
         except (serial.SerialException, OSError) as exc:
             self._lost(exc)
-        while (frame := self._reader.next(final=True)) is not None:
+        while (frame := self._reader.next()) is not None:
             self._sort(frame, None, None)
+        self._reader.clear()
 
     def _sort(
         self, frame: Frame, number: int | None, opcode: int | None
@@ -416,16 +433,13 @@ class Transport:
         """Wait for the reply that carries ``number`` and ``opcode``."""
         deadline = time.monotonic() + timeout
         while True:
-            # A frame that is not whole is given up when the time is up, and
-            # not before: what follows its marker may then hold the reply.
-            late = time.monotonic() >= deadline
-            frame = self._reader.next(final=late)
+            frame = self._reader.next()
             if frame is not None:
                 reply = self._sort(frame, number, opcode)
                 if reply is not None:
                     return reply
                 continue
-            if late:
+            if time.monotonic() >= deadline:
                 raise DeviceTimeout(
                     f"no response to 0x{opcode:02x} from {self.name} within "
                     f"{timeout:g} s"

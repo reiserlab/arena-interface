@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from arena_interface import DeviceDisconnected, DeviceTimeout, ProtocolError
+from arena_interface import DeviceDisconnected, DeviceTimeout, ProtocolError, testing
 from arena_interface import messages as m
 from arena_interface._crc import crc16_ccitt_false, crc32
 from arena_interface.frame import (
@@ -26,6 +26,7 @@ from arena_interface.frame import (
     encode_frame,
 )
 from arena_interface.protocol import (
+    DURING_UPLOAD,
     MANIFEST_BIN_INDEX,
     MANIFEST_TXT_INDEX,
     PATTERN_BLOCK_MAX,
@@ -117,9 +118,9 @@ def frames(data: bytes) -> list[Frame]:
     reader = FrameReader()
     reader.feed(data)
     found = []
-    while (frame := reader.next(final=True)) is not None:
+    while (frame := reader.next()) is not None:
         found.append(frame)
-    assert reader.discarded == 0
+    assert reader.discarded == 0 and len(reader) == 0
     return found
 
 
@@ -724,14 +725,17 @@ def test_upload_while_displaying_is_refused(
     for request in (m.upload_chunk(0, bytes(4)), m.upload_commit()):
         # The display is asked about first, then whether an upload is open.
         assert send(link, request).status == ErrorCode.DISPLAY_ACTIVE
-    # A display that starts during an upload: the chunk is refused, the
-    # upload stays open, and the chunk is taken after a Stop.
     ok(link, m.stop_display())
     assert send(link, m.upload_commit()).status == ErrorCode.NO_UPLOAD  # none began
+    # No display starts during an upload: the command is refused. The error
+    # glyph can show: the chunk is refused, the upload stays open, and the
+    # chunk is taken after a Stop.
     data = make_test_pattern(2, 10, 1)
     before = ctrl.files["demo_gs16.pat"]
     ok(link, m.upload_begin(1, len(data), crc32(data)))
-    ok(link, m.all_on())
+    assert send(link, m.all_on()).status == ErrorCode.UPLOAD_OPEN
+    assert ctrl.state is ArenaState.ALL_OFF
+    ctrl._show_error(ErrorCode.SD_FILE_ERROR)
     assert send(link, m.upload_chunk(0, data)).status == ErrorCode.DISPLAY_ACTIVE
     assert send(link, m.upload_commit()).status == ErrorCode.DISPLAY_ACTIVE
     ok(link, m.stop_display())
@@ -743,15 +747,16 @@ def test_upload_while_displaying_is_refused(
 
 def test_upload_begin(link: Transport, ctrl: FakeController) -> None:
     assert m.decode_u16(ok(link, m.upload_begin(0, 5, 0))) == UPLOAD_CHUNK_MAX
-    # A begin that is refused for its length or for a display leaves the
-    # open upload as it is; every other begin ends it.
+    # A begin that is refused for its length or for the error glyph leaves
+    # the open upload as it is; every other begin ends it.
     assert raw(link, bytes([0x87, 0, 0, 5, 0, 0, 0])).status == 1  # no CRC-32
-    ok(link, m.all_on())
+    ctrl._show_error(ErrorCode.SD_FILE_ERROR)
     assert send(link, m.upload_begin(0, 5, 0)).status == ErrorCode.DISPLAY_ACTIVE
     ok(link, m.stop_display())
     assert m.decode_u32(ok(link, m.upload_chunk(0, b"hello"))) == 5
     empty = raw(link, bytes([0x87, 0, 0]) + bytes(8))
     assert (empty.status, empty.text) == (1, "Empty upload not supported")
+    assert send(link, m.upload_chunk(5, b"x")).status == ErrorCode.NO_UPLOAD
     assert (
         send(link, m.upload_begin(3, 5, 0)).text == "Index out of range"
     )  # two patterns
@@ -768,11 +773,12 @@ def test_upload_chunks_come_in_order(link: Transport, ctrl: FakeController) -> N
     assert (ahead.status, m.decode_u32(ahead.payload)) == (2, 4096)
     assert m.decode_u32(ok(link, m.upload_chunk(4096, data[4096:8192]))) == 8192
     # The last chunk again (its reply was lost): taken, and not written twice.
-    assert m.decode_u32(ok(link, m.upload_chunk(4096, data[4096:8192]))) == 8192
+    # Its bytes are not compared with the first ones.
+    assert m.decode_u32(ok(link, m.upload_chunk(4096, bytes(4096)))) == 8192
     # An earlier one is not the last one.
     again = send(link, m.upload_chunk(0, data[:4096]))
     assert (again.status, m.decode_u32(again.payload)) == (2, 8192)
-    # Every other command works between chunks.
+    # A read works between chunks.
     assert m.decode_u16(ok(link, m.get_file_count())) == 2
     # More bytes than the upload began with, a chunk without bytes, one too large.
     assert send(link, m.upload_chunk(8192, bytes(4096))).status == 1
@@ -784,9 +790,46 @@ def test_upload_chunks_come_in_order(link: Transport, ctrl: FakeController) -> N
     assert m.decode_u32(ok(link, m.upload_chunk(8192, data[8192:]))) == len(data)
     assert m.decode_u32(ok(link, m.upload_commit())) == crc32(data)
     assert ctrl.pattern_temp == data
-    assert (
-        send(link, m.upload_commit()).status == ErrorCode.NO_UPLOAD
-    )  # as after a lost reply
+
+
+def test_a_commit_may_be_sent_again(link: Transport, ctrl: FakeController) -> None:
+    """With no upload open: the CRC-32 of the last commit that was done."""
+    data = make_test_pattern(2, 10, 1)
+    assert send(link, m.upload_commit()).status == ErrorCode.NO_UPLOAD  # none yet
+    assert m.decode_u32(m.check(upload(link, 1, data)).payload) == crc32(data)
+    sent = len(ctrl.received)
+    for _ in range(3):  # as after a lost reply, and as often as asked
+        assert m.decode_u32(ok(link, m.upload_commit())) == crc32(data)
+    ok(link, m.all_on())  # other commands in between do not end that
+    ok(link, m.stop_display())
+    assert m.decode_u32(ok(link, m.upload_commit())) == crc32(data)
+    assert len(ctrl.received) == sent + 6 and ctrl.files["demo_gs16.pat"] == data
+    # Until the next begin: a commit that then fails leaves none to find.
+    ok(link, m.upload_begin(1, len(data), crc32(data)))
+    assert send(link, m.upload_commit()).status == 7  # no byte was sent
+    assert send(link, m.upload_commit()).status == ErrorCode.NO_UPLOAD
+    # Until a cancel.
+    m.check(upload(link, 1, data))
+    ok(link, m.upload_cancel())
+    assert send(link, m.upload_commit()).status == ErrorCode.NO_UPLOAD
+    # Until a restart.
+    m.check(upload(link, 1, data))
+    ctrl.power_cycle()
+    with Transport(FakePort(ctrl)) as again:
+        assert send(again, m.upload_commit()).status == ErrorCode.NO_UPLOAD
+
+
+def test_a_card_that_does_not_take_a_chunk_ends_the_upload(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.upload_begin(0, 8, crc32(bytes(8))))
+    ok(link, m.upload_chunk(0, bytes(4)))
+    ctrl.sd_card = False
+    refused = send(link, m.upload_chunk(4, bytes(4)))
+    assert (refused.status, refused.text) == (1, "SD write error (card full?)")
+    ctrl.sd_card = True
+    assert send(link, m.upload_chunk(4, bytes(4))).status == ErrorCode.NO_UPLOAD
+    ok(link, m.all_on())  # and other commands run again
 
 
 def test_upload_commit_checks_the_bytes(link: Transport, ctrl: FakeController) -> None:
@@ -802,15 +845,66 @@ def test_upload_commit_checks_the_bytes(link: Transport, ctrl: FakeController) -
     assert ctrl.files == before and ctrl.pattern_temp is None
 
 
-def test_upload_to_a_pattern_whose_list_changed(
+def test_only_stop_uploads_and_reads_run_while_an_upload_is_open(
     link: Transport, ctrl: FakeController
 ) -> None:
+    """Any other command gets status 15, changes nothing and leaves it open."""
     data = make_test_pattern(2, 10, 1)
+    before = dict(ctrl.files)
     ok(link, m.upload_begin(1, len(data), crc32(data)))
     ok(link, m.upload_chunk(0, data))
-    ok(link, m.delete_pattern_file(2))  # the ids may name other files now
-    assert send(link, m.upload_commit()).status == ErrorCode.LIST_CHANGED
-    assert ctrl.files["demo_gs16.pat"] != data
+    records = len(ctrl._telemetry)
+    refused = send(link, m.delete_pattern_file(2))  # the ids would name other files
+    assert (refused.status, refused.text) == (
+        ErrorCode.UPLOAD_OPEN,
+        "An upload is open: commit or cancel it first",
+    )
+    others = sorted(set(range(256)) - DURING_UPLOAD)
+    assert {0x00, 0x01, 0x16, 0x32, 0x71, 0x83, 0x86, 0x8F, 0xC8, 0xFF} <= set(others)
+    for opcode in others:  # the restart, the purge and unknown ones among them
+        reply = raw(link, bytes([opcode]))
+        assert reply.status == ErrorCode.UPLOAD_OPEN, hex(opcode)
+        assert reply.opcode == opcode
+    assert ctrl.files == before and ctrl.state is ArenaState.ALL_OFF
+    assert ctrl.last_error is None  # no error glyph for an opcode the build lacks
+    assert len(ctrl._telemetry) == records
+    # A command that is too long is refused for that, as always.
+    long = raw(link, bytes([Opcode.ALL_ON]) + bytes(MAX_PLAIN_LENGTH))
+    assert (long.status, long.text) == (1, "Command too long")
+    # Stop and the reads run (a read may refuse its arguments). The LED
+    # scan's read is on the list only in a build that has the scan.
+    ok(link, m.stop_display())
+    assert raw(link, bytes([0xDA])).status == ErrorCode.UPLOAD_OPEN
+    assert ctrl.last_error is None
+    runs = testing._DURING_UPLOAD
+    assert runs == DURING_UPLOAD - {0xDA} and runs <= set(testing._HANDLERS)
+    for opcode in sorted(runs - {0x30, 0x87, 0x89, 0x8B, 0x8D}):
+        assert raw(link, bytes([opcode])).status != ErrorCode.UPLOAD_OPEN, hex(opcode)
+    assert m.decode_pattern_filename(ok(link, m.get_pattern_filename(1))) == (
+        "demo_gs16.pat"
+    )
+    # Counted as refused, not as run: all of them, and the long one.
+    counters = m.decode_link_counters(ok(link, m.get_link_counters()))
+    assert counters.refused == 1 + len(others) + 1 + 1
+    # The two Qwiic reads are run, and this board has no code for them:
+    # unknown command, the error glyph. The commit waits for a Stop (status
+    # 10). The upload is still open.
+    assert ctrl.last_error is ErrorCode.UNKNOWN_CMD
+    assert ctrl.state is ArenaState.ERROR_DISPLAY
+    assert send(link, m.upload_commit()).status == ErrorCode.DISPLAY_ACTIVE
+    ok(link, m.stop_display())
+    assert m.decode_u32(ok(link, m.upload_commit())) == crc32(data)
+    assert ctrl.files["demo_gs16.pat"] == data
+    ok(link, m.delete_pattern_file(2))
+
+
+def test_the_reads_of_an_upload_are_the_get_commands() -> None:
+    """Section 7 of the wire format: every command the firmware names GET_."""
+    reads = {int(op) for op in Opcode if op.name.startswith("GET_")}
+    assert reads <= DURING_UPLOAD
+    # 0xDA is the LED scan's read, which this library does not have.
+    assert DURING_UPLOAD - reads == {0x30, 0x87, 0x89, 0x8B, 0x8D, 0xDA}
+    assert len(DURING_UPLOAD) == 46
 
 
 def test_upload_ends_by_itself(link: Transport, ctrl: FakeController) -> None:
@@ -821,6 +915,8 @@ def test_upload_ends_by_itself(link: Transport, ctrl: FakeController) -> None:
     wait(29.0)  # counted from the last chunk
     ok(link, m.upload_chunk(4, bytes(4)))
     wait(31.0)
+    ok(link, m.all_on())  # other commands run again
+    ok(link, m.stop_display())
     assert send(link, m.upload_commit()).status == ErrorCode.NO_UPLOAD
     # A cancel, a new begin and a restart end it too; a cancel is always fine.
     ok(link, m.upload_begin(0, 8, 0))
@@ -1412,7 +1508,8 @@ def test_fingerprints_compare_with_the_stored_panel_image(
     before = inventory(link)
     ok(link, m.program_panel(3))
     # Programming changes the panel, not what the inventory holds.
-    assert inventory(link) == replace(before, age_ms=inventory(link).age_ms)
+    now = inventory(link)
+    assert now == replace(before, age_ms=now.age_ms)
     inv = m.decode_panel_inventory(
         ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
     )
@@ -1482,65 +1579,49 @@ VECTORS = json.loads(
 
 
 @pytest.mark.parametrize("sequence", VECTORS["sequences"], ids=lambda s: s["name"][:60])
-def test_the_parser_runs_the_sequences_of_the_wire_format(sequence: dict) -> None:
-    """What the host writes and when; which commands run, and the last one by when.
-
-    A look at the input every millisecond, as the firmware session's model
-    of the parser has it. The rule that one late pass of the main loop
-    counts 20 ms at most has nothing to act on here.
-    """
+def test_the_controller_runs_the_sequences_of_the_wire_format(sequence: dict) -> None:
+    """What the host writes; which commands run, each when its last byte is read."""
     ctrl = FakeController()
-    start = time.monotonic()
-    now = [start]
-    ctrl._clock = lambda: now[0]
-    writes = [(at, bytes.fromhex(data)) for at, data in sequence["writes"]]
     ran: list[tuple[int, int, str]] = []
     last_at = None
-    for ms in range(writes[-1][0] + 600):
-        now[0] = start + ms / 1000
-        out = b"".join(ctrl.feed(data) for at, data in writes if at == ms)
-        out += ctrl.feed(b"")
-        for reply in frames(out):
+    for at, data in sequence["writes"]:
+        for reply in frames(ctrl.feed(bytes.fromhex(data))):
             ran.append((reply.request, reply.opcode, ctrl.received[len(ran)][1:].hex()))
-            last_at = ms
+            last_at = at
     assert ran == [tuple(entry) for entry in sequence["expect"]]
     assert last_at is not None and last_at <= sequence["last_by_ms"]
+    assert len(ctrl.received) == len(ran)
 
 
-def test_a_frame_that_stays_incomplete_is_given_up(ctrl: FakeController) -> None:
-    """250 ms after its marker was read, without a reply, and counted."""
+def test_a_frame_that_stays_incomplete_waits(ctrl: FakeController) -> None:
+    """As long as it must: no time ends it, the next marker does."""
     whole = encode_frame(7, Opcode.GET_CONTROLLER_INFO)
     payload = bytes(stream_frame_size(20, GrayLevel.GS2))
-    cut_off = encode_frame(6, Opcode.STREAM_FRAME, payload)[:500]
+    stream = encode_frame(6, Opcode.STREAM_FRAME, payload)
     wait = _own_clock(ctrl)
-    assert ctrl.feed(cut_off) == b""
-    wait(0.1)
-    # A whole command behind it waits: its bytes could be the frame's rest.
-    assert ctrl.feed(whole) == b""
-    wait(0.1)
-    assert ctrl.feed(b"") == b""
-    wait(0.1)
-    (reply,) = frames(ctrl.feed(b""))
+    assert ctrl.feed(stream[:500]) == b""
+    wait(10.0)
+    assert ctrl.feed(b"") == b"" and ctrl.received == []
+    # A whole command behind it is run at once: its marker ends the frame.
+    (reply,) = frames(ctrl.feed(whole))
     assert (reply.request, reply.opcode) == (7, Opcode.GET_CONTROLLER_INFO)
     assert ctrl.received == [bytes([Opcode.GET_CONTROLLER_INFO])]
     counters = m.decode_link_counters(ctrl._link_counters(b"").payload)
-    assert (counters.given_up, counters.frames_run, counters.replies_sent) == (1, 1, 1)
-    assert counters.bytes_dropped == len(cut_off)
-    # Two starts that are given up in one look count as one.
+    assert (counters.unfinished_frames, counters.bad_frames) == (1, 0)
+    assert (counters.commands_run, counters.replies_sent) == (1, 1)
+    assert counters.bytes_dropped == 500
+    # Two starts and then a command: two unfinished frames.
     two = FakeController()
-    wait = _own_clock(two)
-    assert two.feed(cut_off[:20] + cut_off[:20]) == b""
-    wait(0.3)
-    assert two.feed(b"") == b""
+    assert len(frames(two.feed(stream[:20] + stream[:20] + whole))) == 1
     counters = m.decode_link_counters(two._link_counters(b"").payload)
-    assert (counters.given_up, counters.bytes_dropped) == (1, 40)
-    # A frame that comes in pieces is whole as long as each start has its time.
+    assert (counters.unfinished_frames, counters.bytes_dropped) == (2, 40)
+    # A frame that comes in two pieces a long time apart is whole.
     slow = FakeController()
     wait = _own_clock(slow)
-    for byte in whole[:-1]:
-        assert slow.feed(bytes([byte])) == b""
-        wait(0.03)
-    assert frames(slow.feed(whole[-1:]))[0].opcode == Opcode.GET_CONTROLLER_INFO
+    assert slow.feed(stream[:500]) == b""
+    wait(2.0)
+    (reply,) = frames(slow.feed(stream[500:]))
+    assert (reply.request, reply.opcode, reply.body[0]) == (6, Opcode.STREAM_FRAME, 0)
 
 
 def test_a_damaged_frame_is_not_run(ctrl: FakeController) -> None:
@@ -1550,7 +1631,8 @@ def test_a_damaged_frame_is_not_run(ctrl: FakeController) -> None:
     assert ctrl.state is ArenaState.ALL_OFF and ctrl.received == []
     (reply,) = frames(ctrl.feed(encode_frame(6, Opcode.GET_LINK_COUNTERS)))
     counters = m.decode_link_counters(reply.body[1:])
-    assert (counters.bad_checksums, counters.frames_run) == (1, 1)
+    assert (counters.bad_frames, counters.commands_run) == (1, 1)
+    assert (counters.unfinished_frames, counters.replies_dropped) == (0, 0)
     assert counters.bytes_dropped == len(damaged)
 
 
@@ -1558,7 +1640,7 @@ def test_a_command_with_request_number_0_is_not_run(ctrl: FakeController) -> Non
     assert ctrl.feed(encode_frame(UNASKED, Opcode.ALL_ON)) == b""
     assert ctrl.state is ArenaState.ALL_OFF and ctrl.received == []
     counters = m.decode_link_counters(ctrl._link_counters(b"").payload)
-    assert (counters.refused, counters.frames_run, counters.replies_sent) == (1, 0, 0)
+    assert (counters.refused, counters.commands_run, counters.replies_sent) == (1, 0, 0)
 
 
 def test_a_plain_command_that_is_too_long_is_refused(
@@ -1571,7 +1653,7 @@ def test_a_plain_command_that_is_too_long_is_refused(
     assert ctrl.state is ArenaState.ALL_OFF and ctrl.last_error is None
     counters = m.decode_link_counters(ok(link, m.get_link_counters()))
     assert counters.refused == 1
-    assert counters.version == 1 and len(counters.raw) == 25
+    assert counters.version == 2 and len(counters.raw) == 29  # seven numbers
 
 
 def test_replies_carry_the_request_number_and_the_opcode(ctrl: FakeController) -> None:

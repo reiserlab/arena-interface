@@ -236,6 +236,7 @@ class Device:
         # Frames of the pattern that is open: None = not known (ask the
         # controller), 0 = none is open.
         self._frame_count: int | None = None
+        self._uploading = False  # an upload of this program is open
         # A command that changes the active rows was sent and its outcome
         # is not known: read the setting before the shape is used.
         self._rows_stale = False
@@ -434,8 +435,18 @@ class Device:
                 return
             if self.all_off_on_close:
                 req = m.all_off()
+                link = self._transport
                 try:
-                    self._transport.request(req.opcode, req.body, timeout=CLOSE_TIMEOUT)
+                    reply = link.request(req.opcode, req.body, timeout=CLOSE_TIMEOUT)
+                    if reply.status == ErrorCode.UPLOAD_OPEN:
+                        # An upload that was left open: ended, as in _send.
+                        # A cancel without a reply may have run all the same.
+                        with contextlib.suppress(DeviceTimeout, CommandError):
+                            self._end_left_upload(link, CLOSE_TIMEOUT)
+                        reply = link.request(
+                            req.opcode, req.body, timeout=CLOSE_TIMEOUT
+                        )
+                    m.check(reply)
                 except DeviceError as exc:
                     _log.warning(
                         "ALL_OFF was not confirmed when closing %s; the display "
@@ -493,9 +504,9 @@ class Device:
         """Bytes received since the port was opened that were no frame.
 
         Part of a reply, or noise: skipped, and what follows is still read.
-        Text a debug build sends unasked counts here too when only its
-        first part had arrived as the next command went out. A reconnect
-        opens the port anew and starts at 0.
+        A frame counts here too (a late reply, text a debug build sends
+        unasked) when only its first part had arrived as the next command
+        went out. A reconnect opens the port anew and starts at 0.
         """
         return self._transport.discarded
 
@@ -1663,8 +1674,22 @@ class Device:
             if not self._transport.is_open:
                 raise DeviceDisconnected(f"{self._port_name} is closed")
             self._settle_rows(req.opcode)
-            reply = self._transport.request(req.opcode, req.body, timeout=req.timeout)
+            link = self._transport
+            reply = link.request(req.opcode, req.body, timeout=req.timeout)
+            if reply.status == ErrorCode.UPLOAD_OPEN and not self._uploading:
+                # An upload is open that is not this program's (one that
+                # was left behind): it is ended. The command changed
+                # nothing, so it is sent once more.
+                self._end_left_upload(link)
+                reply = link.request(req.opcode, req.body, timeout=req.timeout)
         return m.check(reply) if check else reply
+
+    def _end_left_upload(self, link: Transport, timeout: float | None = None) -> None:
+        """Cancel an upload that is open and is not this program's."""
+        _log.warning("%s: an upload was left open; it is canceled", self._port_name)
+        cancel = m.upload_cancel()
+        wait = cancel.timeout if timeout is None else timeout
+        m.check(link.request(cancel.opcode, cancel.body, timeout=wait))
 
     def _upload(
         self, target: int, data: bytes, begun: Callable[[], None] | None = None
@@ -1678,14 +1703,20 @@ class Device:
         Returns:
             The CRC-32 of the bytes the controller wrote.
 
+        A commit whose reply does not come is sent again: the controller
+        then answers with the CRC-32 of the commit it did, or with
+        ``ErrorCode.NO_UPLOAD`` when it did none.
+
         Raises:
             CommandError: The controller refused: a display runs
                 (``ErrorCode.DISPLAY_ACTIVE``), there is no card, the bytes
-                written do not match (status 7), or the pattern list changed
-                since the upload began (``ErrorCode.LIST_CHANGED``).
+                written do not match (status 7), or the controller knows
+                of no commit (``ErrorCode.NO_UPLOAD`` to a commit sent
+                again: it was not done, or the controller restarted after
+                it): upload again.
             DeviceTimeout: A reply did not come. When it is the commit's,
-                whether the file is in place is not known, and the text
-                says so: read the file back.
+                twice, whether the file is in place is not known, and the
+                text says so: upload again.
             ProtocolError: A reply does not fit the upload.
         """
         data = as_bytes(data)
@@ -1694,6 +1725,7 @@ class Device:
         self._gate(begin)
         # The commit closes the pattern that is open, whatever the target.
         self._frame_count = None
+        self._uploading = True
         try:
             largest = m.decode_u16(self._send(begin).payload)
             if not 1 <= largest <= UPLOAD_CHUNK_MAX:
@@ -1703,7 +1735,7 @@ class Device:
             offset = jumps = 0
             while offset < len(data):
                 piece = data[offset : offset + largest]
-                reply = self._send_chunk(m.upload_chunk(offset, piece))
+                reply = self._send_twice(m.upload_chunk(offset, piece))
                 if reply.status == 2:
                     # Not the place the controller is at: it says where.
                     expected = m.decode_u32(reply.payload)
@@ -1723,27 +1755,36 @@ class Device:
                     )
                 offset = after
             try:
-                stored = m.decode_u32(self._send(m.upload_commit()).payload)
+                # The commit may have been done and its reply lost: a second
+                # one finds no upload open and gets the CRC-32 of the first.
+                done = self._send_twice(m.upload_commit())
             except DeviceTimeout as exc:
                 raise DeviceTimeout(
                     f"upload: {exc}. Whether the file is in place is not "
-                    "known: read it back"
+                    "known: upload again"
                 ) from exc
+            stored = m.decode_u32(m.check(done).payload)
         except BaseException:
+            # None is left open, whatever failed. After a commit that got no
+            # reply this also ends what the controller remembers of it: the
+            # way on is a new upload, not a question.
             with contextlib.suppress(DeviceError):
                 self._send(m.upload_cancel())
             raise
+        finally:
+            self._uploading = False
         if stored != crc:
             raise ProtocolError(
                 f"stored file CRC 0x{stored:08x} differs from 0x{crc:08x}"
             )
         return stored
 
-    def _send_chunk(self, request: Request) -> Response:
-        """Send a chunk; when its reply does not come, send it again.
+    def _send_twice(self, request: Request) -> Response:
+        """Send a chunk or the commit; when its reply does not come, once more.
 
         The controller takes the last chunk a second time without writing
-        it twice, and answers with the same offset.
+        it twice, and answers with the same offset. To a commit sent again
+        it answers with the CRC-32 of the commit it did.
         """
         for left in range(CHUNK_TRIES - 1, -1, -1):
             try:
@@ -2100,9 +2141,7 @@ class PatternLibrary:
         Raises:
             FileExistsError: If the name exists and ``overwrite`` is False.
             CommandError: The controller refused the upload: a display runs
-                (``ErrorCode.DISPLAY_ACTIVE``), there is no card, or the
-                card's files changed while an existing pattern was being
-                replaced (``ErrorCode.LIST_CHANGED``).
+                (``ErrorCode.DISPLAY_ACTIVE``), or there is no card.
             ProtocolError: The card's files changed between the look-up of
                 the name and the begin of the upload; nothing was replaced.
             ValueError: If the name is invalid, the pattern does not match
@@ -2970,10 +3009,11 @@ class Diagnostics:
     def link_counters(self) -> LinkCounters:
         """What the controller counted on the link since it started.
 
-        Frames run, check sums that did not match, starts of a frame it gave
-        up, commands it refused before they ran, bytes outside frames, and
-        replies sent. For this side of the link see ``Device.stale_replies``
-        and ``Device.discarded_bytes``.
+        Commands run, bad frames (check sum, length or escape wrong),
+        frames that the next one ended before their last byte, commands
+        refused before they ran, bytes outside good frames, replies sent
+        and replies dropped (not read for 1 s). For this side of the link
+        see ``Device.stale_replies`` and ``Device.discarded_bytes``.
         """
         return m.decode_link_counters(self._dev._send(m.get_link_counters()).payload)
 

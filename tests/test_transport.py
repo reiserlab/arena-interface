@@ -208,14 +208,22 @@ def test_timeout_is_a_device_error_and_builtin_timeout() -> None:
 
 
 def test_part_of_a_reply_and_nothing_more_is_a_timeout() -> None:
-    port = ScriptedPort(lambda data: answer(data, payload=bytes(8))[:-3])
+    part: list[bytes] = []
+
+    def handler(data: bytes) -> bytes:
+        part.append(answer(data, payload=bytes(8))[:-3])
+        return part[0]
+
+    port = ScriptedPort(handler)
     t = Transport(port)
     with pytest.raises(DeviceTimeout):
         t.request(0x88, b"\x01\x00", timeout=0.05)
     assert t.is_open
-    assert t.discarded == 13  # given up when the time was up
+    assert t.discarded == 0  # the start waits: no time ends a frame
     port.handler = echo_handler()
     assert t.request(0x88, b"\x01\x00").ok
+    # Dropped before the next command went out: it cannot be its reply.
+    assert t.discarded == len(part[0]) and t.stale == 0
 
 
 def test_a_whole_reply_behind_a_cut_one_is_found() -> None:
@@ -229,28 +237,100 @@ def test_a_whole_reply_behind_a_cut_one_is_found() -> None:
     assert t.discarded == 20 and t.stale == 0
 
 
-def test_a_reply_behind_a_start_that_stays_incomplete_is_found_at_the_end() -> None:
-    # A marker and a length of 4000 that nothing follows: the reader waits
-    # for the rest, and gives the start up when the time is up.
+def test_a_reply_behind_a_start_that_stays_incomplete_is_found_at_once() -> None:
+    # A marker and a length of 4000 that nothing follows: the reply's marker
+    # ends that frame.
     port = ScriptedPort(lambda data: b"\xf5\xa0\x0f" + answer(data))
     t = Transport(port)
     started = time.monotonic()
-    assert t.request(0x30, timeout=0.1).ok
-    assert 0.09 < time.monotonic() - started < 0.5
+    assert t.request(0x30, timeout=1.0).ok
+    assert time.monotonic() - started < 0.5
     assert t.discarded == 3
 
 
-def test_a_damaged_reply_is_not_taken() -> None:
+def test_a_reply_inside_a_cut_one_is_not_taken(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A block read whose data are a whole reply to the next request.
+
+    The block's reply is cut behind them and the time runs out. The bytes
+    still held then are an old refresh rate, framed for the request that
+    comes next. On the wire their marker is two bytes: no frame begins
+    there.
+    """
+    _numbered(monkeypatch, 6)
+    old = response(8, 0x17, payload=(200).to_bytes(2, "little"))
+    block = response(7, 0x8C, payload=bytes(12) + old + bytes(50))
+    assert block.count(0xF5) == 1
+    replies = [block[:40], response(8, 0x17, payload=(400).to_bytes(2, "little"))]
+    port = ScriptedPort(lambda data: replies.pop(0))
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout):
+        t.request(0x8C, bytes(8), timeout=0.05)
+    assert t.request(0x17).payload == (400).to_bytes(2, "little")
+    assert (t.stale, t.discarded) == (0, 40)
+
+
+def test_a_late_reply_in_two_pieces_around_the_next_request() -> None:
+    """Its start is dropped as the next command goes out; its rest is no frame."""
+    late: list[bytes] = []
+
     def handler(data: bytes) -> bytes:
-        reply = bytearray(answer(data, payload=b"\x90\x01"))
-        reply[6] ^= 0x04  # one bit of the payload
-        return bytes(reply)
+        if not late:
+            late.append(answer(data, payload=b"old"))
+            return late[0][:4]
+        return late[0][4:] + answer(data, payload=b"new")
 
     port = ScriptedPort(handler)
     t = Transport(port)
     with pytest.raises(DeviceTimeout):
         t.request(0x17, timeout=0.05)
-    assert t.is_open and t.stale == 0 and t.discarded == 10
+    assert t.request(0x17).payload == b"new"
+    assert (t.stale, t.discarded) == (0, len(late[0]))
+
+
+def test_a_reply_that_began_before_the_command_cannot_answer_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Also when it carries the command's number and opcode.
+
+    A reply of an earlier connection, with the number this connection draws
+    for its first command: its first bytes wait in the port, its rest comes
+    behind the command.
+    """
+    _numbered(monkeypatch, 6)
+    old = response(7, 0x17, payload=(200).to_bytes(2, "little"))
+    port = ScriptedPort()
+    port.push(old[:4])
+    port.handler = lambda data: (
+        old[4:] + answer(data, payload=(400).to_bytes(2, "little"))
+    )
+    t = Transport(port)
+    reply = t.request(0x17)
+    assert (reply.request, reply.payload) == (7, (400).to_bytes(2, "little"))
+    assert (t.stale, t.discarded) == (0, len(old))
+    # Whole before the command: a reply that no request waits for.
+    port.push(response(8, 0x17, payload=(200).to_bytes(2, "little")))
+    assert t.request(0x17).payload == (400).to_bytes(2, "little")
+    assert t.stale == 1
+
+
+@pytest.mark.parametrize("last", [6, 0xF4, 0xF5])  # the numbers F5, F6: sent as two
+def test_a_damaged_reply_is_not_taken(
+    monkeypatch: pytest.MonkeyPatch, last: int
+) -> None:
+    _numbered(monkeypatch, last)
+    sent: list[bytes] = []
+
+    def handler(data: bytes) -> bytes:
+        reply = bytearray(answer(data, payload=b"\x90\x01"))
+        reply[-3] ^= 0x04  # one bit of the payload
+        sent.append(bytes(reply))
+        return sent[0]
+
+    port = ScriptedPort(handler)
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout):
+        t.request(0x17, timeout=0.05)
+    assert t.is_open and t.stale == 0 and t.discarded == len(sent[0])
 
 
 def test_noise_before_a_reply_is_skipped(caplog: pytest.LogCaptureFixture) -> None:
@@ -260,6 +340,19 @@ def test_noise_before_a_reply_is_skipped(caplog: pytest.LogCaptureFixture) -> No
         assert t.request(0x30).ok
     assert t.discarded == 3
     assert "skipping 3 byte(s)" in caplog.text
+
+
+def test_a_run_of_markers_is_one_line_in_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each marker ends the frame before it: 500 pieces, one warning."""
+    port = ScriptedPort(lambda data: b"\xf5" * 500 + answer(data))
+    t = Transport(port)
+    with caplog.at_level(logging.WARNING):
+        assert t.request(0x30).ok
+    lines = [r.getMessage() for r in caplog.records if "no frame" in r.getMessage()]
+    assert len(lines) == 1 and "skipping 500 byte(s)" in lines[0]
+    assert t.discarded == 500
 
 
 def test_a_port_that_never_runs_empty_does_not_hold_a_request_for_good(
@@ -450,12 +543,12 @@ def test_stop_runs_behind_a_command_whose_write_was_interrupted() -> None:
             t.request(Opcode.STREAM_FRAME, bytes(stream_frame_size(20, GrayLevel.GS2)))
         assert t.is_open
         port.write = real_write  # type: ignore[method-assign]
-        # The cut frame is given up 250 ms after its marker; the Stop is found
-        # behind it and runs. No wait by the host, no closed port.
+        # The Stop's marker ends the cut frame, and the Stop runs. No wait
+        # by the host, no closed port.
         assert t.request(Opcode.STOP_DISPLAY).ok
         assert t.stale == 0 and t.discarded == 0
         counters = t.request(Opcode.GET_LINK_COUNTERS).payload
-        assert int.from_bytes(counters[9:13], "little") == 1  # given up
+        assert int.from_bytes(counters[9:13], "little") == 1  # unfinished frames
 
 
 def test_interrupted_wait_for_a_reply_is_followed_by_the_next_request() -> None:
@@ -480,14 +573,18 @@ def test_port_that_takes_part_of_the_bytes_gets_the_rest() -> None:
     port = ScriptedPort()
     taken = bytearray()
 
+    whole: list[int] = []
+
     def short_write(data: bytes) -> int:
+        whole.append(len(data))
         taken.extend(data[:3])
-        if len(taken) == 9:
+        if len(taken) == whole[0]:
             port.push(answer(bytes(taken)))
         return min(3, len(data))
 
     port.write = short_write  # type: ignore[method-assign]
     assert Transport(port).request(0x16, b"\x90\x01", timeout=0.2).ok
+    assert len(whole) == -(-whole[0] // 3)  # in pieces of three bytes
     sent = command(bytes(taken))
     assert (sent.opcode, sent.body) == (0x16, b"\x90\x01")
 
@@ -565,8 +662,9 @@ def test_trace_shows_what_a_timeout_left_behind() -> None:
     t = Transport(port, trace=hook)
     with pytest.raises(DeviceTimeout):
         t.request(0x88, b"\x01\x00", timeout=0.05)
-    assert [kind for kind, _ in events] == ["tx", "drop", "drop"]
-    assert (
-        b"".join(data for kind, data in events if kind == "drop")
-        == (answer(port.written[0], payload=bytes(8))[:5])
-    )
+    assert [kind for kind, _ in events] == ["tx"]  # the start still waits
+    port.handler = echo_handler()
+    assert t.request(0x30).ok
+    # Dropped before the next command is written.
+    assert [kind for kind, _ in events] == ["tx", "drop", "tx", "rx"]
+    assert events[1][1] == answer(port.written[0], payload=bytes(8))[:5]

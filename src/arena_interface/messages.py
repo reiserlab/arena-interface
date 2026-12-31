@@ -79,6 +79,9 @@ SD_TIMEOUT = 30.0
 #: the 30 s after which the controller ends an upload that gets no chunk, so
 #: that a chunk whose reply did not come can be sent again.
 UPLOAD_CHUNK_TIMEOUT = 5.0
+#: Reply timeout (s) of the commit of an upload. A commit whose reply did not
+#: come is sent again.
+UPLOAD_COMMIT_TIMEOUT = 10.0
 #: Timeout (s) for formatting the SD card.
 PURGE_TIMEOUT = 180.0
 #: Timeout (s) for programming or verifying one panel over SPI ISP.
@@ -634,7 +637,10 @@ def upload_begin(target: int, size: int, crc32: int) -> Request:
     """Begin the upload of a file (UPLOAD_BEGIN); it ends an upload left open.
 
     The bytes follow in ``upload_chunk`` commands, and ``upload_commit``
-    puts the file in place: until then the target is as it was.
+    puts the file in place: until then the target is as it was. While the
+    upload is open the controller runs only Stop, the upload commands and
+    reads (``DURING_UPLOAD``); any other command gets
+    ``ErrorCode.UPLOAD_OPEN`` and changes nothing.
 
     Args:
         target: 0 for the staging file, which SET_PATTERN_FILENAME then
@@ -688,12 +694,27 @@ def upload_commit() -> Request:
     The controller checks the size and the CRC-32 of the bytes written
     against those of ``upload_begin`` first. The reply is the CRC-32 of the
     bytes written.
+
+    A commit may be sent again when its reply did not come. With no upload
+    open the controller then answers with the CRC-32 of the last commit it
+    did (until the next begin, cancel or restart), or with
+    ``ErrorCode.NO_UPLOAD``: it knows of no commit. After a restart the
+    file may be in place all the same: read it back, or begin again. A
+    commit sent again while the upload is still open is the commit.
     """
-    return _cmd(Opcode.UPLOAD_COMMIT, timeout=SD_TIMEOUT, requires=Feature.FRAMED_LINK)
+    return _cmd(
+        Opcode.UPLOAD_COMMIT,
+        timeout=UPLOAD_COMMIT_TIMEOUT,
+        requires=Feature.FRAMED_LINK,
+    )
 
 
 def upload_cancel() -> Request:
-    """Drop the upload that is open, if one is (UPLOAD_CANCEL)."""
+    """Drop the upload that is open, if one is (UPLOAD_CANCEL).
+
+    Status 0 also when none is open. A host that gets
+    ``ErrorCode.UPLOAD_OPEN`` and has no upload of its own sends this.
+    """
     return _cmd(
         Opcode.UPLOAD_CANCEL,
         timeout=UPLOAD_CHUNK_TIMEOUT,
@@ -1800,43 +1821,48 @@ class LinkCounters:
     """What the controller counted on the link since it started.
 
     Attributes:
-        version: Version of the record (1).
-        frames_run: Command frames that were whole and were run.
-        bad_checksums: Starts of a frame whose check sum did not match. A
-            marker value inside random bytes can look like a start, so this
-            can be more than the number of damaged frames.
-        given_up: Starts of a frame that stayed incomplete for 250 ms.
-        refused: Commands refused before they ran (request number 0, or
-            too long for the command).
-        bytes_dropped: Bytes that belonged to no frame.
-        replies_sent: Replies handed to USB.
+        version: Version of the record (2).
+        commands_run: Command frames that were whole and were run.
+        bad_frames: Frames whose check sum, length or escape was wrong.
+        unfinished_frames: Frames that the next marker ended before their
+            last byte.
+        refused: Commands refused before they ran (request number 0, too
+            long for the command, or not allowed while an upload is open).
+        bytes_dropped: Bytes, as received, that were part of no good frame.
+        replies_sent: Replies sent whole.
+        replies_dropped: Replies dropped because USB did not take them
+            (the host did not read for 1 s).
         raw: The reply as it came.
     """
 
     version: int
-    frames_run: int
-    bad_checksums: int
-    given_up: int
+    commands_run: int
+    bad_frames: int
+    unfinished_frames: int
     refused: int
     bytes_dropped: int
     replies_sent: int
+    replies_dropped: int
     raw: bytes = field(default=b"", repr=False, compare=False)
 
 
 def decode_link_counters(payload: bytes) -> LinkCounters:
-    """Decode a GET_LINK_COUNTERS reply (a version byte, then six u32).
+    """Decode a GET_LINK_COUNTERS reply (a version byte, then seven u32).
 
-    A later version of the record may be longer: what follows the six
+    A later version of the record may be longer: what follows the seven
     counters is kept in ``raw`` and not read.
 
     Raises:
-        ProtocolError: The reply is shorter than version 1 of the record.
+        ProtocolError: The reply is shorter than version 2 of the record,
+            or names an earlier version.
     """
     c = _Cursor(payload, "link counters")
     version = c.u8()
-    run, bad, given_up, refused, dropped, sent = (c.u32() for _ in range(6))
+    if version < 2:
+        raise ProtocolError(f"link counters: version {version} of the record")
+    run, bad, unfinished, refused, dropped, sent, lost = (c.u32() for _ in range(7))
     return LinkCounters(
-        version, run, bad, given_up, refused, dropped, sent, raw=bytes(payload)
+        version, run, bad, unfinished, refused, dropped, sent, lost, raw=bytes(payload)
     )
 
 

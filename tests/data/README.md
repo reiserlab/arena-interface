@@ -14,23 +14,27 @@ node tests/data/make_js_reference.js "$PWD" [path/to/pat-encoder.js]
 
 ## command_frame_vectors.json
 
-The test vectors of the controller link's wire format, version 1a (the
-command frame: marker, length, request number, opcode, body, check sum), as
-the firmware session wrote them on 2026-12-31 with a Python model of the
-controller's rules. `frames` are whole frames in both directions; `sequences`
-are writes with their times in milliseconds and the commands a controller
-runs for them. `tests/test_frame.py` checks the library's encoder and its
-reader of replies against the frames and against the sequences that need no
-clock, and that the file is this copy (SHA-256
-`41e2872f85c918b572fe9d4d97a385ef0b3afc862dad1bc1d05b4dcc7ddd3a4d`).
-`tests/test_fake_port.py` runs all the sequences, with their times, on the
-simulated controller, which reads commands by the controller's rules.
+The test vectors of the controller link's wire format, version 2 (the
+command frame: marker, length, request number, opcode, body, check sum,
+with the marker's value and the escape byte sent as two bytes behind the
+marker), as the firmware session wrote them on 2026-12-31. `frames` are
+whole frames in both directions (`body` before escaping, `frame` as on the
+wire); `sequences` are writes with their times in milliseconds and the
+commands a controller runs for them; `replies` are byte streams and the
+frames a host's reader finds in them. `tests/test_frame.py` checks the
+library's encoder and its reader against all three lists, and that the file
+is this copy (SHA-256
+`1bb0d197bc81b4e974a2215f5a3dc86b30c8c73cd188f6f15ffb48e75c0af893`).
+`tests/test_fake_port.py` runs the sequences on the simulated controller.
+The times of the writes do not matter: no rule of version 2 has a time in
+it.
 
-Source: `command-frame-vectors-2026-12-31.json` of 2026-12-31 10:23, written
-by `make_vectors.py` of the firmware session's design folder next to
-`command-frame-spec-2026-12-31.md` (wire format version 1a; neither file is
-in a repository yet). The vectors come from a model of the rules, not from
-firmware on a board. A change of the wire format comes with a new file.
+Source: `command-frame-vectors-v2-2026-12-31.json` of 2026-12-31 12:07,
+written by `make_vectors.py` of the firmware session's design folder
+(`command-frame-v2-2026-12-31`), next to `command-frame-spec-v2-2026-12-31.md`
+(neither file is in a repository yet). The encoder and the reader in that
+script are written from the spec's text and share no code with the firmware
+or with this library. A change of the wire format comes with a new file.
 
 ## wire_vectors.json
 

@@ -41,7 +41,6 @@ import serial
 
 from ._crc import crc8_autosar, crc16_ccitt_false, crc32
 from .frame import (
-    FRAME_MARKER,
     LONG_COMMANDS,
     MAX_COMMAND_LENGTH,
     MAX_PLAIN_LENGTH,
@@ -49,7 +48,7 @@ from .frame import (
     UNASKED,
     UNASKED_TEXT,
     Frame,
-    crc16,
+    FrameReader,
     encode_frame,
 )
 from .messages import INVENTORY_PAGE_PANELS, FirmwareRecord, Requirement
@@ -58,6 +57,7 @@ from .protocol import (
     ANALOG_SAMPLES_KEPT,
     ANALOG_SAMPLES_MAX,
     DURATION_TICK_S,
+    DURING_UPLOAD,
     FRAME_PREFIX_SIZE,
     I2C_READ_MAX,
     MANIFEST_BIN_INDEX,
@@ -97,9 +97,11 @@ _RANGE_REFUSED = "range must be 0 to 6 (0 = full, each step half): not sent"
 _FOOTER_SIZE = 32
 _MAX_PATTERNS = 256
 _ERROR_HOLD_S = 0.750
-#: Seconds after the last byte of a command that is not whole, after which
-#: the controller drops it (SerialManager: partial_cmd_timeout_ms).
-_PARTIAL_COMMAND_S = 0.250
+_UPLOAD_OPEN = "An upload is open: commit or cancel it first"
+#: What runs while an upload is open. The firmware has the LED scan's read
+#: (0xDA) on its list only in a build with the LED scan; this controller is
+#: a build without it.
+_DURING_UPLOAD = DURING_UPLOAD - {0xDA}
 #: Seconds without a chunk after which an upload that is open is ended.
 _UPLOAD_IDLE_S = 30.0
 _TELEMETRY_RECORD_BUDGET = 178
@@ -352,92 +354,9 @@ class _Upload:
     target: int
     size: int
     crc: int
-    generation: int  # of the file list, when it began
     touched: float  # when the begin or the last chunk came
     data: bytearray = field(default_factory=bytearray)
     last: tuple[int, int] | None = None  # offset and size of the last chunk
-
-
-class _CommandParser:
-    """The controller's search for command frames in what the host writes.
-
-    Section 4 of the wire format: bytes before a marker are dropped; a
-    marker followed by a length that no frame has is no start; when all
-    bytes of a frame are there, the check sum decides, and a failed start
-    loses its marker only; a start that is not whole 250 ms after its marker
-    was read is given up (every start has its own 250 ms); and a last byte
-    of a frame that is the marker value is looked at a second time, as the
-    start of the next frame, when the byte behind it is no marker.
-    """
-
-    def __init__(self) -> None:
-        self.buf = bytearray()
-        self.times: list[float] = []  # when each byte of buf was read
-        # When the last frame given out ended in the marker value, and
-        # nothing came behind it yet: the time that byte was read.
-        self._tail: float | None = None
-        self.bad_checksums = 0
-        self.given_up = 0
-        self.bytes_dropped = 0
-
-    def clear(self) -> None:
-        self.buf.clear()
-        self.times.clear()
-        self._tail = None
-
-    def feed(self, data: bytes, now: float) -> None:
-        if not data:
-            return
-        if self._tail is not None:
-            if data[0] != FRAME_MARKER:
-                self.buf.append(FRAME_MARKER)
-                self.times.append(self._tail)
-            self._tail = None
-        self.buf += data
-        self.times += [now] * len(data)
-
-    def _drop(self, n: int) -> None:
-        del self.buf[:n]
-        del self.times[:n]
-        self.bytes_dropped += n
-
-    def next(self, now: float) -> Frame | None:
-        """The next whole frame, or None when more bytes or more time are needed."""
-        buf = self.buf
-        counted = False  # the starts given up in one look count as one
-        while buf:
-            at = buf.find(FRAME_MARKER)
-            if at != 0:
-                self._drop(len(buf) if at < 0 else at)
-                continue
-            length = int.from_bytes(buf[1:3], "little") if len(buf) >= 3 else None
-            if length is not None and not 1 <= length <= MAX_COMMAND_LENGTH:
-                self._drop(1)
-                continue
-            if length is None or len(buf) < length + 6:
-                if now - self.times[0] <= _PARTIAL_COMMAND_S:
-                    return None
-                self.given_up += not counted
-                counted = True
-                self._drop(1)
-                continue
-            end = 4 + length  # index of the check sum
-            if crc16(bytes(buf[1:end])) != int.from_bytes(buf[end : end + 2], "little"):
-                self.bad_checksums += 1
-                self._drop(1)
-                continue
-            frame = Frame(buf[3], buf[4], bytes(buf[5:end]))
-            last, last_time = buf[end + 1], self.times[end + 1]
-            del buf[: end + 2]
-            del self.times[: end + 2]
-            if last == FRAME_MARKER:
-                if not buf:
-                    self._tail = last_time
-                elif buf[0] != FRAME_MARKER:
-                    buf.insert(0, FRAME_MARKER)
-                    self.times.insert(0, last_time)
-            return frame
-        return None
 
 
 @dataclass
@@ -701,8 +620,8 @@ class FakeController:
         self.panels_without_pages: set[int] = set()
         self.panel_store_fails: set[int] = set()
         self.panel_writes_lost: set[int] = set()
-        # The clock of the receive timing (a command that stays incomplete,
-        # the quiet time after a drop): a test can put its own in.
+        # The clock of an upload (ended after 30 s without a chunk): a test
+        # can put its own in.
         self._clock: Callable[[], float] = time.monotonic
         self.panels_not_applying: set[int] = set()
         # What each panel holds (the panels are not restarted with the
@@ -913,10 +832,16 @@ class FakeController:
         # The record numbers go on over a reset, like the log (the firmware
         # keeps both in memory that a reset leaves alone).
         self._dropped = 0
-        self._parser = _CommandParser()
+        # The controller's search for command frames in what the host
+        # writes: the frame reader's rules, with the controller's limit of a
+        # command's length.
+        self._parser = FrameReader(max_length=MAX_COMMAND_LENGTH)
         self._upload: _Upload | None = None
-        # GET_LINK_COUNTERS: frames run, commands refused, replies sent (the
-        # parser has the three others).
+        # CRC-32 of the last commit done; None after a begin, a cancel or a
+        # restart: a commit sent again finds it.
+        self._committed: int | None = None
+        # GET_LINK_COUNTERS: commands run, commands refused, replies sent
+        # (the reader has the three others; no reply is ever dropped here).
         self._frames_run = self._refused = self._replies_sent = 0
         self._record_state(1, 0, 0)  # STATE(boot)
 
@@ -1179,16 +1104,14 @@ class FakeController:
     def feed(self, data: bytes) -> bytes:
         """Process bytes from the host and return the bytes sent back.
 
-        With no bytes: one more look at what is held (a start that has
-        waited for its rest long enough is given up, and a whole frame
-        behind it is run).
+        A frame that is not whole waits for its bytes, or for the next
+        marker, as long as it must.
         """
         with self.lock:
             self._tick()
-            now = self._clock()
-            self._parser.feed(data, now)
+            self._parser.feed(data)
             out = bytearray()
-            while (frame := self._parser.next(now)) is not None:
+            while (frame := self._parser.next()) is not None:
                 out += self._run(frame)
             return bytes(out)
 
@@ -1206,6 +1129,12 @@ class FakeController:
         if op not in LONG_COMMANDS and 1 + len(body) > MAX_PLAIN_LENGTH:
             self._refused += 1
             reply = _resp(op, 1, "Command too long")
+        elif op not in _DURING_UPLOAD and self._upload_open() is not None:
+            # Refused before it ran: nothing changes (no telemetry record,
+            # no error glyph for an opcode the build lacks), and the upload
+            # stays open.
+            self._refused += 1
+            reply = _resp(op, ErrorCode.UPLOAD_OPEN, _UPLOAD_OPEN)
         else:
             self._frames_run += 1
             if op == Opcode.STREAM_FRAME:
@@ -1665,14 +1594,16 @@ class FakeController:
             return _resp(
                 op, ErrorCode.DISPLAY_ACTIVE, "Stop display before writing to SD"
             )
-        self._upload = None  # a begin ends an upload that was left open
+        # A begin ends an upload that was left open, and what a commit
+        # sent again would find.
+        self._upload = self._committed = None
         if not self.sd_card:
             return _resp(op, ErrorCode.SD_NOT_PRESENT, "SD card not present")
         if size == 0:
             return _resp(op, 1, "Empty upload not supported")
         if target != UPLOAD_TARGET_FIRMWARE and target > len(self.pattern_names):
             return _resp(op, 1, "Index out of range")
-        self._upload = _Upload(target, size, crc, self._generation, self._clock())
+        self._upload = _Upload(target, size, crc, self._clock())
         return _resp(op, 0, struct.pack("<H", UPLOAD_CHUNK_MAX))
 
     def _upload_chunk(self, p: bytes) -> _Reply:
@@ -1687,18 +1618,22 @@ class FakeController:
         if upload is None:
             return _resp(op, ErrorCode.NO_UPLOAD, "No upload is open")
         offset, piece = struct.unpack_from("<I", p)[0], p[4:]
-        upload.touched = self._clock()
         if len(piece) > UPLOAD_CHUNK_MAX:
             return _resp(op, 1, "Expected 1 to 4096 bytes")
         if upload.last == (offset, len(piece)):
             # The last chunk again (its reply did not arrive): not written twice.
+            upload.touched = self._clock()
             return _resp(op, 0, struct.pack("<I", len(upload.data)))
         if offset != len(upload.data):
             return _resp(op, 2, struct.pack("<I", len(upload.data)))
         if offset + len(piece) > upload.size:
             return _resp(op, 1, "More bytes than the begin named")
+        if not self.sd_card:  # the card does not take the chunk
+            self._upload = None
+            return _resp(op, 1, "SD write error (card full?)")
         upload.data += piece
         upload.last = (offset, len(piece))
+        upload.touched = self._clock()  # a chunk that is refused does not count
         return _resp(op, 0, struct.pack("<I", len(upload.data)))
 
     def _upload_commit(self, p: bytes) -> _Reply:
@@ -1709,6 +1644,10 @@ class FakeController:
             )
         upload = self._upload_open()
         if upload is None:
+            if self._committed is not None:
+                # The commit again (its reply did not arrive): the CRC-32 of
+                # the one that was done.
+                return _resp(op, 0, struct.pack("<I", self._committed))
             return _resp(op, ErrorCode.NO_UPLOAD, "No upload is open")
         self._upload = None  # whatever comes of it
         data = bytes(upload.data)
@@ -1716,44 +1655,43 @@ class FakeController:
             return _resp(op, 7, "Fewer bytes than the begin named")
         if crc32(data) != upload.crc:
             return _resp(op, 7, "CRC-32 does not match")
-        pattern = upload.target not in (UPLOAD_TARGET_STAGING, UPLOAD_TARGET_FIRMWARE)
-        if pattern and upload.generation != self._generation:
-            return _resp(
-                op, ErrorCode.LIST_CHANGED, "The pattern list changed during the upload"
-            )
         if not self.sd_card:
             return _resp(op, 1, "SD write error (card full?)")
         # An index that named these bytes names others from here on, also
         # for the staging file: the generation of the list goes up.
         self._open = None
-        if pattern:
-            self.files[self.pattern_names[upload.target - 1]] = data
-        else:
-            if upload.target == UPLOAD_TARGET_FIRMWARE:
-                self.firmware_image = data
-            else:
-                self.pattern_temp = data
+        if upload.target == UPLOAD_TARGET_FIRMWARE:
+            self.firmware_image = data
             self._files_changed()
-        return _resp(op, 0, struct.pack("<I", crc32(data)))
+        elif upload.target == UPLOAD_TARGET_STAGING:
+            self.pattern_temp = data
+            self._files_changed()
+        else:
+            # The id names its file now, as in the firmware: no command
+            # changes the list while an upload is open.
+            self.files[self.pattern_names[upload.target - 1]] = data
+        self._committed = crc32(data)
+        return _resp(op, 0, struct.pack("<I", self._committed))
 
     def _upload_cancel(self, p: bytes) -> _Reply:
-        self._upload = None
+        self._upload = self._committed = None
         return _resp(Opcode.UPLOAD_CANCEL)
 
     def _link_counters(self, p: bytes) -> _Reply:
-        parser = self._parser
+        reader = self._parser
         return _resp(
             Opcode.GET_LINK_COUNTERS,
             0,
             struct.pack(
-                "<B6I",
-                1,
+                "<B7I",
+                2,
                 self._frames_run,
-                parser.bad_checksums,
-                parser.given_up,
+                reader.bad,
+                reader.unfinished,
                 self._refused,
-                parser.bytes_dropped,
+                reader.discarded,
                 self._replies_sent,
+                0,  # replies dropped: this controller's USB takes them all
             ),
         )
 

@@ -54,7 +54,13 @@ from arena_interface import device as device_module
 from arena_interface import messages as m
 from arena_interface._crc import crc16_ccitt_false
 from arena_interface.device import IO
-from arena_interface.frame import Response, encode_frame
+from arena_interface.frame import (
+    MAX_COMMAND_LENGTH,
+    Frame,
+    FrameReader,
+    Response,
+    encode_frame,
+)
 from arena_interface.protocol import (
     GrayLevel,
     Opcode,
@@ -175,9 +181,18 @@ class _OwnPort:
         self._inner.close()
 
 
+def _frame(data: bytes) -> Frame:
+    """The one frame in bytes of a trace (a command, or a reply)."""
+    reader = FrameReader(max_length=MAX_COMMAND_LENGTH)
+    reader.feed(data)
+    frame = reader.next()
+    assert frame is not None and data[0] == 0xF5 and len(reader) == 0
+    return frame
+
+
 def _sent(events: list[tuple[str, bytes]]) -> list[int]:
     """Opcodes of the requests in a trace."""
-    return [data[4] for kind, data in events if kind == "tx"]
+    return [_frame(data).opcode for kind, data in events if kind == "tx"]
 
 
 def test_device_on_a_port_object_of_the_caller(ctrl: FakeController) -> None:
@@ -196,10 +211,7 @@ def test_device_on_a_port_object_of_the_caller(ctrl: FakeController) -> None:
     assert port.closed
     # Every request and every reply, in order, as whole frames.
     assert [kind for kind, _ in events] == ["tx", "rx"] * 5
-    assert all(
-        d[0] == 0xF5 and int.from_bytes(d[1:3], "little") == len(d) - 6
-        for _, d in events
-    )
+    assert len([_frame(data) for _, data in events]) == 10
 
 
 def test_open_with_trace_and_default_close(ctrl: FakeController) -> None:
@@ -299,6 +311,80 @@ def test_close_says_when_all_off_was_not_confirmed(
     assert not dev.is_open
 
 
+def test_close_ends_an_upload_that_was_left_open(
+    ctrl: FakeController, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The ALL_OFF of a close is refused for it (status 15): cancel, again."""
+    dev = Device.open(simulate=ctrl)
+    begin = m.upload_begin(0, 100, 0)
+    ctrl.feed(encode_frame(1, begin.opcode, begin.body))
+    ctrl._show_error(ErrorCode.SD_FILE_ERROR)  # something to blank
+    sent = len(ctrl.received)
+    with caplog.at_level("WARNING", logger="arena_interface.device"):
+        dev.close()
+    assert [f[0] for f in ctrl.received[sent:]] == [0x00, 0x8D, 0x00]
+    assert ctrl.state is ArenaState.ALL_OFF and ctrl._upload is None
+    assert "display may still be on" not in caplog.text
+
+
+def test_close_blanks_the_arena_when_the_cancels_reply_is_lost(
+    ctrl: FakeController, caplog: pytest.LogCaptureFixture
+) -> None:
+    dev = Device.open(simulate=ctrl)
+    begin = m.upload_begin(0, 100, 0)
+    ctrl.feed(encode_frame(1, begin.opcode, begin.body))
+    ctrl._show_error(ErrorCode.SD_FILE_ERROR)
+    sent = len(ctrl.received)
+    with (
+        _patched(0x8D, _mute),
+        _patched(0x00, _unmute),
+        caplog.at_level("WARNING", logger="arena_interface.device"),
+    ):
+        dev.close()
+    assert [f[0] for f in ctrl.received[sent:]] == [0x00, 0x8D, 0x00]
+    assert ctrl.state is ArenaState.ALL_OFF and ctrl._upload is None
+    assert "display may still be on" not in caplog.text
+
+
+def test_close_says_when_all_off_was_refused(
+    ctrl: FakeController, caplog: pytest.LogCaptureFixture
+) -> None:
+    dev = Device.open(simulate=ctrl)
+    dev.all_on()
+
+    def refuse(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x00, 1, "No")
+
+    with (
+        _patched(0x00, refuse),
+        caplog.at_level("WARNING", logger="arena_interface.device"),
+    ):
+        dev.close()
+    assert "display may still be on" in caplog.text and not dev.is_open
+
+
+@pytest.mark.parametrize("last", [0xF4, 0xF5])
+def test_request_numbers_that_are_sent_as_two_bytes(
+    monkeypatch: pytest.MonkeyPatch, last: int
+) -> None:
+    """The numbers F5 and F6, through the library and the simulated controller."""
+    from arena_interface import transport as transport_module
+
+    monkeypatch.setattr(transport_module.random, "randint", lambda _a, _b: last)
+    events: list[tuple[str, bytes]] = []
+    ctrl = FakeController()
+    with Device.open(simulate=ctrl, trace=lambda k, d: events.append((k, d))) as dev:
+        numbers = [_frame(data).request for kind, data in events if kind == "tx"]
+        assert numbers[0] == last + 1  # 0xF5 or 0xF6
+        data = make_test_pattern(2, 10, 30)
+        dev.patterns.upload("b_stripes.pat", data)
+        assert dev.patterns.download("b_stripes.pat") == data
+        dev.all_on(3)
+        assert ctrl.state is ArenaState.ALL_ON
+        assert dev.stale_replies == 0 and dev.discarded_bytes == 0
+    assert any(d.count(0xF6) for kind, d in events if kind == "tx")
+
+
 def test_close_sends_all_off_to_a_controller_that_does_not_answer(
     ctrl: FakeController, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -357,8 +443,8 @@ def test_stop_is_confirmed_by_its_own_reply_only(ctrl: FakeController) -> None:
         events.clear()
         dev.stop()  # the first one's reply comes within this one's time
         assert [kind for kind, _ in events] == ["tx", "drop", "rx"]
-        (_, sent), (_, late), (_, own) = events
-        assert late[3] != sent[3] and own[3] == sent[3]  # the request numbers
+        sent, late, own = (_frame(data).request for _, data in events)
+        assert late != sent and own == sent  # the request numbers
         assert dev.stale_replies == 1
         ctrl.response_delay = 0.0
         assert dev.refresh_rate == 400
@@ -416,7 +502,11 @@ def test_lost_reply_does_not_shift_later_replies(ctrl: FakeController) -> None:
         dev.refresh_rate = 250  # set while the old reply is still on its way
         assert dev.refresh_rate == 250
         (late,) = [data for kind, data in events if kind == "drop"]
-        assert late[4:8] == b"\x17\x00" + before.to_bytes(2, "little")
+        dropped = _frame(late)
+        assert (dropped.opcode, dropped.body) == (
+            0x17,
+            b"\x00" + before.to_bytes(2, "little"),
+        )
         assert dev.stale_replies == 1 and dev.discarded_bytes == 0
 
 
@@ -2348,14 +2438,18 @@ def test_open_does_not_complete_a_command_that_was_cut_off(
     assert not any(frame[0] == Opcode.SET_PANEL_INFO for frame in ctrl.received)
 
 
-def test_open_waits_for_a_long_command_that_was_cut_off(ctrl: FakeController) -> None:
-    """The controller gives the start up after 250 ms; the request is found then."""
+@pytest.mark.usefixtures("quick_timeout")
+def test_open_does_not_wait_behind_a_long_command_that_was_cut_off(
+    ctrl: FakeController,
+) -> None:
+    """The first request's marker ends the cut command: no time passes."""
     size = stream_frame_size(20, GrayLevel.GS16)
     ctrl.feed(encode_frame(200, Opcode.STREAM_FRAME, bytes(size))[:1000])
-    started = time.monotonic()
-    with Device.open(simulate=ctrl) as dev:
-        assert 0.2 < time.monotonic() - started < 0.9
-        assert dev.diagnostics.link_counters().given_up == 1
+    with Device.open(simulate=ctrl) as dev:  # no reply would be a timeout
+        counters = dev.diagnostics.link_counters()
+        assert (counters.unfinished_frames, counters.bad_frames) == (1, 0)
+        assert counters.bytes_dropped == 1000
+        assert dev.stale_replies == 0 and dev.discarded_bytes == 0
     assert ctrl.received[0] == m.get_controller_info().command
 
 
@@ -2924,29 +3018,178 @@ def test_upload_to_a_full_list_says_that_the_file_has_no_id(
         dev.patterns.upload("zz_last.pat", make_test_pattern(2, 10, 3))
 
 
-def test_a_commit_without_a_reply_says_what_is_not_known(
+def _mute(self: FakeController, p: bytes, old: Any) -> Any:
+    self.muted = True
+    return old(self, p)
+
+
+def _unmute(self: FakeController, p: bytes, old: Any) -> Any:
+    self.muted = False
+    return old(self, p)
+
+
+def test_a_commit_is_sent_again_when_its_reply_is_lost(
     dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(m, "SD_TIMEOUT", 0.1)
+    """The second one finds no upload open and gets the CRC-32 of the first."""
+    monkeypatch.setattr(m, "UPLOAD_COMMIT_TIMEOUT", 0.1)
     data = make_test_pattern(2, 10, 3)
+    calls: list[bool] = []
 
-    def silent(self: FakeController, p: bytes, old: Any) -> Any:
-        self.muted = True
-        return old(self, p)
-
-    def unmute(self: FakeController, p: bytes, old: Any) -> Any:
-        self.muted = False
+    def lose_the_first(self: FakeController, p: bytes, old: Any) -> Any:
+        calls.append(self._upload is not None)
+        self.muted = len(calls) == 1
         return old(self, p)
 
     sent = len(ctrl.received)
+    with _patched(0x8B, lose_the_first):
+        new_id = dev.patterns.upload("b_stripes.pat", data)
+    assert calls == [True, False]  # done by the first, answered by the second
+    assert _file_ops(ctrl, sent)[-3:] == [0x8B, 0x8B, 0x83]  # no cancel
+    assert ctrl.files["b_stripes.pat"] == data
+    assert ctrl.pattern_names[new_id - 1] == "b_stripes.pat"
+
+    # The commit itself is lost (the controller never saw it): the second
+    # one does the work.
+    calls.clear()
+
+    def never_arrives(self: FakeController, p: bytes, old: Any) -> Any:
+        calls.append(self._upload is not None)
+        if len(calls) == 1:
+            self.muted = True
+            return testing._resp(0x8B, 0, bytes(4))  # not sent, nothing done
+        self.muted = False
+        return old(self, p)
+
+    other = make_test_pattern(2, 10, 4)
+    with _patched(0x8B, never_arrives):
+        dev.patterns.upload("b_stripes.pat", other, overwrite=True)
+    assert calls == [True, True] and ctrl.files["b_stripes.pat"] == other
+
+
+def test_a_commit_sent_again_finds_that_none_was_done(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first one failed and its reply was lost: status 13, begin again."""
+    monkeypatch.setattr(m, "UPLOAD_COMMIT_TIMEOUT", 0.1)
+    data = make_test_pattern(2, 10, 3)
+    before = dict(ctrl.files)
+    calls: list[bytes] = []
+
+    def fail_unheard(self: FakeController, p: bytes, old: Any) -> Any:
+        calls.append(p)
+        if len(calls) == 1:
+            assert self._upload is not None
+            self._upload.data[-1] ^= 1  # a byte the card did not take as sent
+            self.muted = True
+        else:
+            self.muted = False
+        return old(self, p)
+
+    sent = len(ctrl.received)
+    with _patched(0x8B, fail_unheard), pytest.raises(CommandError) as refused:
+        dev.patterns.upload("demo_gs2.pat", data, overwrite=True)
+    assert refused.value.status == ErrorCode.NO_UPLOAD
+    assert _file_ops(ctrl, sent)[-3:] == [0x8B, 0x8B, 0x8D]
+    assert ctrl.files == before
+    # The upload before it does not answer for this one: its CRC-32 is gone
+    # with the begin.
+    dev.patterns.upload("demo_gs2.pat", data, overwrite=True)
+    assert ctrl.files["demo_gs2.pat"] == data
+
+
+def test_a_commit_without_a_reply_twice_says_what_is_not_known(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(m, "UPLOAD_COMMIT_TIMEOUT", 0.1)
+    data = make_test_pattern(2, 10, 3)
+    sent = len(ctrl.received)
     with (
-        _patched(0x8B, silent),
-        _patched(0x8D, unmute),
-        pytest.raises(DeviceTimeout, match="0x8b.*in place is not known"),
+        _patched(0x8B, _mute),
+        _patched(0x8D, _unmute),
+        pytest.raises(DeviceTimeout, match="0x8b.*not known: upload again"),
     ):
         dev.patterns.upload("demo_gs2.pat", data, overwrite=True)
-    assert _file_ops(ctrl, sent)[-2:] == [0x8B, 0x8D]
+    assert _file_ops(ctrl, sent)[-3:] == [0x8B, 0x8B, 0x8D]
     assert ctrl.files["demo_gs2.pat"] == data  # it was in place all the same
+    # The same again puts the same bytes there: nothing to learn first.
+    assert dev.patterns.upload("demo_gs2.pat", data, overwrite=True) == 2
+    assert ctrl.files["demo_gs2.pat"] == data and ctrl._upload is None
+
+
+def test_a_commit_that_never_arrived_twice_leaves_the_card_as_it_was(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(m, "UPLOAD_COMMIT_TIMEOUT", 0.1)
+    old = ctrl.files["demo_gs2.pat"]
+
+    def never_arrives(self: FakeController, p: bytes, old_handler: Any) -> Any:
+        self.muted = True
+        return testing._resp(0x8B, 0, bytes(4))  # not sent, nothing done
+
+    sent = len(ctrl.received)
+    with (
+        _patched(0x8B, never_arrives),
+        _patched(0x8D, _unmute),
+        pytest.raises(DeviceTimeout, match="not known: upload again"),
+    ):
+        dev.patterns.upload("demo_gs2.pat", make_test_pattern(2, 10, 3), overwrite=True)
+    assert _file_ops(ctrl, sent)[-3:] == [0x8B, 0x8B, 0x8D]
+    assert ctrl._upload is None and ctrl.files["demo_gs2.pat"] == old
+
+
+def test_an_upload_that_is_interrupted_is_canceled(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """Ctrl-C while the commit's reply is awaited: no upload is left open."""
+    old = ctrl.files["demo_gs2.pat"]
+
+    def interrupted(self: FakeController, p: bytes, old_handler: Any) -> Any:
+        raise KeyboardInterrupt
+
+    sent = len(ctrl.received)
+    with _patched(0x8B, interrupted), pytest.raises(KeyboardInterrupt):
+        dev.patterns.upload("demo_gs2.pat", make_test_pattern(2, 10, 3), overwrite=True)
+    assert _file_ops(ctrl, sent)[-2:] == [0x8B, 0x8D]
+    assert ctrl._upload is None and ctrl.files["demo_gs2.pat"] == old
+    dev.all_on()  # nothing in the way of the next command
+
+
+def test_an_upload_that_was_left_open_is_canceled(
+    dev: Device, ctrl: FakeController, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Status 15 to a program that has no upload of its own: it sends 8D."""
+    begin = m.upload_begin(0, 100, 0)
+    ctrl.feed(encode_frame(1, begin.opcode, begin.body))  # another program's
+    assert ctrl._upload is not None
+    # Reads run beside it and leave it alone.
+    assert dev.refresh_rate > 0
+    assert dev.diagnostics.health().state is ArenaState.ALL_OFF
+    assert ctrl._upload is not None
+    sent = len(ctrl.received)
+    with caplog.at_level("WARNING", logger="arena_interface.device"):
+        dev.all_on()
+    assert "an upload was left open" in caplog.text
+    assert [f[0] for f in ctrl.received[sent:]] == [0xFF, 0x8D, 0xFF]
+    assert ctrl._upload is None and ctrl.state is ArenaState.ALL_ON
+    # Past the library's own handling the refusal is seen as it is.
+    dev.all_off()
+    ctrl.feed(encode_frame(2, begin.opcode, begin.body))
+    refused = raw(dev, m.all_on())
+    assert (
+        refused.status == ErrorCode.UPLOAD_OPEN
+        and refused.text == "An upload is open: commit or cancel it first"
+    )
+    assert ctrl.state is ArenaState.ALL_OFF and ctrl._upload is not None
+
+
+def test_stop_runs_while_an_upload_is_open(dev: Device, ctrl: FakeController) -> None:
+    begin = m.upload_begin(0, 100, 0)
+    ctrl.feed(encode_frame(1, begin.opcode, begin.body))
+    sent = len(ctrl.received)
+    dev.stop()
+    assert [f[0] for f in ctrl.received[sent:]] == [0x30]
+    assert ctrl._upload is not None  # and it stays open
 
 
 def test_download_by_name_goes_on_when_the_id_moves(
@@ -3004,14 +3247,6 @@ def test_upload_that_the_commit_refuses_is_canceled(
     with _patched(0x8B, other_crc), pytest.raises(ProtocolError, match="CRC"):
         dev.patterns.upload("demo_gs16.pat", data, overwrite=True)
 
-    # The pattern list changed between the begin and the commit.
-    def list_changes(self: FakeController, p: bytes, old: Any) -> Any:
-        self.files["a_first.pat"] = make_test_pattern(2, 10, 1)
-        return old(self, p)
-
-    with _patched(0x8B, list_changes), pytest.raises(CommandError) as changed:
-        dev.patterns.upload("demo_gs16.pat", data, overwrite=True)
-    assert changed.value.status == ErrorCode.LIST_CHANGED
     assert ctrl.files["demo_gs16.pat"] == before["demo_gs16.pat"]
 
 

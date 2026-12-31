@@ -995,8 +995,8 @@ and stop the display.
 ## Timeouts
 
 Ordinary commands wait 1 s for an answer. Slower commands get longer limits:
-SD-card operations 30 s, a piece of an upload 5 s, programming or verifying
-a panel 60 s, and formatting the card 180 s.
+SD-card operations 30 s, a piece of an upload 5 s and its commit 10 s,
+programming or verifying a panel 60 s, and formatting the card 180 s.
 
 A `DeviceTimeout` does not say whether the controller carried out the
 command: the request or the reply may be the one that was lost. Read the
@@ -1012,10 +1012,21 @@ own reply only.
 The same holds after a write that did not end (`DeviceTimeout`, "write to
 ... timed out"). How much of the command went out is then not known: the
 port may have taken all of it, and the controller may have run it. A
-command that was cut is given up by the controller, which finds the next
-one; in a rare case (cut one byte before its end) it is run when the next
-command arrives. The connection stays open. Read back what the command
-would have changed.
+command that was cut is not run: the first byte of the next command ends
+it, and that command is run. The connection stays open. Read back what the
+command would have changed.
+
+An upload repeats what is safe to repeat by itself: a piece whose reply did
+not come is sent again (the controller does not write it twice), and so is
+the commit (the controller answers with the check sum of the commit it
+did). When the commit gets no reply twice, the `DeviceTimeout` says that
+whether the file is in place is not known: upload again. While an upload is open the controller runs only Stop, the upload
+commands and reads; it refuses anything else with
+`ErrorCode.UPLOAD_OPEN` and changes nothing. When the library meets that
+refusal with no upload of its own (another program left one open), it
+cancels that upload, logs a warning and sends its command again. An upload
+you begin yourself with `send_raw` is such an upload to the library: the
+next ordinary command that the controller refuses for it ends it.
 
 Closing sends ALL_OFF. If the controller does not answer, a warning is
 logged that ALL_OFF was not confirmed.
@@ -1023,8 +1034,9 @@ logged that ALL_OFF was not confirmed.
 Two counters say what the link dropped since the port was opened:
 `dev.stale_replies`, replies to an earlier request, and
 `dev.discarded_bytes`, bytes that were no frame. The controller's own counts
-are `dev.diagnostics.link_counters()` (frames run, wrong check sums, frames
-given up, bytes outside frames).
+are `dev.diagnostics.link_counters()` (commands run, bad frames, unfinished
+frames, commands refused, bytes outside frames, replies sent, replies
+dropped because the program did not read them for 1 s).
 
 ## Threads
 

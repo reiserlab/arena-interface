@@ -81,7 +81,7 @@ def command(data: bytes) -> Frame:
     """The one command frame in what the transport wrote."""
     reader = FrameReader(max_length=MAX_COMMAND_LENGTH)
     reader.feed(data)
-    frame = reader.next(final=True)
+    frame = reader.next()
     assert frame is not None and len(reader) == 0 and reader.discarded == 0
     return frame
 

@@ -45,14 +45,16 @@ Stream frame size = 4 + panels × block, with block = 53 B (GS2) or 203 B (GS16)
 
 ## Message framing
 
-This section follows the controller link's wire format, version 1a of
-2026-12-31 (`command-frame-spec-2026-12-31.md` of the firmware work, and the
-firmware commit `257a88e` on the branch `claude/fw-command-frame`). When
-this was written, that firmware had run on a computer and in the simulator
-and on no controller. Earlier firmware speaks another form (a length byte
-first, no check sum, no request number). This library does not send it.
+This section follows the controller link's wire format, version 2 of
+2026-12-31 (`command-frame-spec-v2-2026-12-31.md` of the firmware work,
+with its test vectors, `tests/data/command_frame_vectors.json` here). The
+library and its simulated controller were built from that text and those
+vectors and compared with the firmware's code by reading; the library has
+not yet run on a controller with this form.
+Earlier firmware speaks another form (a length byte first, no check sum, no
+request number). This library does not send it.
 
-Every command and every reply is one frame:
+Every command and every reply is one frame. Before it is sent:
 
 | Bytes | Field | Value |
 |---|---|---|
@@ -63,8 +65,38 @@ Every command and every reply is one frame:
 | 5… | body | N − 1 bytes |
 | last 2 | check sum | CRC-16/CCITT-FALSE (the one of the pattern files) over bytes 1 to 3 + N, low byte first |
 
-A whole frame is N + 6 bytes. No byte is escaped: the marker value can occur
-anywhere in a frame.
+That is N + 6 bytes. On the wire, every byte behind the marker that has the
+value `F5` is sent as the two bytes `F6 01`, and every `F6` as `F6 02`: in
+the length, the request number, the opcode, the body and the check sum. The
+length and the check sum are those of the frame before this is done. So
+`F5` on the wire is the start of a frame and nothing else, and a frame
+without `F5` and `F6` in it is sent as it is. A frame can be up to twice as
+long on the wire as before: a 16-level frame for 40 panels with every pixel
+byte `F5` is 16131 bytes, and more when its request number or its check sum
+needs two bytes as well. The bound is 1 + 2 × (N + 5): 16261 bytes to the
+controller, 8231 bytes for a reply.
+
+### Reading, on both sides
+
+1. Bytes are dropped until an `F5`. An `F5` always starts a new frame, also
+   in the middle of one: the frame that was not finished is dropped.
+2. The two-byte forms are undone while reading. `F6` stands before `01` or
+   `02` only; before any other byte it ends the frame, which is dropped.
+3. A length of 0 or above the reader's limit ends the frame. When the N + 5
+   bytes behind the marker are there, the check sum decides: the frame is
+   taken, or dropped.
+
+No rule has a time in it: a frame that is not finished waits for its bytes,
+or for the next `F5`, as long as it must. A frame that failed is never
+searched for another one inside: none of its bytes is an `F5`.
+
+So a command that was not written whole takes nothing of the next command
+with it, and a reply that was cut takes nothing of the next reply: the next
+frame is found at its first byte. File bytes or pixel bytes that happen to
+be a whole frame are not one on the wire. The host may send again at once
+after a reply that did not come and after a write that was cut short. No
+waiting time is needed. That the cut command was not run does not follow
+(see [Recovery](#recovery)).
 
 ### Host → device
 
@@ -81,36 +113,13 @@ The host numbers its commands: one up for each command, 1 after 255, from a
 start it draws at random when it opens the port. A command with the number
 0 is not run and gets no reply (the controller counts it).
 
-How the controller finds frames in the bytes it receives:
-
-1. It drops bytes until it finds the marker.
-2. A length of 0 or above 8125 is no frame: that marker is dropped.
-3. When the N + 6 bytes are there, the check sum decides: the command is run,
-   or the marker is dropped (and counted) and the search goes on behind it.
-4. A frame that is not whole 250 ms after its marker was read is given up:
-   its marker is dropped. Every start has 250 ms of its own.
-5. One pass of the main loop counts as 20 ms at most.
-6. The last byte of a frame can be the marker value. When a frame was cut
-   before such a byte and the next frame's marker took its place, the
-   controller looks at that byte a second time, as a start.
-
-So a command that was not written whole does not take the next command with
-it. The host may send again at once after a reply that did not come and
-after a write that was cut short. No waiting time is needed. That the cut
-command was not run does not follow (see the end of this section).
-
-The controller sends one reply at a time and does not run the next command
-until USB has taken the reply. A host that writes on without reading is
-stopped by this, its Stop included.
-
-What the rules do not rule out: a whole frame inside the body of a frame
-that was cut is run; a frame cut two or more bytes before its end can be
-made whole by the bytes of the next (1 in 65,536 that the check sum then
-fits); a frame cut before a last byte that has the marker's value is made
-whole by the marker of the next and run (rule 6 then still finds the next).
-The same holds for a host that reads replies: a whole frame inside the data
-of a reply that was cut is read as a reply. Whether the frame's boundary
-gets a form that rules these out was an open question when this was written.
+The controller runs a command when its last byte was read, and starts the
+next one only after the reply before it was handed to USB. A reply that USB
+does not take for 1 s is dropped and counted; from then on, until USB takes
+bytes again, every reply that finds no room is dropped at once. So a Stop
+runs at the latest about 1 s after the replies stopped moving, also when the
+host reads nothing. A host reads on while it is busy elsewhere, or a reply
+can be lost to that 1 s.
 
 ### Device → host: reply
 
@@ -153,6 +162,18 @@ place when size and CRC-32 fit; UPLOAD_CANCEL (0x8D) drops it. Until the
 commit the target is as it was. A file comes from the controller in block
 reads (GET_PATTERN_BLOCK, 0x8C) of up to 4096 bytes. Nothing is sent outside
 a frame.
+
+While an upload is open (from the begin to the commit or the cancel) the
+controller runs only Stop (0x30), the four upload commands and the reads
+(every GET_ command: `17 1C 1E 33 72 80 82 88 8C 91 93 95 97 9B 9C A1 A4 A5
+A7 A9 AB AD AF B0 C1 C2 C4 C6 CA CB CC CD D1 D2 D4 D6 D8 DA DC DE E3`). Any
+other command gets status 15, changes nothing and leaves the upload open. So
+the pattern list cannot change during an upload. An upload ends with a good
+commit, a failed one (status 1 or 7), a cancel, a new begin, a card that
+does not take a chunk (status 1, "SD write error"), 30 s without a chunk,
+and a restart; in every case but the first the old file is as it was. A
+host that gets status 15 and has no upload of its own sends UPLOAD_CANCEL
+(this library does, once, and sends its command again).
 
 The first command of a host is GET_CONTROLLER_INFO (0xC2); feature bit 20
 says that the controller speaks this form. A controller that does not answer
@@ -257,12 +278,12 @@ index space**.
 | 88 | GET_PATTERN_INFO | `88 idx:u16` | `frame_count:u16, gs:u8, rows:u8, cols:u8, arena_id:u8, observer_id:u8, file_size:u32, stored:u8, flags:u8` (13 B) | `gs` 1 = GS2, 2 = GS16. `stored` = last byte of frame 0 / panel 0: the brightness range of the file. `flags` bit 0 = old file (`stored` is above 6, a duty). Firmware without feature bit 14 sends 12 bytes (no `flags`). Allowed while displaying. Failure status = CE code. |
 | 83 | SET_PATTERN_FILENAME | `83 idx:u16 name_len:u8 name` | `new_idx:u16` | Rename; idx 0 promotes `pattern.temp`. `name_len` 1–63. Failure status = CE code. |
 | 8C | GET_PATTERN_BLOCK | `8C idx:u16 offset:u32 len:u16` | `file_size:u32, offset:u32, generation:u16, idx:u16`, then up to `len` bytes (4096 at most; a longer `len` is cut to 4096) | A piece of a file: a whole file is read as a series of these, one reply each. `offset` and `idx` are the request's, echoed; `offset` = `file_size` gives the header alone. `generation` numbers the card's file list: it changes when a file is added, deleted, renamed or rewritten (and at every commit of an upload) and counts from 1 at every start, so pieces with different numbers are not of one file. `idx` 0xFF00 = `/MANIFEST.bin`, 0xFF01 = `/MANIFEST.txt` (status 5 "File not found" when not on the card; status 4 without a card). Requires ALL_OFF (status 10 "Stop display first"). The controller keeps the file open between blocks; any other command, or 2 s without a block, closes it. Feature bit 13. The whole card as a ZIP (the earlier GET_SD_ARCHIVE) is built by the host from block reads. |
-| 87 | UPLOAD_BEGIN | `87 target:u16 size:u32 crc32:u32` | `chunk_max:u16` (4096) | Begins the upload of a file and ends one left open. `target` 0 = the staging file `pattern.temp` (SET_PATTERN_FILENAME with idx 0 then names it), 1…n = replace that pattern, 0xFF02 = the panel firmware image `/firmware/panel.bin`. `crc32` is CRC-32/ISO-HDLC of the file. Checked in this order: length (status 1), a display running (10; an open upload stays), no card (4), `size` 0 (1 "Empty upload not supported"), target (1). Feature bit 20. |
-| 89 | UPLOAD_CHUNK | `89 offset:u32 data` (1–4096 bytes) | `next_offset:u32` | Bytes of the file, in order. The last chunk sent again (same offset and length, after a reply that did not come) is not written twice. Status 10 while a display runs (the upload stays open), 13 "No upload is open", 2 for another offset (payload: the offset expected, u32), 1 for more bytes than the begin named (the upload stays open). An upload with no chunk for 30 s is ended. Feature bit 20. |
-| 8B | UPLOAD_COMMIT | `8B` | `crc32:u32` of the bytes written | Puts the file in place. Status 10 while a display runs, 13 with no upload open, 7 when the size or the CRC-32 is not the begin's, 14 "The pattern list changed during the upload" (pattern targets). Every status but 10 ends the upload. A commit sent again after its reply was lost answers 13. Feature bit 20. |
-| 8D | UPLOAD_CANCEL | `8D` | empty | Drops the upload that is open, if one is. Feature bit 20. |
+| 87 | UPLOAD_BEGIN | `87 target:u16 size:u32 crc32:u32` | `chunk_max:u16` (4096) | Begins the upload of a file and ends one left open; until the commit or the cancel, commands other than Stop, the upload commands and the reads get status 15. `target` 0 = the staging file `pattern.temp` (SET_PATTERN_FILENAME with idx 0 then names it), 1…n = replace that pattern, 0xFF02 = the panel firmware image `/firmware/panel.bin`. `crc32` is CRC-32/ISO-HDLC of the file. Checked in this order: length (status 1), a display running (10; an open upload stays), no card (4), `size` 0 (1 "Empty upload not supported"), target (1). Feature bit 20. |
+| 89 | UPLOAD_CHUNK | `89 offset:u32 data` (1–4096 bytes) | `next_offset:u32` | Bytes of the file, in order. The last chunk sent again (same offset and length, after a reply that did not come) is not written twice. The bytes of a chunk sent again are not compared with the first ones. Status 10 while the error glyph shows (the upload stays open), 13 "No upload is open", 2 for another offset (payload: the offset expected, u32), 1 for more bytes than the begin named (the upload stays open), 1 "SD write error (card full?)" when the card does not take the chunk (the upload is ended). An upload with no chunk for 30 s is ended. Feature bit 20. |
+| 8B | UPLOAD_COMMIT | `8B` | `crc32:u32` of the bytes written | Checks the number of bytes and the CRC-32 of the bytes written (the file is not read back), then puts the file in place. Status 10 while the error glyph shows, 7 when the size or the CRC-32 is not the begin's. Every status but 10 ends the upload. A commit may be sent again when its reply did not come: with no upload open it answers status 0 and the CRC-32 of the last commit that was done, until the next begin, cancel or restart; status 13 then says that no upload is open and no commit is remembered (after a restart the file may be in place all the same: read it back, or begin again). Feature bit 20. |
+| 8D | UPLOAD_CANCEL | `8D` | empty | Drops the upload that is open, if one is (status 0 also when none is). Feature bit 20. |
 | 86 | DELETE_PATTERN_FILE | `86 idx:u16` | empty | idx 0 deletes `pattern.temp`. Failure status = CE code. |
-| 8F | PURGE_MEMORY | `8F` | empty | **Formats the whole SD card** (patterns, panel firmware, manifests). Requires ALL_OFF. It ends an upload that is open. Slow (scales with card size). |
+| 8F | PURGE_MEMORY | `8F` | empty | **Formats the whole SD card** (patterns, panel firmware, manifests). Requires ALL_OFF. Slow (scales with card size). |
 | CD | GET_SD_INFO | `CD` | 30 B: `ver, flags, card_type, fat_type, sectors:u32, bytes_per_cluster:u32, cid[16], sd_status_maint, sd_diag` | **Status 1 still carries the payload** (no card mounted). |
 | CE | SET_SD_DIAG | `CE flags` | `flags:u8` | Bench switches: bit0 legacy seek, bit1 no same-index skip. Bits 2–7 must be 0. |
 
@@ -296,7 +317,7 @@ index space**.
 
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
-| 9C | GET_LINK_COUNTERS | `9C` | 25 B: `ver` = 1, then u32 `frames_run`, `bad_check_sums`, `given_up`, `refused`, `bytes_dropped`, `replies_sent` | What the controller counted on the link since it started: command frames run; starts of a frame with a wrong check sum; starts given up after 250 ms; commands refused before they ran (request number 0, too long); bytes that belonged to no frame; replies handed to USB. Feature bit 20. |
+| 9C | GET_LINK_COUNTERS | `9C` | 29 B: `ver` = 2, then u32 `commands_run`, `bad_frames`, `unfinished_frames`, `refused`, `bytes_dropped`, `replies_sent`, `replies_dropped` | What the controller counted on the link since it started: commands run; frames whose check sum, length or two-byte form was wrong; frames ended by the next `F5` before their last byte; commands refused before they ran (request number 0, too long, not allowed while an upload is open); bytes, as received, that were part of no good frame; replies sent whole; replies dropped because USB did not take them. Feature bit 20. |
 | C2 | GET_CONTROLLER_INFO | `C2` | `version:u8, capability:u8, mac[6], n:u8, features[n]` | `version` = 1. This firmware reports capability `0xE3` and `n` = 4. The MAC and the feature list are additive: older firmware sends 2 or 8 bytes. See [capability bits](#capability-and-feature-flags). |
 | CB | GET_FIRMWARE_VERSION | `CB` | 46 B: `ver, rows, cols, flags, sha[8], date[10], branch[24]` | ASCII fields right-padded with spaces. `rows` is the number of rows the controller drives (see 0xD2). `ver` 2 and later: 0xD2 and 0xD3 exist. Gated by capability bit 7. |
 | CA | GET_HEALTH | `CA` | 140 B (`ver` = 6) | Cumulative counters, previous-boot breadcrumb, watchdog state and, from `ver` 6, a processor load estimate at offset 114 (u16 permille: busy, busy max, interrupts, then input, commands, display, background, output; `loops_per_s:u32`; u16 `window_ms`, `windows`, `windows_dropped`). From `ver` 3 the watchdog timer at offset 89: `cs_at_boot:u32, cs_now:u32`; from `ver` 4 `tick_hz:u32, timeout_ticks:u32, verify:u8` (the register holds the timeout plus the firmware's allowance of 190 ticks: 444 at 127 Hz is 2 s); from `ver` 5 the counter as u16 before a refresh (maximum), after one (minimum, maximum) and now. Offsets never move between versions; the library reads all of these and keeps the whole payload in `Health.raw`. Gated by capability bit 7. |
@@ -561,7 +582,7 @@ changes) with no gaps.
 | 11 | `CE_SD_FORMAT_ERROR` | Purge (format) failed |
 | 12 | `CE_OLD_PATTERN` | (glyph code; the reply is status 1) A frame of a pattern file holds a duty, not a brightness range |
 | 13 | `CE_NO_UPLOAD` | UPLOAD_CHUNK or UPLOAD_COMMIT with no upload open |
-| 14 | `CE_LIST_CHANGED` | UPLOAD_COMMIT: the pattern list changed during the upload |
+| 15 | `CE_UPLOAD_OPEN` | A command other than Stop, the upload commands and the reads while an upload is open: nothing was changed. 14 is not used. |
 
 Codes 2–11 appear as reply statuses from the SD handlers (0x83, 0x86,
 0x88, 0x8F) and from `CE_DISPLAY_ACTIVE` guards. The I2C transfer (0xB1)
@@ -599,9 +620,9 @@ running trial at that frame.
 
 | Input | Device behavior |
 |---|---|
-| Bytes that are no frame (no marker, a length of 0 or above 8125) | Dropped and counted, no reply |
-| A frame with a wrong check sum | Its marker is dropped and counted, no reply; the search goes on behind it |
-| A frame still incomplete 250 ms after its marker | Given up and counted, no reply |
+| Bytes before a marker | Dropped and counted, no reply |
+| A frame with a wrong check sum, a length of 0 or above 8125, or `F6` before a byte other than `01` and `02` | Dropped whole and counted (bad frames), no reply |
+| A frame that is not finished | Waits; the next `F5` ends it (counted: unfinished frames), no reply. Also `F6` directly before that `F5` |
 | A command with the request number 0 | Not run, counted, no reply |
 | A command longer than 67 bytes (not 0x32, 0x89) | Status 1, "Command too long" |
 | Stream frame of the wrong size | ALL_OFF, status 1 |
@@ -616,31 +637,37 @@ A reply carries the request number and the opcode of its command. After a
 timeout the reply may still come: this library drops it, because its number
 is not that of the command that waits then, and counts it
 (`Transport.stale`). Part of a reply, or bytes that are no frame, are
-skipped by the frame reader and counted (`Transport.discarded`), and the
-frame behind them is still read. So the next request is sent at once after a
+skipped by the frame reader and counted (`Transport.discarded`): the next
+reply's marker ends a reply that was cut, and nothing among the cut reply's
+bytes can be taken for a frame. So the next request is sent at once after a
 timeout. Nothing is waited for and no request of the library's own is sent
 first.
 
 The same holds toward the controller: a command that was not written whole
-is given up there, and the command behind it is found (see
+is ended there by the marker of the next command, which is run (see
 [Message framing](#message-framing)). After a write that timed out the port
 stays open and the next request is sent at once. The library does not know
 how much of that command went out: the port may have taken all of it, and
-the controller may have run it. A command that was cut one byte before its
-end can also be run when the next command arrives (see
-[Message framing](#message-framing)). After a write that timed out, read
-back what the command would have changed.
+the controller may have run it. After a write that timed out, read back
+what the command would have changed.
 
-What a missing reply does not say is whether the command was run. For a
-command that changes something (a stored setting, a file), read the state
-back. An upload is safe to continue: a chunk sent again is not written
-twice, and a wrong offset is answered with the offset expected.
+What a missing reply does not say is whether the command was run: the
+command was damaged or cut, or its reply was, or the reply was dropped
+because the host did not read, or the command is still running. For a
+command that changes something (a stored setting, a file) and must not run
+twice (delete, rename), read the state back first. An upload is safe to
+continue: a chunk sent again is not written twice, a wrong offset is
+answered with the offset expected, and a commit sent again is answered with
+the CRC-32 of the commit that was done (this library sends a chunk and a
+commit a second time by itself).
 
 Connecting sends GET_CONTROLLER_INFO once. Bytes the controller received
 before (text echoed by a terminal layer, part of a command of another
-program) are no frame or are given up, and do not take the request with
-them. A controller that does not answer may run firmware older than the
-command frame.
+program) are no frame, or are a frame that the request's marker ends, and
+do not take the request with them. A controller that does not answer may
+run firmware older than the command frame. To such firmware a frame is not
+silent for certain: its bytes can complete a command of the earlier form
+that another program left unfinished.
 
 ## Timing
 
@@ -649,7 +676,8 @@ command frame.
 | Normal command reply | well under 1 ms of device time; JS uses a 500 ms timeout | `arena-link.js:70` |
 | PURGE_MEMORY (0x8F) | tens of seconds to minutes (SD format); JS uses 120 s | `arena-wire-g6.js:583` |
 | G6_PROGRAM_PANEL / VERIFY (0xC8/0xC9) | several seconds | `CommandProcessor.cpp:2729` |
-| Frame not whole | given up 250 ms after its marker was read | wire format, rule 4 |
+| Frame not whole | waits; no time ends it (the next marker does) | wire format, section 4 |
+| Reply that USB does not take | dropped after 1 s | wire format, section 5 |
 | Upload (0x87 to 0x8B) | ended after 30 s without a chunk | |
 | Block read (0x8C) | the file is closed after 2 s without a block | |
 | SYSTEM_RESET | reply then reset after ~10 ms; USB re-enumerates (~1–3 s) | |
@@ -715,8 +743,10 @@ raise the refresh rate, and check with `play_frames(..., verify=True)`.
 - The device runs one command at a time and sends one reply at a time: it
   does not run the next command until USB has taken the reply. The host
   sends one command, then reads until the reply or until the time is up.
-- During an upload other commands are run as usual; a display that is
-  started refuses the chunks (status 10) until it is stopped.
+- A reply that USB has not taken 1 s after it was made is dropped and
+  counted, so a host that does not read cannot hold a Stop for longer.
+- While an upload is open only Stop, the upload's own commands and the
+  reads run; every other command gets status 15 and changes nothing.
 
 ## Quirks
 
