@@ -73,6 +73,17 @@ class UnsupportedCommand(DeviceError):
     """
 
 
+class TransferStopped(DeviceError):
+    """An upload or a read of the card was ended by ``stop()`` in another thread.
+
+    The Stop was sent first, by the thread of the transfer, before this
+    was raised. If the Stop failed, the text says so, and ``stop()`` raised
+    what it failed with. An upload was then canceled: the card is as it
+    was, unless the commit had been sent and got no reply (a note on the
+    error says so). Nothing of a read is returned. Start the transfer again.
+    """
+
+
 class PerformanceWarning(UserWarning):
     """A setting that will not perform as intended.
 

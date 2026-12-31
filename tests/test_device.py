@@ -46,6 +46,7 @@ from arena_interface import (
     ProtocolError,
     StateRecord,
     TelemetryEvent,
+    TransferStopped,
     TrialMode,
     UnsupportedCommand,
     testing,
@@ -3154,6 +3155,290 @@ def test_an_upload_that_is_interrupted_is_canceled(
     assert _file_ops(ctrl, sent)[-2:] == [0x8B, 0x8D]
     assert ctrl._upload is None and ctrl.files["demo_gs2.pat"] == old
     dev.all_on()  # nothing in the way of the next command
+
+
+class _Stopper:
+    """``dev.stop()`` in another thread, with what it raised."""
+
+    def __init__(self, dev: Device) -> None:
+        self.dev = dev
+        self.error: BaseException | None = None
+        self.thread = threading.Thread(target=self._run)
+
+    def _run(self) -> None:
+        try:
+            self.dev.stop()
+        except BaseException as exc:
+            self.error = exc
+
+    def start(self, waiting: int = 1) -> _Stopper:
+        """Start it; return when it waits for the device."""
+        self.thread.start()
+        deadline = time.monotonic() + 5.0
+        while len(self.dev._waiting_stops) < waiting:
+            assert time.monotonic() < deadline, "stop() never came to wait"
+            time.sleep(0.001)
+        return self
+
+    def result(self) -> BaseException | None:
+        self.thread.join(5.0)
+        assert not self.thread.is_alive(), "stop() did not return"
+        assert not self.dev._waiting_stops
+        return self.error
+
+
+def _stop_arrives(dev: Device, stoppers: list[_Stopper], mute: bool = False) -> Any:
+    """A handler: at the first command it sees, another thread calls stop()."""
+
+    def handler(self: FakeController, p: bytes, old: Any) -> Any:
+        if not stoppers:
+            stoppers.append(_Stopper(dev).start())
+            self.muted = mute
+        return old(self, p)
+
+    return handler
+
+
+def _ops(ctrl: FakeController, start: int) -> list[int]:
+    return [f[0] for f in ctrl.received[start:]]
+
+
+def test_stop_in_another_thread_ends_an_upload(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The Stop goes out before the next chunk; then the cancel."""
+    data = make_test_pattern(2, 10, 3)  # three chunks
+    kept = ctrl.files["demo_gs2.pat"]
+    ctrl._ao_mv = 2345
+    stoppers: list[_Stopper] = []
+    sent = len(ctrl.received)
+    with (
+        _patched(0x89, _stop_arrives(dev, stoppers)),
+        pytest.raises(TransferStopped, match=r"upload ended: stop\(\).*0x89 was not"),
+    ):
+        dev.patterns.upload("demo_gs2.pat", data, overwrite=True)
+    assert stoppers[0].result() is None
+    ops = _ops(ctrl, sent)
+    assert ops.count(0x89) == 1 and ops[-3:] == [0x89, 0x30, 0x8D]
+    assert ctrl._ao_mv == 0
+    assert ctrl._upload is None and ctrl.files["demo_gs2.pat"] == kept
+    # A Stop that was sent ends nothing that begins after it.
+    assert dev.patterns.upload("demo_gs2.pat", data, overwrite=True) == 2
+    assert ctrl.files["demo_gs2.pat"] == data
+
+
+def test_a_stop_that_waits_is_not_lost_to_a_close(ctrl: FakeController) -> None:
+    """The transfer ends inside ``with``, which closes the device at once."""
+    ctrl._ao_mv = 2345
+    stoppers: list[_Stopper] = []
+    sent = len(ctrl.received)
+    with (
+        pytest.raises(TransferStopped),
+        Device.open(simulate=ctrl) as dev,
+        _patched(0x89, _stop_arrives(dev, stoppers)),
+    ):
+        dev.patterns.upload("demo_gs2.pat", make_test_pattern(2, 10, 3), overwrite=True)
+    assert stoppers[0].result() is None
+    ops = _ops(ctrl, sent)
+    assert ops[-4:] == [0x89, 0x30, 0x8D, 0x00]  # Stop, cancel, the close's ALL_OFF
+    assert ctrl._ao_mv == 0 and not dev.is_open
+
+
+def test_a_stop_during_the_cancel_is_sent_by_the_close(ctrl: FakeController) -> None:
+    """The upload has failed and is not a transfer any more: the close sends it."""
+
+    def refuse(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x89, 1, "SD write error (card full?)")
+
+    ctrl._ao_mv = 2345
+    stoppers: list[_Stopper] = []
+    sent = len(ctrl.received)
+    with (
+        pytest.raises(CommandError, match="SD write error"),
+        Device.open(simulate=ctrl) as dev,
+        _patched(0x89, refuse),
+        _patched(0x8D, _stop_arrives(dev, stoppers)),
+    ):
+        dev.patterns.upload("demo_gs2.pat", make_test_pattern(2, 10, 3), overwrite=True)
+    assert stoppers[0].result() is None
+    assert _ops(ctrl, sent)[-3:] == [0x8D, 0x30, 0x00]
+    assert ctrl._ao_mv == 0 and not dev.is_open
+
+
+def test_a_stop_that_cannot_be_sent_is_named_in_both_threads(
+    dev: Device, ctrl: FakeController
+) -> None:
+    stoppers: list[_Stopper] = []
+
+    def port_goes(self: FakeController, p: bytes, old: Any) -> Any:
+        dev._transport.close()  # the cable is pulled before the Stop's reply
+        return old(self, p)
+
+    with (
+        _patched(0x89, _stop_arrives(dev, stoppers)),
+        _patched(0x30, port_goes),
+        pytest.raises(TransferStopped) as stopped,
+    ):
+        dev.patterns.upload("demo_gs2.pat", make_test_pattern(2, 10, 3), overwrite=True)
+    assert "The Stop itself failed" in str(stopped.value)
+    assert isinstance(stopped.value.__cause__, DeviceDisconnected)
+    assert isinstance(stoppers[0].result(), DeviceDisconnected)
+
+
+def test_a_transfer_that_begins_while_a_stop_waits_ends_at_once(
+    dev: Device, ctrl: FakeController
+) -> None:
+    sent = len(ctrl.received)
+    with dev._lock:
+        stopper = _Stopper(dev).start()
+        with pytest.raises(TransferStopped):
+            dev.patterns.archive()
+    assert stopper.result() is None
+    assert _ops(ctrl, sent) == [0x30]
+
+
+def test_close_sends_the_stop_that_waits(ctrl: FakeController) -> None:
+    dev = Device.open(simulate=ctrl)
+    ctrl._ao_mv = 2345
+    sent = len(ctrl.received)
+    with dev._lock:  # this thread has the device
+        stopper = _Stopper(dev).start()
+        dev.close()
+    assert isinstance(stopper.result(), type(None))
+    assert _ops(ctrl, sent) == [0x30, 0x00] and ctrl._ao_mv == 0
+
+
+def test_outside_a_transfer_a_stop_waits_for_the_whole_operation(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """Sent between two commands of one operation, the rest would undo it."""
+    sent = len(ctrl.received)
+    with dev._lock:
+        first = _Stopper(dev).start()
+        second = _Stopper(dev).start(waiting=2)
+        dev.all_off()
+        dev.all_on(6)
+    assert first.result() is None and second.result() is None
+    # One Stop for the two calls, after the operation.
+    assert _ops(ctrl, sent) == [Opcode.ALL_OFF, Opcode.ALL_ON, 0x30]
+
+
+def test_two_stops_in_a_transfer_get_one_stop(
+    dev: Device, ctrl: FakeController
+) -> None:
+    stoppers: list[_Stopper] = []
+
+    def two_arrive(self: FakeController, p: bytes, old: Any) -> Any:
+        if not stoppers:
+            stoppers.append(_Stopper(dev).start())
+            stoppers.append(_Stopper(dev).start(waiting=2))
+        return old(self, p)
+
+    sent = len(ctrl.received)
+    with _patched(0x89, two_arrive), pytest.raises(TransferStopped):
+        dev.patterns.upload("demo_gs2.pat", make_test_pattern(2, 10, 3), overwrite=True)
+    assert [s.result() for s in stoppers] == [None, None]
+    assert _ops(ctrl, sent)[-3:] == [0x89, 0x30, 0x8D]
+
+
+def test_a_stop_that_fails_is_raised_where_stop_was_called(
+    dev: Device, ctrl: FakeController
+) -> None:
+    def refuse(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x30, 1, "Analog Out did not answer")
+
+    stoppers: list[_Stopper] = []
+    with (
+        _patched(0x30, refuse),
+        _patched(0x89, _stop_arrives(dev, stoppers)),
+        pytest.raises(TransferStopped),
+    ):
+        dev.patterns.upload("demo_gs2.pat", make_test_pattern(2, 10, 3), overwrite=True)
+    error = stoppers[0].result()
+    assert (
+        isinstance(error, CommandError) and error.message == "Analog Out did not answer"
+    )
+    assert ctrl._upload is None  # canceled all the same
+
+
+def test_stop_in_another_thread_does_not_wait_for_a_second_commit(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The commit was done, its reply lost: the error says it may have run."""
+    monkeypatch.setattr(m, "UPLOAD_COMMIT_TIMEOUT", 0.1)
+    data = make_test_pattern(2, 10, 3)
+    stoppers: list[_Stopper] = []
+    sent = len(ctrl.received)
+    with (
+        _patched(0x8B, _stop_arrives(dev, stoppers, mute=True)),
+        _patched(0x30, _unmute),
+        pytest.raises(TransferStopped) as stopped,
+    ):
+        dev.patterns.upload("demo_gs2.pat", data, overwrite=True)
+    assert stoppers[0].result() is None
+    assert _ops(ctrl, sent)[-3:] == [0x8B, 0x30, 0x8D]
+    assert any("0x8b had got no reply" in note for note in stopped.value.__notes__)
+    assert ctrl.files["demo_gs2.pat"] == data  # it had run
+
+
+def test_stop_during_the_commit_lets_a_new_file_get_its_name(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The commit is done: the name is given, then the Stop goes out."""
+    data = make_test_pattern(2, 10, 3)
+    stoppers: list[_Stopper] = []
+    sent = len(ctrl.received)
+    with _patched(0x8B, _stop_arrives(dev, stoppers)):
+        new_id = dev.patterns.upload("b_stripes.pat", data)
+    assert stoppers[0].result() is None
+    ops = _ops(ctrl, sent)
+    assert ops[ops.index(0x8B) :][:2] == [0x8B, 0x83]
+    assert ops[-1] == 0x30  # sent by stop() itself, after the upload
+    assert ctrl.files["b_stripes.pat"] == data
+    assert ctrl.pattern_names[new_id - 1] == "b_stripes.pat"
+
+
+def test_stop_in_another_thread_ends_a_read_of_the_card(
+    dev: Device, ctrl: FakeController
+) -> None:
+    stoppers: list[_Stopper] = []
+    sent = len(ctrl.received)
+    with (
+        _patched_block(_stop_arrives(dev, stoppers)),
+        pytest.raises(TransferStopped, match="read of the card ended"),
+    ):
+        dev.patterns.archive()
+    assert stoppers[0].result() is None
+    ops = _ops(ctrl, sent)
+    assert ops.count(0x8C) == 1 and ops[-2:] == [0x8C, 0x30]
+    assert len(dev.patterns.archive()) > 0  # the next one is not ended
+    # A download of one block: the Stop came during its only command, so
+    # the read is whole. The Stop goes out with the next command.
+    stoppers.clear()
+    with _patched_block(_stop_arrives(dev, stoppers)):
+        dev.patterns.refresh()
+        sent = len(ctrl.received)
+        small = dev.patterns.download(2)
+    assert small == ctrl.files["demo_gs2.pat"] and len(small) < 4096
+    assert stoppers[0].result() is None and _ops(ctrl, sent)[-1] == 0x30
+
+
+def test_a_cancel_that_fails_is_a_note_on_the_failure(
+    dev: Device, ctrl: FakeController
+) -> None:
+    def refuse(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x89, 1, "SD write error (card full?)")
+
+    def no(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x8D, 1, "No")
+
+    with (
+        _patched(0x89, refuse),
+        _patched(0x8D, no),
+        pytest.raises(CommandError, match="SD write error") as failed,
+    ):
+        dev.patterns.upload("demo_gs2.pat", make_test_pattern(2, 10, 3), overwrite=True)
+    assert any("cancel was not confirmed" in note for note in failed.value.__notes__)
 
 
 def test_an_upload_that_was_left_open_is_canceled(

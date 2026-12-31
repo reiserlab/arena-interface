@@ -144,8 +144,24 @@ Limits and open points of the branch:
   for about half a second.
 - A read that the controller refuses for its arguments lights the error glyph, also
   during an upload; chunks and the commit then get status 10 until a Stop.
-- An upload and an archive hold the device's lock from the first frame to the last, so
-  another thread's `stop()` waits until they end. The display is off during both.
+- An upload and a read of the card hold the device's lock from the first frame to the
+  last. Another thread's `stop()` does not wait for them: the thread of the transfer
+  sends the Stop before its next command, and the transfer ends with
+  `TransferStopped`; an upload is canceled after the Stop. A `close()` sends the Stop
+  of a `stop()` that waits before it closes. What is still waited for is the one
+  command on the wire: its reply time when the controller does not answer (30 s for
+  a begin or a block, 10 s for a commit). After the commit of an upload the transfer
+  is not ended any more (a new file still gets its name). A read by id or of a
+  manifest whose last block was on the wire is returned whole; a read by name and an
+  archive look at the names once more after the last block, and end there. A
+  transfer that begins while a `stop()` waits ends at its first command. If the Stop
+  itself fails, `TransferStopped` says so and `stop()` raises the failure. Outside a
+  transfer `stop()` waits for the lock
+  as any command does (a panel scan, panel programming and a format take seconds):
+  sent between two commands of one operation, the rest of the operation would undo
+  it.
+- `TransferStopped` after a commit that had got no reply says so in a note: the file
+  may be in place. A cancel that fails after any failed upload is a note too.
 - The request number has 255 values and says nothing about the connection. With the
   replies of one connection read in order, a late reply could be taken for the right
   one only after 255 requests in a row without a reply, and only with the same opcode.

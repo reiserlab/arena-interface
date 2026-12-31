@@ -28,6 +28,7 @@ from .errors import (
     DeviceTimeout,
     PerformanceWarning,
     ProtocolError,
+    TransferStopped,
     UnsupportedCommand,
 )
 from .messages import (
@@ -222,6 +223,7 @@ __all__ = [
     "TelemetryBlock",
     "Telemetry",
     "TelemetryEvent",
+    "TransferStopped",
     "TrialMode",
     "UnknownRecord",
     "UnsupportedCommand",

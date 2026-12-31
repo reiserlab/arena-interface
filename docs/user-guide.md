@@ -983,6 +983,7 @@ All exceptions derive from `DeviceError`.
 | `CommandError` | The controller refused a command. `.status` and `.message` say why. | Check the message; `ErrorCode.DISPLAY_ACTIVE` means stop the display first. |
 | `UnsupportedCommand` | The firmware does not advertise this feature. Nothing was sent. | Check `dev.supports(...)` first, or update the firmware. |
 | `DeviceTimeout` | No answer in time. Also a `TimeoutError`. | Retry; if it persists, reset or replug. |
+| `TransferStopped` | `stop()` in another thread ended this upload or read of the card. The Stop was sent. | Start the transfer again. |
 | `DeviceDisconnected` | The connection was lost; the device is now closed. | `dev.reconnect()`. |
 | `DeviceNotFound` | No controller found, or the port could not be opened. | See [troubleshooting](getting-started.md#troubleshooting). |
 | `ProtocolError` | The device sent malformed data. | Report it; usually a firmware mismatch. |
@@ -1047,6 +1048,19 @@ thread just waits while another's request is in progress. Multi-step methods
 of calls in your own code is not atomic; use your own lock if another thread
 must not interleave. Event streams and samplers release the lock between
 polls, so other threads can send commands while they run.
+
+A file transfer (`patterns.upload`, `download`, `archive`, `manifest`, a
+panel firmware image) holds the lock from its first command to its last,
+which can be minutes. `stop()` does not wait that long: called in another
+thread, its Stop goes out before the transfer's next command, sent by the
+thread of the transfer, and the transfer ends there with `TransferStopped`.
+An upload is canceled after the Stop, and the card is as it was. An upload
+whose commit is done still gives a new file its name. The one command that
+is on the wire is waited for: milliseconds as a rule, its whole reply time
+when the controller does not answer (up to 30 s for a block of a file).
+A `close()` in another thread sends the Stop of a `stop()` that waits
+before it closes. Other operations (a panel scan, panel programming, a
+format of the card) are waited for as before.
 
 ## Logging
 

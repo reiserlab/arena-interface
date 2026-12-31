@@ -43,6 +43,7 @@ from .errors import (
     DeviceTimeout,
     PerformanceWarning,
     ProtocolError,
+    TransferStopped,
     UnsupportedCommand,
 )
 from .frame import Response, as_bytes, command_parts
@@ -194,6 +195,15 @@ def _describe(requirement: Requirement) -> str:
     return f"{kind} {requirement.name}"
 
 
+class _WaitingStop:
+    """One ``stop()`` call that waits for the device."""
+
+    __slots__ = ("error",)
+
+    def __init__(self) -> None:
+        self.error: DeviceError | None = None  # of the Stop sent for it
+
+
 class Device:
     """A connection to one G6 arena controller.
 
@@ -237,6 +247,14 @@ class Device:
         # controller), 0 = none is open.
         self._frame_count: int | None = None
         self._uploading = False  # an upload of this program is open
+        # stop() calls that wait for the lock. A thread in a file transfer
+        # sends one Stop for them before its next command (_send), a close()
+        # before it closes; otherwise the first of them to get the lock does.
+        self._waiting_stops: list[_WaitingStop] = []
+        self._stops_guard = threading.Lock()
+        # What a file transfer in progress is called: it ends when it sends
+        # such a Stop (TransferStopped). None outside a transfer.
+        self._transfer: str | None = None
         # A command that changes the active rows was sent and its outcome
         # is not known: read the setting before the shape is used.
         self._rows_stale = False
@@ -433,7 +451,10 @@ class Device:
         with self._lock:
             if not self._transport.is_open:
                 return
-            if self.all_off_on_close:
+            # A stop() of another thread that waits is not lost to the
+            # close: its Stop goes out first.
+            self._serve_stops()
+            if self.all_off_on_close and self._transport.is_open:
                 req = m.all_off()
                 link = self._transport
                 try:
@@ -939,8 +960,73 @@ class Device:
                 and may still hold its voltage.
             DeviceTimeout: No reply came: the outputs are then not known
                 to be off. The command can be sent again at once.
+
+        Called while another thread has the device, this waits for it as
+        any command does, with one difference. If that thread uploads a
+        file or reads the card (``patterns.upload``, ``download``,
+        ``archive``, ``manifest``, a panel firmware image), it sends the
+        Stop before its own next command, and the transfer ends there with
+        ``TransferStopped``. After the commit of an upload the rest (the
+        new file's name) is still done. A transfer that begins while this
+        call waits ends at its first command in the same way. A ``close()``
+        in another thread sends the Stop before it closes. This call
+        returns when the other thread lets go of the device, and raises
+        what the Stop raised.
+        In a transfer the command that is on the wire is waited for:
+        milliseconds, or its reply time when the controller does not
+        answer (up to 30 s for a block of a file).
         """
-        self._send(m.stop_display())
+        mine = _WaitingStop()
+        try:
+            with self._stops_guard:
+                self._waiting_stops.append(mine)
+            with self._lock:
+                # Mine too, unless the thread that had the device sent it.
+                self._serve_stops()
+        finally:
+            with self._stops_guard:
+                if mine in self._waiting_stops:
+                    self._waiting_stops.remove(mine)
+        if mine.error is not None:
+            raise mine.error
+
+    def _serve_stops(self) -> list[_WaitingStop]:
+        """Send one Stop for all ``stop()`` calls that wait. Call with the lock.
+
+        Returns:
+            The calls the Stop was sent for (none: no Stop was sent). What
+            the Stop raised (a ``DeviceError``) is given to each of them,
+            not raised here.
+        """
+        with self._stops_guard:
+            waiting, self._waiting_stops = self._waiting_stops, []
+        if not waiting:
+            return waiting
+        try:
+            self._exchange(m.stop_display(), check=True)
+        except DeviceError as exc:
+            for call in waiting:
+                call.error = exc
+        except BaseException:
+            # Not sent (an interrupt): the calls send it themselves.
+            with self._stops_guard:
+                self._waiting_stops[:0] = waiting
+            raise
+        return waiting
+
+    @contextlib.contextmanager
+    def _transfer_of(self, what: str) -> Iterator[None]:
+        """A file transfer that a ``stop()`` of another thread ends.
+
+        Call with the lock. Inside, a command that finds a ``stop()``
+        waiting sends the Stop and raises ``TransferStopped`` in place of
+        itself.
+        """
+        outer, self._transfer = self._transfer, what
+        try:
+            yield
+        finally:
+            self._transfer = outer
 
     def start_trial(
         self,
@@ -1668,6 +1754,27 @@ class Device:
 
     def _send(self, req: Request, *, check: bool = True) -> Response:
         with self._lock:
+            # In a file transfer a stop() of another thread goes first and
+            # ends the transfer. Outside one it waits for the lock as any
+            # command does: sent between two commands of one operation, the
+            # rest of the operation would undo it.
+            served = self._serve_stops() if self._transfer is not None else []
+            if served:
+                text = (
+                    f"{self._transfer} ended: stop() was called in another "
+                    f"thread (0x{req.opcode:02x} was not sent)"
+                )
+                failed = served[0].error
+                if failed is not None:
+                    raise TransferStopped(
+                        f"{text}. The Stop itself failed: {failed}"
+                    ) from failed
+                raise TransferStopped(text)
+            return self._exchange(req, check=check)
+
+    def _exchange(self, req: Request, *, check: bool) -> Response:
+        """Send one command and return its reply. Call with the lock."""
+        with self._lock:
             # Checked under the lock: a reconnect in another thread may have
             # changed what the firmware advertises.
             self._gate(req)
@@ -1718,6 +1825,7 @@ class Device:
                 twice, whether the file is in place is not known, and the
                 text says so: upload again.
             ProtocolError: A reply does not fit the upload.
+            TransferStopped: ``stop()`` was called in another thread.
         """
         data = as_bytes(data)
         crc = crc32(data)
@@ -1727,49 +1835,59 @@ class Device:
         self._frame_count = None
         self._uploading = True
         try:
-            largest = m.decode_u16(self._send(begin).payload)
-            if not 1 <= largest <= UPLOAD_CHUNK_MAX:
-                raise ProtocolError(f"upload: largest chunk of {largest} bytes")
-            if begun is not None:
-                begun()
-            offset = jumps = 0
-            while offset < len(data):
-                piece = data[offset : offset + largest]
-                reply = self._send_twice(m.upload_chunk(offset, piece))
-                if reply.status == 2:
-                    # Not the place the controller is at: it says where.
-                    expected = m.decode_u32(reply.payload)
-                    jumps += 1
-                    if jumps > UPLOAD_JUMPS or expected > len(data):
+            with self._transfer_of("upload"):
+                largest = m.decode_u16(self._send(begin).payload)
+                if not 1 <= largest <= UPLOAD_CHUNK_MAX:
+                    raise ProtocolError(f"upload: largest chunk of {largest} bytes")
+                if begun is not None:
+                    begun()
+                offset = jumps = 0
+                while offset < len(data):
+                    piece = data[offset : offset + largest]
+                    reply = self._send_twice(m.upload_chunk(offset, piece))
+                    if reply.status == 2:
+                        # Not the place the controller is at: it says where.
+                        expected = m.decode_u32(reply.payload)
+                        jumps += 1
+                        if jumps > UPLOAD_JUMPS or expected > len(data):
+                            raise ProtocolError(
+                                f"upload: sent offset {offset} of {len(data)} "
+                                f"bytes, the controller expects {expected}"
+                            )
+                        offset = expected
+                        continue
+                    after = m.decode_u32(m.check(reply).payload)
+                    if after != offset + len(piece):
                         raise ProtocolError(
-                            f"upload: sent offset {offset} of {len(data)} "
-                            f"bytes, the controller expects {expected}"
+                            f"upload: sent {len(piece)} bytes at offset {offset}, "
+                            f"the controller is at {after}"
                         )
-                    offset = expected
-                    continue
-                after = m.decode_u32(m.check(reply).payload)
-                if after != offset + len(piece):
-                    raise ProtocolError(
-                        f"upload: sent {len(piece)} bytes at offset {offset}, "
-                        f"the controller is at {after}"
-                    )
-                offset = after
-            try:
-                # The commit may have been done and its reply lost: a second
-                # one finds no upload open and gets the CRC-32 of the first.
-                done = self._send_twice(m.upload_commit())
-            except DeviceTimeout as exc:
-                raise DeviceTimeout(
-                    f"upload: {exc}. Whether the file is in place is not "
-                    "known: upload again"
-                ) from exc
-            stored = m.decode_u32(m.check(done).payload)
-        except BaseException:
+                    offset = after
+                try:
+                    # The commit may have been done and its reply lost: a second
+                    # one finds no upload open and gets the CRC-32 of the first.
+                    done = self._send_twice(m.upload_commit())
+                except DeviceTimeout as exc:
+                    raise DeviceTimeout(
+                        f"upload: {exc}. Whether the file is in place is not "
+                        "known: upload again"
+                    ) from exc
+                stored = m.decode_u32(m.check(done).payload)
+        except BaseException as failed:
             # None is left open, whatever failed. After a commit that got no
             # reply this also ends what the controller remembers of it: the
             # way on is a new upload, not a question.
-            with contextlib.suppress(DeviceError):
-                self._send(m.upload_cancel())
+            try:
+                # Not through _send, which would end a transfer once more:
+                # a Stop that waits goes out first, then the cancel.
+                self._serve_stops()
+                self._exchange(m.upload_cancel(), check=True)
+            except DeviceError as exc:
+                failed.add_note(
+                    f"The cancel was not confirmed either ({exc}): the "
+                    "controller ends the upload after 30 s without a chunk, "
+                    "or the next command does."
+                )
             raise
         finally:
             self._uploading = False
@@ -1786,12 +1904,21 @@ class Device:
         it twice, and answers with the same offset. To a commit sent again
         it answers with the CRC-32 of the commit it did.
         """
+        unanswered = False
         for left in range(CHUNK_TRIES - 1, -1, -1):
             try:
                 return self._send(request, check=False)
             except DeviceTimeout:
                 if not left:
                     raise
+                unanswered = True
+            except TransferStopped as stopped:
+                if unanswered:
+                    stopped.add_note(
+                        f"0x{request.opcode:02x} had got no reply before "
+                        "that: it may have run."
+                    )
+                raise
         raise AssertionError("unreachable")
 
 
@@ -2010,8 +2137,9 @@ class PatternLibrary:
                 read. A pattern given by name is looked up and read again a
                 few times first; one given by id is not, since the id may
                 name another file by then.
+            TransferStopped: ``stop()`` was called in another thread.
         """
-        with self._dev._lock:
+        with self._dev._lock, self._dev._transfer_of("read of the card"):
             self._dev._gate(m.get_pattern_block(1, 0))  # before any request
             if not isinstance(pattern, str):
                 if not 1 <= pattern < MANIFEST_BIN_INDEX:
@@ -2059,9 +2187,11 @@ class PatternLibrary:
             CommandError: The file is not on the card
                 (``ErrorCode.SD_FILE_ERROR``), or there is no card.
             ProtocolError: The card's files changed every time it was read.
+            TransferStopped: ``stop()`` was called in another thread.
         """
         index = MANIFEST_TXT_INDEX if text else MANIFEST_BIN_INDEX
-        with self._dev._lock:  # another command would close the file
+        # another command would close the file
+        with self._dev._lock, self._dev._transfer_of("read of the card"):
             for _ in range(BLOCK_READ_TRIES):  # the index always names this file
                 data = self._read_blocks_once(index)
                 if data is not None:
@@ -2087,7 +2217,8 @@ class PatternLibrary:
             None if the file list changed between two blocks (the bytes may
             be of two files).
         """
-        with self._dev._lock:  # another command would close the file
+        # another command would close the file
+        with self._dev._lock, self._dev._transfer_of("read of the card"):
             data = bytearray()
             first: PatternBlock | None = None
             while True:
@@ -2151,6 +2282,8 @@ class PatternLibrary:
                 one of a row the controller does not drive now.
             UnsupportedCommand: If the firmware does not have the brightness
                 range (it would play the stored ranges as duties).
+            TransferStopped: ``stop()`` was called in another thread before
+                the commit: the upload was canceled, the card is as it was.
         """
         if not name.lower().endswith(".pat"):
             raise ValueError(f"pattern file names must end in .pat, got {name!r}")
@@ -2169,32 +2302,33 @@ class PatternLibrary:
             data = as_bytes(data)
             # The file stores brightness ranges, which firmware without the
             # range would play as duties.
-            self._dev._require(Feature.RANGE, "a pattern upload")
-            self._dev._gate(m.upload_begin(UPLOAD_TARGET_STAGING, len(data), 0))
-            self._check_file(data)
-            # A change to the card can close the pattern that is open.
-            self._dev._frame_count = None
-            existing = self.find(name)
-            if existing is not None:
-                if not overwrite:
-                    raise FileExistsError(
-                        f"pattern {name!r} already exists (id {existing})"
-                    )
-                wanted = name.strip().lower()
-
-                def same_file() -> None:
-                    # The controller ties the upload to its list of files as
-                    # it is at the begin: the id must name this file then.
-                    if not self._name_is(existing, wanted):
-                        self._forget_names()
-                        raise ProtocolError(
-                            f"pattern {existing} is not {name!r} any more: the "
-                            "card's files changed. Nothing was replaced"
+            with self._dev._transfer_of("upload"):
+                self._dev._require(Feature.RANGE, "a pattern upload")
+                self._dev._gate(m.upload_begin(UPLOAD_TARGET_STAGING, len(data), 0))
+                self._check_file(data)
+                # A change to the card can close the pattern that is open.
+                self._dev._frame_count = None
+                existing = self.find(name)
+                if existing is not None:
+                    if not overwrite:
+                        raise FileExistsError(
+                            f"pattern {name!r} already exists (id {existing})"
                         )
+                    wanted = name.strip().lower()
 
-                self._dev._upload(existing, data, same_file)
-                return existing
-            self._dev._upload(UPLOAD_TARGET_STAGING, data)
+                    def same_file() -> None:
+                        # The controller ties the upload to its list of files as
+                        # it is at the begin: the id must name this file then.
+                        if not self._name_is(existing, wanted):
+                            self._forget_names()
+                            raise ProtocolError(
+                                f"pattern {existing} is not {name!r} any more: the "
+                                "card's files changed. Nothing was replaced"
+                            )
+
+                    self._dev._upload(existing, data, same_file)
+                    return existing
+                self._dev._upload(UPLOAD_TARGET_STAGING, data)
             new_id = self.rename(0, name)
             if new_id == 0:
                 # The controller lists a fixed number of patterns.
@@ -2270,8 +2404,10 @@ class PatternLibrary:
             ProtocolError: The card's files changed every time it was read,
                 or two file names read as the same (names that are not
                 ASCII).
+            TransferStopped: ``stop()`` was called in another thread.
         """
-        with self._dev._lock:  # another command would close the file
+        # another command would close the file
+        with self._dev._lock, self._dev._transfer_of("read of the card"):
             for _ in range(BLOCK_READ_TRIES):
                 files = self._read_card()
                 if files is not None:
@@ -3186,6 +3322,7 @@ class PanelFirmware:
 
         Raises:
             ProtocolError: If the controller's CRC differs from the local one.
+            TransferStopped: ``stop()`` was called in another thread.
         """
         with self._dev._lock:
             return self._dev._upload(UPLOAD_TARGET_FIRMWARE, image)
