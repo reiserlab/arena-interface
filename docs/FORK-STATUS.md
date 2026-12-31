@@ -190,14 +190,32 @@ On the same controller and build on 2026-12-31, about 03:30, with nobody at the 
   and the read-back are as before, and the inventory and identity records were kept.
   A change of the rows was not tried.
 
+On the same controller after the firmware session flashed it with the build of `eea938a`
+(2026-12-31, about 06:00; against `4e66698` its source changes one thing: the start of an
+LED scan is refused with a text while the panel scan of a start-up is still due), at
+06:28, with nobody at the arena:
+
+- The hardware tests at `3ae7dd0` with `ARENA_RANGE=4`, once: 18 passed, 3 skipped (the
+  two loopback tests and the restart test were not asked for), the same result for each
+  test as in the second run of about 04:20 on `4e66698` (logs 15 and 19). One run does
+  not say whether the skipped frame of the first of those runs can still come. The
+  build was read when connecting (`eea938a9`). This is the one
+  run on a controller of the decoders in the form of `d66e7d9`: the tests read the
+  controller info, the firmware version, the analog inputs and the crash report through
+  them. Nothing else of the list above was repeated on this build (the strict link, the
+  reads through `Device`, SET_ACTIVE_ROWS), and the library has no test of the LED scan
+  on a controller, so the one change of the build was not met. The run left the
+  all-on range at 4; it was put back to 3 as before, and the state was read back (Stop
+  acknowledged, no display, Analog Out 0 V, the card as found). Logs
+  `18-state-before-eea938a.log`, `19-hardware-tests-eea938a.log` and
+  `20-state-after-eea938a.log`.
+
 Not tried on a controller:
 
-- The decoders in the form of `d66e7d9`: it was made after the bench runs. The lengths it
-  asks for are the ones the firmware source sends (5 bytes of GET_ANALOG_IN, 128 of
-  GET_CRASHREPORT). The hardware tests of those runs showed this much on the bench
-  controller: the crash report was 128 bytes (the test asserts it where the firmware
-  flag is set, and the bench build's source sets it), and the analog reply had its
-  flags byte (its 12-bit flag was set); the length of the analog reply was not looked at.
+- What `d66e7d9` refuses or marks (a cut analog reply, a cut crash report, a text with a
+  byte that is no text): tried with replies made by hand only. The run on the
+  controller shows that its replies were read without a refusal; it does not show that
+  their content was right (the crash record's check word is not verified).
 - Setting the analog input configuration (0x90), an I2C write, a change of the active
   rows (0xD3), the USB-C power commands (0x9A), the analog calibration (0xA6), and the
   panel writes (0xDD, 0xDF, 0xD9). A change of something that the controller or a
