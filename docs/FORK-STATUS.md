@@ -55,6 +55,7 @@ One commit per subject, oldest first, so that pieces can be offered upstream:
 | `634e5f0` | Hardware tests: with `ARENA_RANGE` no display they ask for is brighter than the range given (for a run with nobody at the arena). They play only patterns they uploaded in that run (the trial no longer takes a pattern of the card, the timing tests no longer a file of their name that is there), and a run ends at once (nothing shown, written or removed, a running display not stopped; connecting itself is a request and ends an LED scan) when the card holds a file of one of their two names or lists as many patterns as the controller can |
 | `ba2e117` | `messages.lacking`, `messages.meets`, `messages.OPCODE_REQUIRES`: whether a controller has what a request needs, for a program with its own link (asked for by the bring-up). `lacking` refuses an opcode the library does not know, and a request whose bytes are not one whole request or are another command than its opcode says. For bytes and for a request made by hand it checks the opcode only, not the form |
 | `ab73e86` | Records keep their payload (`raw`); `decode_sd_info` refuses another record version, `decode_pattern_info` an unknown levels code; `OPERATING_MODES`, what each mode sets (asked for by the bring-up) |
+| `d66e7d9` | Decoders: a GET_ANALOG_IN reply needs its flags byte and a GET_CRASHREPORT reply its 128 bytes; a text field ends at a zero byte and marks a byte that is not printing ASCII with `?`; `ControllerInfo.feature_bytes`; `crash_fault_name`; a test that every decoder either reads or raises `ProtocolError`, and raises nothing else, for the cut and altered replies it is given: it is about the kind of exception, not about telling a damaged reply (asked for by the bring-up) |
 
 Decisions that differ from upstream on purpose:
 
@@ -191,6 +192,12 @@ On the same controller and build on 2026-12-31, about 03:30, with nobody at the 
 
 Not tried on a controller:
 
+- The decoders in the form of `d66e7d9`: it was made after the bench runs. The lengths it
+  asks for are the ones the firmware source sends (5 bytes of GET_ANALOG_IN, 128 of
+  GET_CRASHREPORT). The hardware tests of those runs showed this much on the bench
+  controller: the crash report was 128 bytes (the test asserts it where the firmware
+  flag is set, and the bench build's source sets it), and the analog reply had its
+  flags byte (its 12-bit flag was set); the length of the analog reply was not looked at.
 - Setting the analog input configuration (0x90), an I2C write, a change of the active
   rows (0xD3), the USB-C power commands (0x9A), the analog calibration (0xA6), and the
   panel writes (0xDD, 0xDF, 0xD9). A change of something that the controller or a
@@ -210,7 +217,7 @@ tools and their simulated controller, not from a controller. The measured timing
 `docs/PROTOCOL.md` are from older firmware.
 
 Checks at the head of the branch: `pixi run ci` (lint, format, types, the tests with the
-hardware tests left out: 1499 passed, 1 skipped; the documentation build and the wheel)
+hardware tests left out: 1512 passed, 1 skipped; the documentation build and the wheel)
 passes.
 
 ## Decisions and open questions (for Michael)
@@ -587,7 +594,23 @@ byte; the refusal of a card blanked a running display; the brightness option was
 from an earlier run in the same process. The fixes of the fourth pass were checked by
 tests, the full check run and the bench, not by a fifth pass. Not followed: one registry
 of requirements, a result of `lacking` that tells an opcode-only check apart, file names
-that differ from run to run (see the limits above). The wait at connecting went
+that differ from run to run (see the limits above). The decoder commit `d66e7d9` went
+through two passes. The first found that a new field ahead of `raw` moved a positional
+argument, and that leaving bytes out of a text let a damaged one read as a clean one;
+the second that a `Device` kept the bytes of a version record it had changed, and that a
+crash report cut after its fault record was read. The fixes of the second pass (the `?`
+mark, 128 bytes, the emptied `raw`) were checked by tests and the full check run, not by
+a third pass. Not followed: refusing a damaged text outright (a branch name that is not
+ASCII would make the whole version unreadable), a check of the crash record's check
+word, a clock for the simulated controller in the decoder-wide test (its replies hold
+times, so the cases differ from run to run; a failure names its bytes), and examples
+that cope with a reading that fails. They were so before this commit, for any error of a
+read, and a refused analog reply is one more such error: `examples/13_sample_to_csv.py`
+has replaced the old file by then and leaves the samples up to the failure;
+`examples/20_threads.py` loses its sampling thread while the trials go on and end
+normally with fewer samples; `examples/23_ao_calibration.py` skips its last step, so
+Analog Out keeps the voltage of the step that failed (closing a `Device` leaves the
+outputs as they are). The wait at connecting went
 through one, and so did this note (it found statements here that promised more than the
 code does: the stop, the markers, the dark frames). What the reviews raised and this
 branch did not change is in this list. The
