@@ -1,11 +1,15 @@
+import contextlib
 import logging
 import threading
 import time
+from collections.abc import Iterator
 
 import pytest
+import serial
 from _ports import ScriptedPort, echo_handler, response
 
 from arena_interface import DeviceDisconnected, DeviceError, DeviceTimeout
+from arena_interface import transport as transport_module
 from arena_interface.framing import encode_binary
 from arena_interface.transport import TraceHook, Transport
 
@@ -309,6 +313,233 @@ def test_trace_shows_what_a_timeout_left_behind() -> None:
     assert events == [("tx", b"\x03\x88\x01\x00"), ("drop", b"\x05\x00\x88")]
 
 
+# -- after a timeout ----------------------------------------------------------
+
+
+def test_late_reply_is_not_taken_for_the_next_reply() -> None:
+    events, hook = _recorder()
+    port = ScriptedPort()
+    t = Transport(port, trace=hook)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    port.push(response(0x72, payload=b"old!"))  # the answer, too late
+    port.handler = lambda _: response(0x72, payload=b"new!")
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert ("drop", response(0x72, payload=b"old!")) in events
+
+
+def test_reply_that_arrives_while_waiting_for_quiet_is_dropped() -> None:
+    port = ScriptedPort()
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    late = threading.Timer(0.15, port.push, [response(0x72, payload=b"old!")])
+    late.start()
+    port.handler = lambda _: response(0x72, payload=b"new!")
+    start = time.monotonic()
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    late.join()
+    # Quiet is counted from the late reply: 0.15 s + 0.3 s.
+    assert 0.4 < time.monotonic() - start < 1.5
+    # Only the first exchange after the timeout waits.
+    start = time.monotonic()
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+    assert time.monotonic() - start < 0.2
+
+
+def test_no_wait_without_a_timeout() -> None:
+    t = Transport(ScriptedPort(echo_handler()))
+    start = time.monotonic()
+    for _ in range(20):
+        assert t.request(encode_binary(0x34), expect=0x34).ok
+    assert time.monotonic() - start < 0.25
+
+
+def test_settle_false_sends_at_once_after_a_timeout() -> None:
+    port = ScriptedPort()
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0xC2), expect=0xC2, timeout=0.05)
+    port.handler = echo_handler()
+    start = time.monotonic()
+    assert t.request(encode_binary(0xC2), expect=0xC2, settle=False).ok
+    assert time.monotonic() - start < 0.2
+
+
+def test_stalled_bulk_read_closes_the_port() -> None:
+    """The rest of the file may still come, and can look like a reply."""
+    body = bytes(1000)
+    port = ScriptedPort(lambda _: _bulk_reply(0x84, body)[:-400])
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout, match="received 600 of 1000.*closed"):
+        t.request_bulk_read(
+            encode_binary(0x84, b"\x01\x00"), expect=0x84, idle_timeout=0.05
+        )
+    assert not t.is_open and port.closed
+    port.push(response(0x34, payload=b"file") * 50)  # file bytes, shaped as replies
+    port.handler = lambda _: response(0x34, payload=b"real")
+    sent = len(port.written)
+    with pytest.raises(DeviceDisconnected):
+        t.request(encode_binary(0x34), expect=0x34)
+    assert len(port.written) == sent
+
+
+def test_bulk_read_without_a_header_closes_the_port() -> None:
+    """The header and the file may still come later."""
+    t = Transport(ScriptedPort())
+    with pytest.raises(DeviceTimeout, match="closed"):
+        t.request_bulk_read(encode_binary(0x8A), expect=0x8A, timeout=0.05)
+    assert not t.is_open
+
+
+def test_refused_bulk_read_keeps_the_port_open() -> None:
+    port = ScriptedPort(lambda _: response(0x84, status=2, payload=b"no such file"))
+    t = Transport(port)
+    header, data = t.request_bulk_read(encode_binary(0x84, b"\x09\x00"), expect=0x84)
+    assert (header.status, data) == (2, b"")
+    assert t.is_open
+
+
+def test_bulk_write_without_a_reply_closes_the_port() -> None:
+    """The controller may still wait for payload bytes."""
+    port = ScriptedPort()
+    t = Transport(port)
+    header = bytes([0x85, 0x00, 0x00]) + (4).to_bytes(8, "little")
+    with pytest.raises(DeviceTimeout, match="closed.*payload"):
+        t.request_bulk_write(header, b"abcd", expect=0x85, timeout=0.05)
+    assert not t.is_open
+
+
+def test_write_timeout_closes_the_port() -> None:
+    """Part of the request may be out; the next command would complete it."""
+    port = ScriptedPort()
+
+    def stuck(_data: bytes) -> int:
+        raise serial.SerialTimeoutException("Write timeout")
+
+    port.write = stuck  # type: ignore[method-assign]
+    t = Transport(port)
+    with pytest.raises(DeviceDisconnected, match="write.*timed out.*closed"):
+        t.request(encode_binary(0x16, b"\x90\x01"), expect=0x16)
+    assert not t.is_open and port.closed
+
+
+def test_interrupted_write_closes_the_port() -> None:
+    port = ScriptedPort()
+
+    def interrupted(_data: bytes) -> int:
+        raise KeyboardInterrupt
+
+    port.write = interrupted  # type: ignore[method-assign]
+    t = Transport(port)
+    with pytest.raises(KeyboardInterrupt):
+        t.request(encode_binary(0x16, b"\x90\x01"), expect=0x16)
+    assert not t.is_open
+
+
+def test_interrupted_wait_for_a_reply_is_followed_by_a_wait_for_quiet() -> None:
+    port = ScriptedPort()
+    t = Transport(port)
+    real_read = port.read
+
+    def interrupted(_size: int = 1) -> bytes:
+        raise KeyboardInterrupt
+
+    port.read = interrupted  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        t.request(encode_binary(0x72), expect=0x72)
+    port.read = real_read  # type: ignore[method-assign]
+    port.push(response(0x72, payload=b"old!"))  # the reply to the interrupted one
+    port.handler = lambda _: response(0x72, payload=b"new!")
+    assert t.request(encode_binary(0x72), expect=0x72).payload == b"new!"
+
+
+@pytest.mark.parametrize(
+    ("quiet", "limit"),
+    [(0, 1), (-1, 1), (0.5, 0.1), (float("nan"), 1), (0.1, float("inf"))],
+)
+def test_resync_refuses_times_that_make_no_sense(quiet: float, limit: float) -> None:
+    with pytest.raises(ValueError, match="quiet"):
+        Transport(ScriptedPort()).resync(quiet=quiet, limit=limit)
+
+
+def test_resync_reports_whether_the_line_went_quiet() -> None:
+    events, hook = _recorder()
+    port = ScriptedPort()
+    t = Transport(port, trace=hook)
+    port.push(b"\x02\x00\x30")
+    start = time.monotonic()
+    assert t.resync(quiet=0.1) is True
+    assert 0.1 <= time.monotonic() - start < 0.5
+    assert events == [("drop", b"\x02\x00\x30")]
+
+    with _chatter(port, b"\x02\x00\x30"):  # a download that keeps running
+        start = time.monotonic()
+        assert t.resync(quiet=0.1, limit=0.3) is False
+        assert 0.3 <= time.monotonic() - start < 1.0
+
+
+@contextlib.contextmanager
+def _chatter(port: ScriptedPort, data: bytes) -> Iterator[None]:
+    """Make the port receive ``data`` every 20 ms."""
+    stop = threading.Event()
+
+    def run() -> None:
+        while not stop.is_set():
+            port.push(data)
+            time.sleep(0.02)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+def test_text_lines_do_not_keep_the_line_busy(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A debug build prints all the time; that is not a reply on its way."""
+    events, hook = _recorder()
+    port = ScriptedPort()
+    t = Transport(port, trace=hook)
+    with (
+        _chatter(port, b"\xff[7] tick\r\n"),
+        caplog.at_level(logging.INFO, logger="arena_interface.firmware"),
+    ):
+        time.sleep(0.05)
+        port.push(b"\x02\x00\x30")  # one late reply among the text
+        start = time.monotonic()
+        assert t.resync(quiet=0.1, limit=2.0) is True
+        assert time.monotonic() - start < 1.0
+    assert "[7] tick" in caplog.text
+    kinds = {kind for kind, _ in events}
+    assert kinds == {"text", "drop"}
+    assert b"".join(d for k, d in events if k == "drop") == b"\x02\x00\x30"
+    assert all(d == b"\xff[7] tick\r\n" for k, d in events if k == "text")
+
+
+def test_nothing_is_sent_while_the_line_stays_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(transport_module, "RESYNC_QUIET", 0.1)
+    monkeypatch.setattr(transport_module, "RESYNC_LIMIT", 0.3)
+    port = ScriptedPort()
+    t = Transport(port)
+    with pytest.raises(DeviceTimeout):
+        t.request(encode_binary(0x72), expect=0x72, timeout=0.05)
+    port.handler = echo_handler()
+    sent = len(port.written)
+    with _chatter(port, bytes(range(1, 40))):
+        with pytest.raises(DeviceTimeout, match="keeps sending.*nothing was sent"):
+            t.request(encode_binary(0x72), expect=0x72)
+        assert len(port.written) == sent
+    # Once the line is quiet the next request goes out.
+    assert t.request(encode_binary(0x72), expect=0x72).ok
+
+
 def test_discard_reads_everything_a_port_hands_out_in_pieces() -> None:
     events, hook = _recorder()
     port = ScriptedPort()
@@ -318,6 +549,15 @@ def test_discard_reads_everything_a_port_hands_out_in_pieces() -> None:
     port.push(data)
     assert t.discard_input() == 100
     assert b"".join(d for _, d in events) == data
+
+
+def test_bytes_and_text_are_reported_in_the_order_they_came() -> None:
+    events, hook = _recorder()
+    port = ScriptedPort()
+    t = Transport(port, trace=hook)
+    port.push(b"ABC\xffdebug\nDEF")
+    assert t.resync(quiet=0.05) is True
+    assert events == [("drop", b"ABC"), ("text", b"\xffdebug\n"), ("drop", b"DEF")]
 
 
 def test_text_after_a_reply_is_reported_before_the_next_request() -> None:
@@ -358,3 +598,12 @@ def test_port_that_takes_no_bytes_is_a_disconnect() -> None:
     port.write = lambda _data: 0  # type: ignore[method-assign]
     with pytest.raises(DeviceDisconnected, match="took no bytes"):
         Transport(port).request(encode_binary(0x00), expect=0x00)
+
+
+def test_resync_on_a_failed_port_is_a_disconnect() -> None:
+    port = ScriptedPort()
+    t = Transport(port)
+    port.fail_reads = True
+    with pytest.raises(DeviceDisconnected):
+        t.resync(quiet=0.05)
+    assert not t.is_open

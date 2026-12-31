@@ -155,6 +155,8 @@ Import these from their modules, e.g.
         - Transport
         - SerialPortLike
         - TraceHook
+        - RESYNC_QUIET
+        - RESYNC_LIMIT
 
 ::: arena_interface.framing
     options:

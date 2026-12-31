@@ -747,6 +747,27 @@ SD-card operations 30 s, programming or verifying a panel 60 s, and
 formatting the card 180 s. Bulk transfers (pattern and archive downloads)
 fail if no data arrives for 5 s.
 
+A `DeviceTimeout` does not say whether the controller carried out the
+command: the request or the reply may be the one that was lost. Read the
+state back before you repeat a command that changes something.
+
+A reply that missed its time limit can still arrive. Replies carry no request
+number, so the library, before the first command after a timeout, waits until
+the controller has sent nothing for 0.3 s (text of a debug build aside) and
+drops what comes in meanwhile. If the controller is still sending after 3 s
+(a download that keeps running), the command is not sent and fails with
+`DeviceTimeout`. A reply that is later than 0.3 s can still be taken for the
+reply to the next command of the same kind; `dev.resync(quiet=...)` waits
+longer (one step of a panel sweep on a panel that does not answer can hold a
+reply for about 3.4 s). Closing waits in the same way before it sends
+ALL_OFF, and logs a warning if ALL_OFF was not confirmed.
+
+Two failures close the connection, because the library can no longer know
+what the next bytes mean: a write that timed out (the controller may hold
+part of a command), and an upload or download that failed part-way (file
+bytes may still arrive). `dev.is_open` is then False, closing sends nothing,
+and `dev.reconnect()` starts again.
+
 ## Threads
 
 A `Device` may be shared between threads. Each method is atomic: the wire

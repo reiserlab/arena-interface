@@ -103,7 +103,7 @@ from .protocol import (
 from .streaming import Sampler, Telemetry
 from .telemetry import FrameRecord
 from .testing import FakeController, FakePort
-from .transport import TraceHook, Transport
+from .transport import RESYNC_LIMIT, RESYNC_QUIET, TraceHook, Transport
 
 __all__ = [
     "Device",
@@ -290,6 +290,7 @@ class Device:
             try:
                 dev.patterns.cache = True
             except BaseException:
+                dev.all_off_on_close = False  # a failed open changes nothing
                 dev.close()
                 raise
         return dev
@@ -385,7 +386,12 @@ class Device:
                         req.frame, expect=req.opcode, timeout=CLOSE_TIMEOUT
                     )
                 except DeviceError as exc:
-                    _log.debug("ALL_OFF on close failed: %s", exc)
+                    _log.warning(
+                        "ALL_OFF was not confirmed when closing %s; the display "
+                        "may still be on: %s",
+                        self._port_name,
+                        exc,
+                    )
             self._transport.close()
 
     def __enter__(self) -> Device:
@@ -420,6 +426,22 @@ class Device:
     def simulator(self) -> FakeController | None:
         """The simulated controller, or None when connected to hardware."""
         return self._simulator
+
+    def resync(self, quiet: float = RESYNC_QUIET, limit: float = RESYNC_LIMIT) -> bool:
+        """Drop what the controller still sends for an exchange that went wrong.
+
+        Waits until the controller has sent nothing for ``quiet`` seconds
+        (``limit`` in all) and drops what arrives meanwhile; see
+        [`Transport.resync`][arena_interface.transport.Transport.resync]. The
+        library does this by itself before the first command after a
+        [`DeviceTimeout`][arena_interface.errors.DeviceTimeout]; call it to
+        wait longer, for a reply you know to be slow.
+
+        Returns:
+            True if the line went quiet.
+        """
+        with self._lock:
+            return self._transport.resync(quiet, limit)
 
     def reset(self) -> None:
         """Reboot the controller (SYSTEM_RESET).
@@ -1396,11 +1418,14 @@ def _hello(link: Transport, timeout: float) -> Response:
     )
     for extra in range(1, RESYNC_TRIES + 1):
         try:
-            reply = link.request(req.frame, expect=req.opcode, timeout=RESYNC_TIMEOUT)
+            # settle=False: the tries follow each other at once; an answer to
+            # an earlier try is as good as one to this try.
+            reply = link.request(
+                req.frame, expect=req.opcode, timeout=RESYNC_TIMEOUT, settle=False
+            )
         except DeviceTimeout:
             continue
-        time.sleep(RESYNC_TIMEOUT)  # let late answers to earlier tries arrive
-        link.discard_input()
+        link.resync()  # late answers to earlier tries
         _log.info("%s answered after %d extra request(s)", link.name, extra)
         return reply
     raise DeviceTimeout(

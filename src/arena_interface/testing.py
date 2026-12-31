@@ -2502,7 +2502,10 @@ class FakePort:
     def _push(self, data: bytes, delay: float) -> None:
         if data:
             with self._cond:
-                self._rx.append((time.monotonic() + delay, data))
+                ready = time.monotonic() + delay
+                if self._rx:  # a serial line keeps the order of what was sent
+                    ready = max(ready, self._rx[-1][0])
+                self._rx.append((ready, data))
                 self._cond.notify_all()
 
     def _ready_bytes(self) -> int:
@@ -2551,10 +2554,11 @@ class FakePort:
         return len(data)
 
     def reset_input_buffer(self) -> None:
-        """Discard unread bytes."""
+        """Discard unread bytes; a reply that is still on its way arrives later."""
         with self._cond:
             self._check()
-            self._rx.clear()
+            now = time.monotonic()
+            self._rx[:] = [(t, chunk) for t, chunk in self._rx if t > now]
 
     def close(self) -> None:
         """Close the port; the controller keeps its state."""

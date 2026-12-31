@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import struct
 import threading
 import time
@@ -170,6 +171,50 @@ def test_trace_is_kept_over_a_reconnect(ctrl: FakeController) -> None:
         events.clear()
         dev.reconnect()
         assert _sent(events)[:3] == [0xC2, 0xCB, 0xCA]
+
+
+def test_close_says_when_all_off_was_not_confirmed(
+    ctrl: FakeController, caplog: pytest.LogCaptureFixture
+) -> None:
+    dev = Device.open(simulate=ctrl)
+    dev.all_on()
+    ctrl.muted = True
+    with caplog.at_level("WARNING", logger="arena_interface.device"):
+        dev.close()
+    assert "display may still be on" in caplog.text
+    assert not dev.is_open
+
+
+def test_failed_download_closes_and_close_sends_nothing(ctrl: FakeController) -> None:
+    """After a download that stalls, file bytes may follow: nothing more is sent."""
+    dev = Device.open(simulate=ctrl)
+    dev.all_on()
+    ctrl.muted = True  # the header never comes
+    with pytest.raises(DeviceTimeout, match="closed"):
+        dev._bulk_read(dataclasses.replace(m.get_sd_archive(), timeout=0.05))
+    ctrl.muted = False
+    assert not dev.is_open
+    before = len(ctrl.received)
+    dev.close()
+    assert len(ctrl.received) == before
+    dev.reconnect()
+    assert dev.refresh_rate == 400
+
+
+def test_failed_open_does_not_blank_the_display(
+    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Device.open(simulate=ctrl, all_off_on_close=False) as first:
+        first.all_on()
+
+    def broken(_self: object) -> list[str]:
+        raise CommandError(0x80, 2, "card not readable")
+
+    monkeypatch.setattr(device_module.PatternLibrary, "_read_names", broken)
+    with pytest.raises(CommandError):
+        Device.open(simulate=ctrl, cache_patterns=True)
+    assert ctrl.state is ArenaState.ALL_ON
+    assert ctrl.received[-1] != bytes([0x01, 0x00])
 
 
 def test_old_firmware_without_build_info() -> None:

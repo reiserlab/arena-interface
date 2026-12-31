@@ -539,7 +539,23 @@ running trial at that frame.
 ### Recovery
 
 After a timeout, stale bytes may still arrive. The host should discard its
-receive buffer (the JS host does this) before sending the next request.
+receive buffer (the JS host does this) before sending the next request. A
+reply that arrives after that is skipped if it echoes another opcode, but it
+cannot be told from the reply to a new request with the same opcode. This
+library therefore waits, before the first request after a timeout, until
+nothing but text lines has arrived for 0.3 s, and drops what arrives
+meanwhile (`Transport.resync`); if bytes still arrive after 3 s it does not
+send. A reply can be later than that: one step of a panel sweep on a panel
+that does not answer holds any reply for about 3.4 s.
+
+Waiting does not help when the device holds a request it received only in
+part (it takes the next bytes as the rest), or when raw bytes of a file are
+still on their way (they can look like replies). After a write that timed
+out or a bulk transfer that failed, this library closes the port and sends
+nothing more. Connecting again repeats GET_CONTROLLER_INFO until it is
+answered, which completes a binary command that was cut short (at most 50
+bytes); it does not complete a stream frame or an upload that was cut short
+(the device gives up on an upload after its own timeout).
 
 ## Timing
 
