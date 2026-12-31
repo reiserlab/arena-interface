@@ -45,78 +45,121 @@ Stream frame size = 4 + panels × block, with block = 53 B (GS2) or 203 B (GS16)
 
 ## Message framing
 
-The link is a raw byte stream; there are no delimiters or checksums at the
-USB level. Framing is decided by the **first byte** of each host message
-(`SerialManager.cpp:parseIncoming`).
+This section follows the controller link's wire format, version 1a of
+2026-12-31 (`command-frame-spec-2026-12-31.md` of the firmware work, and the
+firmware commit `257a88e` on the branch `claude/fw-command-frame`). When
+this was written, that firmware had run on a computer and in the simulator
+and on no controller. Earlier firmware speaks another form (a length byte
+first, no check sum, no request number). This library does not send it.
+
+Every command and every reply is one frame:
+
+| Bytes | Field | Value |
+|---|---|---|
+| 0 | marker | `F5` |
+| 1–2 | length N (u16) | Bytes of the opcode and the body: 1 or more |
+| 3 | request number | 1–255 from the host, copied into the reply; 0 in a frame the controller sends unasked |
+| 4 | opcode | |
+| 5… | body | N − 1 bytes |
+| last 2 | check sum | CRC-16/CCITT-FALSE (the one of the pattern files) over bytes 1 to 3 + N, low byte first |
+
+A whole frame is N + 6 bytes. No byte is escaped: the marker value can occur
+anywhere in a frame.
 
 ### Host → device
 
-| First byte | Form | Layout |
-|---|---|---|
-| `0x00`–`0x31` | **Binary command** | `[len, cmd, params…]` — `len` = number of bytes after it (1 + params). Max `len` is `0x31`, i.e. at most 48 parameter bytes. |
-| `0x32` | **Stream frame** | `[0x32, len_lo, len_hi, payload…]` — `len` = payload byte count (u16). |
-| `0x83` | **Rename (opcode-first)** | `[0x83, idx u16, name_len u8, name…]` — `name_len` 1–63. |
-| `0x85` | **Pattern upload (bulk)** | `[0x85, idx u16, size u64, data…]` — 11-byte header then `size` raw bytes. |
-| `0xE0` | **Firmware upload (bulk)** | `[0xE0, size u64, data…]` — 9-byte header then `size` raw bytes. |
-| anything else | — | The device **discards its whole receive buffer** to resync. No reply. |
+The body is the command's arguments, as the tables below give them after the
+opcode. The body of a stream frame (0x32) is the frame itself: `FR`, the
+index, the panel blocks.
 
-Notes:
+| Limit of N | For |
+|---|---|
+| 8125 | Any frame to the controller (a 16-level frame for 40 panels) |
+| 67 | Every command but STREAM_FRAME (0x32) and UPLOAD_CHUNK (0x89). A longer one is answered with status 1, "Command too long". |
 
-- The binary length byte doubles as the discriminator, which is why
-  commands that may exceed 48 parameter bytes use opcode-first framing.
-- Only the low 32 bits of the u64 `size` fields are used (`SerialManager.cpp:105,133`).
-- `SET_PATTERN_FILENAME` (0x83) is accepted in **both** binary framing (when it
-  fits) and opcode-first framing. The library should always use opcode-first.
-- A stream frame whose claimed length exceeds the receive buffer, or a 0x83
-  frame with `name_len` 0 or ≥ 64, makes the device silently discard its
-  receive buffer. **No reply is sent**; the host sees a timeout.
+The host numbers its commands: one up for each command, 1 after 255, from a
+start it draws at random when it opens the port. A command with the number
+0 is not run and gets no reply (the controller counts it).
 
-### Device → host: response frame
+How the controller finds frames in the bytes it receives:
 
-Every dispatched command produces exactly one response frame:
+1. It drops bytes until it finds the marker.
+2. A length of 0 or above 8125 is no frame: that marker is dropped.
+3. When the N + 6 bytes are there, the check sum decides: the command is run,
+   or the marker is dropped (and counted) and the search goes on behind it.
+4. A frame that is not whole 250 ms after its marker was read is given up:
+   its marker is dropped. Every start has 250 ms of its own.
+5. One pass of the main loop counts as 20 ms at most.
+6. The last byte of a frame can be the marker value. When a frame was cut
+   before such a byte and the next frame's marker took its place, the
+   controller looks at that byte a second time, as a start.
+
+So a command that was not written whole does not take the next command with
+it. The host may send again at once after a reply that did not come and
+after a write that was cut short. No waiting time is needed. That the cut
+command was not run does not follow (see the end of this section).
+
+The controller sends one reply at a time and does not run the next command
+until USB has taken the reply. A host that writes on without reading is
+stopped by this, its Stop included.
+
+What the rules do not rule out: a whole frame inside the body of a frame
+that was cut is run; a frame cut two or more bytes before its end can be
+made whole by the bytes of the next (1 in 65,536 that the check sum then
+fits); a frame cut before a last byte that has the marker's value is made
+whole by the marker of the next and run (rule 6 then still finds the next).
+The same holds for a host that reads replies: a whole frame inside the data
+of a reply that was cut is read as a reply. Whether the frame's boundary
+gets a form that rules these out was an open question when this was written.
+
+### Device → host: reply
+
+Every command that is run gets exactly one reply: a frame with the
+command's request number and opcode. Its body is
 
 ```
-[len, status, echo_cmd, payload…]
+status, payload…
 ```
 
-- `len` = bytes after it (2 + payload). Response buffer is 200 bytes, so the
-  payload is at most 196 bytes and `len` ≤ 198. If a handler's payload would not
-  fit, the payload is **silently dropped** and only `[2, status, echo]` is sent
-  (`SerialManager.cpp:sendResponse`). No current handler hits this.
 - `status` = 0 on success, non-zero on failure (see [Error handling](#error-handling)).
-- `echo_cmd` = the request opcode (0x32 for stream frames).
 - `payload` = either raw binary fields (GET-style commands) or an **ASCII
-  message without a NUL terminator** (`MessageSource.h:sendResponse(const char*)`
-  uses `strlen`). An empty message (`""`) produces no payload.
+  message without a NUL terminator**. An empty message produces no payload.
+- N is at most 4110 (a block read of 4096 bytes).
 
-There is no request id. Correlation is by `echo_cmd`, so the host must keep
-**one request in flight at a time** (see [Concurrency](#concurrency)).
+A reply is the host's own when the request number and the opcode are both
+those of the command that waits. Any other frame is dropped: it is the reply
+to an earlier command that came late. This library counts them
+(`Transport.stale`).
 
-### Device → host: bulk data
+### Device → host: frames sent unasked (debug text)
 
-`GET_PATTERN_FILE` (0x84) and `GET_SD_ARCHIVE` (0x8A) send a normal response
-frame whose payload is a u64 `size` (status 0), **followed immediately by
-`size` raw bytes** with no framing. If the transfer aborts (host stalls > 2 s,
-SD read error, 60 s idle) the device just stops sending; there is no trailer
-or error frame. The host detects failure by receiving fewer than `size` bytes.
+A frame with the request number 0 was not asked for. It has no status byte,
+and its opcode byte is its kind. Kind `01` is one line of debug text (UTF-8)
+of a DEBUG_SERIAL build. A host drops the kinds it does not know. This
+library logs the text on the `arena_interface.firmware` logger.
 
-### Device → host: diagnostic text (DEBUG_SERIAL builds only)
+Diagnostics are off at boot and controlled by `SET_DIAG_OUTPUT` (0xC3);
+boot-time banner lines are printed unconditionally in debug builds. Release
+builds never send them. The flag bit `GET_FIRMWARE_VERSION.flags bit1` tells
+the host whether it is a debug build.
 
-Debug builds can interleave text lines on the same pipe. Each line starts with
-the sentinel byte **`0xFF`** and ends with `\n` (`constants.h:diag_line_sentinel`,
-`main.cpp:SentinelPrint`). `0xFF` can never be a response length byte (max 198),
-so the host can demultiplex: a frame that begins with `0xFF` is a diagnostic
-line to be read up to `\n`. The text is UTF-8 (a dash and a plus-minus sign
-occur). The library reads everything from a `0xFF` to the next newline as one
-line and none of it as replies; the frame reader marks a line whose bytes
-are not text (UTF-8 without control bytes other than tab and carriage
-return). The firmware reckons with 110 bytes a line
-(`diag_line_byte_count_max`) and does not enforce it, and a line it cannot
-send whole can lose bytes, the newline among them: the reply after such a
-line is then read as part of it. Diagnostics are off at boot and controlled by
-`SET_DIAG_OUTPUT` (0xC3); boot-time banner lines are printed unconditionally
-in debug builds. Release builds never emit them. The flag bit
-`GET_FIRMWARE_VERSION.flags bit1` tells the host whether it is a debug build.
+### Files
+
+A file goes to the controller as commands of its own, each with one reply
+(see [SD card / pattern library](#sd-card-pattern-library)): UPLOAD_BEGIN
+(0x87) names the target, the size and the CRC-32; UPLOAD_CHUNK (0x89)
+carries up to 4096 bytes at an offset; UPLOAD_COMMIT (0x8B) puts the file in
+place when size and CRC-32 fit; UPLOAD_CANCEL (0x8D) drops it. Until the
+commit the target is as it was. A file comes from the controller in block
+reads (GET_PATTERN_BLOCK, 0x8C) of up to 4096 bytes. Nothing is sent outside
+a frame.
+
+The first command of a host is GET_CONTROLLER_INFO (0xC2); feature bit 20
+says that the controller speaks this form. A controller that does not answer
+it may run older firmware, or another program may be using it. This library
+does not try the earlier form. Do not point it at a controller with older
+firmware on purpose: the frame's bytes are no command there, but they can
+end a command that another program left unfinished.
 
 ## Device state
 
@@ -138,38 +181,38 @@ Entering `ALL_OFF` sends a dark frame three times so the panels actually blank
 (panels hold their last frame otherwise).
 
 Several commands are refused unless the state is `ALL_OFF` (status 10,
-`CE_DISPLAY_ACTIVE`), and several are refused while an SD transfer
-(0x84 / 0x85 / 0x8A) is running (status 1, "SD transfer in progress").
+`CE_DISPLAY_ACTIVE`).
 
 ## Commands
 
-Request bytes are shown for binary framing (`[len, cmd, …]`). "Reply" lists the
-success payload; on failure the payload is an ASCII message unless noted.
+"Request" is the opcode and the arguments (what a frame's length counts).
+"Reply" lists the success payload; on failure the payload is an ASCII
+message unless noted.
 
 ### Display control
 
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
-| 00 | ALL_OFF | `01 00` | "All-Off Received" | Always accepted. Clears the per-trial range. |
-| FF | ALL_ON | `01 FF` or `02 FF range:u8` | "All-On Received" | Refused during SD transfer. GS16, all pixels max, at the all-on range (2 after a start). `range` 0–6 sets that range first (feature bit 14); above 6 → status 1 "range must be 0 to 6 (0 = full, each step half): not sent", nothing is sent, the display stays, no glyph. Another length → status 1 "Expected [01 FF] or [02 FF range]". |
-| 30 | STOP_DISPLAY | `01 30` | "Display has been stopped" | Stop: the display goes dark (as ALL_OFF) **and every output goes off** (feature bit 14; older firmware blanks the display only): Analog Out to 0 V and its lookup table dropped, Digital IO ports in role out_programmable low, Digital IO 3/4 off. ALL_OFF and the end of a timed trial blank the display only. Status 1 "Display stopped; Analog Out did not answer (I2C)" if the converter fails: the display is dark and the other outputs are off, Analog Out may hold its level. |
-| 08 | TRIAL_PARAMS | `0C 08 mode pat:u16 rate:i16 init:u16 gain:i16 dur:u16` (+ `range:u8` → `0D`) | empty | Start mode 2/3/4 with 1-based SD pattern. `rate` Hz (mode 2; negative = reverse). `init` 0-based start frame (taken modulo frame count). `gain` = 10× fps/V (mode 4). `dur` in 10 ms ticks, 0 = run until stopped. `range` (parameter 11, feature bit 14) 0 or absent = the ranges stored in the pattern, 1–7 = range 0–6 for this trial; above 7 → glyph CE 03 + status 1 "TRIAL_PARAMS: range must be 0 (stored) or 1-7 (range 0-6)". A pattern that stores a duty (an old file, a block byte above 6) plays only with a range: otherwise glyph CE 12 + status 1 "TRIAL_PARAMS: the pattern stores a duty, not a range (old file): rewrite it or name a range". Errors: < 11 params, mode ∉ {2,3,4}, or pattern load failure → **error glyph** + status 1. Refused during SD transfer. |
-| 03 | SET_PATTERN_ID | `03 03 id:u16` | `id:u16` (echo) | Open pattern in SHOW_FRAME at frame 0, no auto-advance, stored ranges (an old file that stores a duty fails to load, CE 12). Load failure → error glyph + status 1. |
-| 70 | SET_FRAME_POSITION | `03 70 index:u16` | empty | Show 0-based frame of the open pattern; switches state to SHOW_FRAME. Errors (no pattern open, index ≥ frame count, SD read failure) → **error glyph** + status 1. |
-| 72 | GET_FRAME_POSITION | `01 72` | `index:u16, frame_count:u16` | 0/0 when no pattern is open. |
-| 32 | STREAM_FRAME | `32 len:u16 payload` | empty (echo 0x32) | Payload = 4-byte prefix (`'F','R', frame_index:u16`) + one block per panel, row-major. Size must be exactly the GS2 or GS16 stream size for this arena; otherwise device goes to ALL_OFF and replies status 1 "Bad stream-frame size". The last byte of every block must be a range 0–6: otherwise status 1 with the range text of ALL_ON, the frame is not taken and the display stays as it is. Enters STREAMING_FRAME. |
-| 3A | DISPLAY_PSRAM_INDEX | `04 3A index:u16 range:u8` | empty | Panels show their locally stored PSRAM frame `index` at `range` 0–6 (feature bits 5 and 14). Another length → glyph CE 02 + status 1 "DISPLAY_PSRAM needs index(2) range(1)"; `range` above 6 → glyph CE 03 + the range text of ALL_ON. |
+| 00 | ALL_OFF | `00` | "All-Off Received" | Always accepted. Clears the per-trial range. |
+| FF | ALL_ON | `FF` or `FF range:u8` | "All-On Received" | GS16, all pixels max, at the all-on range (2 after a start). `range` 0–6 sets that range first (feature bit 14); above 6 → status 1 "range must be 0 to 6 (0 = full, each step half): not sent", nothing is sent, the display stays, no glyph. Another length → status 1 "Expected [01 FF] or [02 FF range]". |
+| 30 | STOP_DISPLAY | `30` | "Display has been stopped" | Stop: the display goes dark (as ALL_OFF) **and every output goes off** (feature bit 14; older firmware blanks the display only): Analog Out to 0 V and its lookup table dropped, Digital IO ports in role out_programmable low, Digital IO 3/4 off. ALL_OFF and the end of a timed trial blank the display only. Status 1 "Display stopped; Analog Out did not answer (I2C)" if the converter fails: the display is dark and the other outputs are off, Analog Out may hold its level. |
+| 08 | TRIAL_PARAMS | `08 mode pat:u16 rate:i16 init:u16 gain:i16 dur:u16` (+ `range:u8`) | empty | Start mode 2/3/4 with 1-based SD pattern. `rate` Hz (mode 2; negative = reverse). `init` 0-based start frame (taken modulo frame count). `gain` = 10× fps/V (mode 4). `dur` in 10 ms ticks, 0 = run until stopped. `range` (parameter 11, feature bit 14) 0 or absent = the ranges stored in the pattern, 1–7 = range 0–6 for this trial; above 7 → glyph CE 03 + status 1 "TRIAL_PARAMS: range must be 0 (stored) or 1-7 (range 0-6)". A pattern that stores a duty (an old file, a block byte above 6) plays only with a range: otherwise glyph CE 12 + status 1 "TRIAL_PARAMS: the pattern stores a duty, not a range (old file): rewrite it or name a range". Errors: < 11 params, mode ∉ {2,3,4}, or pattern load failure → **error glyph** + status 1. Refused during SD transfer. |
+| 03 | SET_PATTERN_ID | `03 id:u16` | `id:u16` (echo) | Open pattern in SHOW_FRAME at frame 0, no auto-advance, stored ranges (an old file that stores a duty fails to load, CE 12). Load failure → error glyph + status 1. |
+| 70 | SET_FRAME_POSITION | `70 index:u16` | empty | Show 0-based frame of the open pattern; switches state to SHOW_FRAME. Errors (no pattern open, index ≥ frame count, SD read failure) → **error glyph** + status 1. |
+| 72 | GET_FRAME_POSITION | `72` | `index:u16, frame_count:u16` | 0/0 when no pattern is open. |
+| 32 | STREAM_FRAME | `32 payload` | empty (echo 0x32) | Payload = 4-byte prefix (`'F','R', frame_index:u16`) + one block per panel, row-major. Size must be exactly the GS2 or GS16 stream size for this arena; otherwise device goes to ALL_OFF and replies status 1 "Bad stream-frame size". The last byte of every block must be a range 0–6: otherwise status 1 with the range text of ALL_ON, the frame is not taken and the display stays as it is. Enters STREAMING_FRAME. |
+| 3A | DISPLAY_PSRAM_INDEX | `3A index:u16 range:u8` | empty | Panels show their locally stored PSRAM frame `index` at `range` 0–6 (feature bits 5 and 14). Another length → glyph CE 02 + status 1 "DISPLAY_PSRAM needs index(2) range(1)"; `range` above 6 → glyph CE 03 + the range text of ALL_ON. |
 | 3B | (retired) | | | PSRAM_PLAY until 2026-12. The firmware no longer has it and keeps the number unused; it is answered as an unknown command (glyph CE 01). The library does not send it. |
-| 16 | SET_REFRESH_RATE | `03 16 hz:u16` | empty | Frames sent to the panels per second. A frame period must be a whole number of ticks of the 8000 Hz send clock, with one tick or more per panel pair: otherwise status 1 "refresh rate must divide the metronome rate and leave one tick per panel pair", and `hz` 0 → status 1 "refresh rate must be 1 or more". Refused before anything changes (no glyph, a display runs on). Once set, it overrides the operating mode's rate until reboot or SET_OPERATING_MODE, and the mode reads back as custom. |
-| 17 | GET_REFRESH_RATE | `01 17` | `hz:u16` | |
-| 1B | SET_PANEL_DISPLAY_MODE | `02 1B mode` | `mode:u8` (echo) | Low-level; **the library does not send it** (the operating mode chooses the panel display mode). 0 one-shot, 1 persistent, 2 triggered, 3 gated. After it the mode reads back as custom. |
-| 1C | GET_PANEL_DISPLAY_MODE | `01 1C` | `mode:u8` | Low-level; not sent by the library (GET_OPERATING_MODE reports it). |
-| 1D | SET_OPERATING_MODE | `02 1D mode` | the GET_OPERATING_MODE record | Feature bit 15. `mode` 0 Standard, 1 2P imaging: sets the panel display mode, the refresh rate and the tick source together (table below). Only while the display is stopped (state ALL_OFF): otherwise status 1 "stop the display first". Another length or mode → status 1 "Expected [02 1D mode], mode 0 Standard, 1 2P imaging". No glyph in either case. |
-| 1E | GET_OPERATING_MODE | `01 1E` | 16 bytes, below | Feature bit 15. |
-| 33 | GET_FRAMES_SENT | `01 33` | `count:u32` | Frames pushed to panels since boot or reset. |
-| 34 | RESET_FRAMES_SENT | `01 34` | empty | |
-| C5 | SET_SPI_CLOCK | `03 C5 mhz:u16` | `applied_mhz:u16` | Firmware clamps to 1–30 MHz and echoes the applied value. |
-| C6 | GET_SPI_CLOCK | `01 C6` | `mhz:u16` | |
+| 16 | SET_REFRESH_RATE | `16 hz:u16` | empty | Frames sent to the panels per second. A frame period must be a whole number of ticks of the 8000 Hz send clock, with one tick or more per panel pair: otherwise status 1 "refresh rate must divide the metronome rate and leave one tick per panel pair", and `hz` 0 → status 1 "refresh rate must be 1 or more". Refused before anything changes (no glyph, a display runs on). Once set, it overrides the operating mode's rate until reboot or SET_OPERATING_MODE, and the mode reads back as custom. |
+| 17 | GET_REFRESH_RATE | `17` | `hz:u16` | |
+| 1B | SET_PANEL_DISPLAY_MODE | `1B mode` | `mode:u8` (echo) | Low-level; **the library does not send it** (the operating mode chooses the panel display mode). 0 one-shot, 1 persistent, 2 triggered, 3 gated. After it the mode reads back as custom. |
+| 1C | GET_PANEL_DISPLAY_MODE | `1C` | `mode:u8` | Low-level; not sent by the library (GET_OPERATING_MODE reports it). |
+| 1D | SET_OPERATING_MODE | `1D mode` | the GET_OPERATING_MODE record | Feature bit 15. `mode` 0 Standard, 1 2P imaging: sets the panel display mode, the refresh rate and the tick source together (table below). Only while the display is stopped (state ALL_OFF): otherwise status 1 "stop the display first". Another length or mode → status 1 "Expected [02 1D mode], mode 0 Standard, 1 2P imaging". No glyph in either case. |
+| 1E | GET_OPERATING_MODE | `1E` | 16 bytes, below | Feature bit 15. |
+| 33 | GET_FRAMES_SENT | `33` | `count:u32` | Frames pushed to panels since boot or reset. |
+| 34 | RESET_FRAMES_SENT | `34` | empty | |
+| C5 | SET_SPI_CLOCK | `C5 mhz:u16` | `applied_mhz:u16` | Firmware clamps to 1–30 MHz and echoes the applied value. |
+| C6 | GET_SPI_CLOCK | `C6` | `mhz:u16` | |
 
 **Operating modes** (`OperatingMode.h`). One mode is one row:
 
@@ -209,65 +252,67 @@ index space**.
 
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
-| 80 | GET_FILE_COUNT | `01 80` | `count:u16` | |
-| 82 | GET_PATTERN_FILENAME | `03 82 idx:u16` | `name_len:u8, name` | Status 1 "Index out of range". |
-| 88 | GET_PATTERN_INFO | `03 88 idx:u16` | `frame_count:u16, gs:u8, rows:u8, cols:u8, arena_id:u8, observer_id:u8, file_size:u32, stored:u8, flags:u8` (13 B) | `gs` 1 = GS2, 2 = GS16. `stored` = last byte of frame 0 / panel 0: the brightness range of the file. `flags` bit 0 = old file (`stored` is above 6, a duty). Firmware without feature bit 14 sends 12 bytes (no `flags`). Allowed while displaying. Failure status = CE code. |
-| 83 | SET_PATTERN_FILENAME | `83 idx:u16 name_len:u8 name` | `new_idx:u16` | Rename; idx 0 promotes `pattern.temp`. `name_len` 1–63. Refused during SD transfer. Failure status = CE code. |
-| 8C | GET_PATTERN_BLOCK | `08 8C idx:u16 offset:u32 len:u8` | `file_size:u32, offset:u32, generation:u16, idx:u16`, then up to `len` bytes (184 at most) | A piece of a file: a whole file is read as a series of these, one small reply each, for hosts whose serial layer loses bytes of a long stream (0x84). `offset` and `idx` are the request's, echoed; `offset` = `file_size` gives the header alone. `generation` numbers the card's file list: it changes when a file is added, deleted, renamed or rewritten and counts from 1 at every start, so pieces with different numbers are not of one file. `idx` 0xFF00 = `/MANIFEST.bin`, 0xFF01 = `/MANIFEST.txt` (status 5 "File not found" when not on the card; status 4 without a card). Requires ALL_OFF (status 10 "Stop display first") and no SD transfer. The controller keeps the file open between blocks; any other command, or 2 s without a block, closes it. Feature bit 13. |
-| 84 | GET_PATTERN_FILE | `03 84 idx:u16` | `size:u64`, then `size` raw bytes | Requires ALL_OFF. See [bulk data](#device-host-bulk-data). |
-| 85 | SET_PATTERN_FILE | `85 idx:u16 size:u64 data` | empty, sent **after** all data is received | idx 0 writes `pattern.temp`, idx ≥ 1 overwrites that pattern. Requires ALL_OFF. `size` 0 → immediate status 1. On any other rejection the device still **reads and discards all `size` bytes** before replying. Idle timeout 30 s. |
-| 86 | DELETE_PATTERN_FILE | `03 86 idx:u16` | empty | idx 0 deletes `pattern.temp`. Failure status = CE code. |
-| 8F | PURGE_MEMORY | `01 8F` | empty | **Formats the whole SD card** (patterns, panel firmware, manifests). Requires ALL_OFF and no transfer. Slow (scales with card size). |
-| 8A | GET_SD_ARCHIVE | `01 8A` | `size:u64`, then a ZIP (store mode) | Requires ALL_OFF. Contains `MANIFEST.bin`, `MANIFEST.txt` and `patterns/*.pat`. |
-| CD | GET_SD_INFO | `01 CD` | 30 B: `ver, flags, card_type, fat_type, sectors:u32, bytes_per_cluster:u32, cid[16], sd_status_maint, sd_diag` | **Status 1 still carries the payload** (no card mounted). |
-| CE | SET_SD_DIAG | `02 CE flags` | `flags:u8` | Bench switches: bit0 legacy seek, bit1 no same-index skip. Bits 2–7 must be 0. |
+| 80 | GET_FILE_COUNT | `80` | `count:u16` | |
+| 82 | GET_PATTERN_FILENAME | `82 idx:u16` | `name_len:u8, name` | Status 1 "Index out of range". |
+| 88 | GET_PATTERN_INFO | `88 idx:u16` | `frame_count:u16, gs:u8, rows:u8, cols:u8, arena_id:u8, observer_id:u8, file_size:u32, stored:u8, flags:u8` (13 B) | `gs` 1 = GS2, 2 = GS16. `stored` = last byte of frame 0 / panel 0: the brightness range of the file. `flags` bit 0 = old file (`stored` is above 6, a duty). Firmware without feature bit 14 sends 12 bytes (no `flags`). Allowed while displaying. Failure status = CE code. |
+| 83 | SET_PATTERN_FILENAME | `83 idx:u16 name_len:u8 name` | `new_idx:u16` | Rename; idx 0 promotes `pattern.temp`. `name_len` 1–63. Failure status = CE code. |
+| 8C | GET_PATTERN_BLOCK | `8C idx:u16 offset:u32 len:u16` | `file_size:u32, offset:u32, generation:u16, idx:u16`, then up to `len` bytes (4096 at most; a longer `len` is cut to 4096) | A piece of a file: a whole file is read as a series of these, one reply each. `offset` and `idx` are the request's, echoed; `offset` = `file_size` gives the header alone. `generation` numbers the card's file list: it changes when a file is added, deleted, renamed or rewritten (and at every commit of an upload) and counts from 1 at every start, so pieces with different numbers are not of one file. `idx` 0xFF00 = `/MANIFEST.bin`, 0xFF01 = `/MANIFEST.txt` (status 5 "File not found" when not on the card; status 4 without a card). Requires ALL_OFF (status 10 "Stop display first"). The controller keeps the file open between blocks; any other command, or 2 s without a block, closes it. Feature bit 13. The whole card as a ZIP (the earlier GET_SD_ARCHIVE) is built by the host from block reads. |
+| 87 | UPLOAD_BEGIN | `87 target:u16 size:u32 crc32:u32` | `chunk_max:u16` (4096) | Begins the upload of a file and ends one left open. `target` 0 = the staging file `pattern.temp` (SET_PATTERN_FILENAME with idx 0 then names it), 1…n = replace that pattern, 0xFF02 = the panel firmware image `/firmware/panel.bin`. `crc32` is CRC-32/ISO-HDLC of the file. Checked in this order: length (status 1), a display running (10; an open upload stays), no card (4), `size` 0 (1 "Empty upload not supported"), target (1). Feature bit 20. |
+| 89 | UPLOAD_CHUNK | `89 offset:u32 data` (1–4096 bytes) | `next_offset:u32` | Bytes of the file, in order. The last chunk sent again (same offset and length, after a reply that did not come) is not written twice. Status 10 while a display runs (the upload stays open), 13 "No upload is open", 2 for another offset (payload: the offset expected, u32), 1 for more bytes than the begin named (the upload stays open). An upload with no chunk for 30 s is ended. Feature bit 20. |
+| 8B | UPLOAD_COMMIT | `8B` | `crc32:u32` of the bytes written | Puts the file in place. Status 10 while a display runs, 13 with no upload open, 7 when the size or the CRC-32 is not the begin's, 14 "The pattern list changed during the upload" (pattern targets). Every status but 10 ends the upload. A commit sent again after its reply was lost answers 13. Feature bit 20. |
+| 8D | UPLOAD_CANCEL | `8D` | empty | Drops the upload that is open, if one is. Feature bit 20. |
+| 86 | DELETE_PATTERN_FILE | `86 idx:u16` | empty | idx 0 deletes `pattern.temp`. Failure status = CE code. |
+| 8F | PURGE_MEMORY | `8F` | empty | **Formats the whole SD card** (patterns, panel firmware, manifests). Requires ALL_OFF. It ends an upload that is open. Slow (scales with card size). |
+| CD | GET_SD_INFO | `CD` | 30 B: `ver, flags, card_type, fat_type, sectors:u32, bytes_per_cluster:u32, cid[16], sd_status_maint, sd_diag` | **Status 1 still carries the payload** (no card mounted). |
+| CE | SET_SD_DIAG | `CE flags` | `flags:u8` | Bench switches: bit0 legacy seek, bit1 no same-index skip. Bits 2–7 must be 0. |
 
 ### Analog / digital I/O
 
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
-| A0 | SET_AO_VOLTAGE | `03 A0 mv:u16` | `mv:u16` | 0–5000 mV on the analog-out BNC. Stops LUT playback. Refused in AO mode 1. |
-| A1 | GET_AO_VOLTAGE | `01 A1` | 6 B: `mv:u16, boot_status, default_mv:u16, power_down` | **Read back from the DAC** (12-bit quantized), not the commanded value. `boot_status`: the converter's status at the controller's start. `default_mv`: the level it starts with at power-on. `power_down`: bits 1:0 now, bits 5:4 as stored for the next power-on; 0 = the output is on. A converter that does not answer: status 1 "I2C read failed (boot status 0x..)". |
-| A2 | SET_AO_LUT | `len A2 mode step_hz:u16 count:u16 mv:u16×count` | `count:u16` | mode 0 = frame-locked, 1 = time-based at `step_hz` (≤ 1000). Each mv 0–5000. **`count` ≤ 21** (binary framing limit, see [Quirks](#quirks)). Refused in AO mode 1. |
-| A3 | SET_AO_MODE | `02 A3 mode` | empty | 0 programmable, 1 frame_number (DAC tracks frame index, 0–5 V across the pattern). |
-| A4 | GET_ANALOG_IN | `01 A4` | `ain1_mv:i16, ain2_mv:i16, flags` | ±10 V inputs. `flags`: bit 0 Analog In 1 is calibrated, bit 1 Analog In 2 is calibrated (else nominal values), bit 2 12-bit conversion, bit 3 Analog In 1 at an end of the converter's range, bit 4 the same for Analog In 2. |
-| A5 | GET_ANALOG_IN_RAW | `01 A5` | `raw1:u16, raw2:u16` | Converter counts of Analog In 1 and 2 before calibration (0-4095 at 12 bits): the latest 1 ms mean where the controller samples by itself, else one conversion. Status 1 just after a start, while there is no reading yet. Capability bit 6. |
-| A6 | SET_ANALOG_CAL | `len A6 ch action args`. Sample point A or B: `05 A6 ch 00 mv:i16`, `05 A6 ch 01 mv:i16`. Deadband: `05 A6 ch 02 mv:u16`. Commit: `03 A6 ch 03`, `07 A6 ch 03 time:u32` or `08 A6 ch 03 time:u32 method`. Discard: `03 A6 ch 04`. Clear: `03 A6 ch FF` | A sample: 12 B `ch`, `point` (0 = A, 1 = B), `mean:u16` and `sd:u16` (counts × 16), `min:u16`, `max:u16`, `n:u16`. The other actions: as 0xA7 | Takes the two-point calibration of Analog In `ch` (1 or 2). Display stopped (else status 10). A sample reads the input for 200 ms (1024 conversions) and holds the mean together with `mv`, the voltage on the input as the host knows it; the point is held in memory only, and a restart forgets it. A new sample replaces the held point. A sample with a reading within 64 counts of an end of the converter's range is refused ("input clipped ...") and leaves no point held. Commit checks the held pair and stores it with the time (0 = none) and the method: 1 a driven source read with a meter (the default: points at least 8 V apart, gain within 3 % of nominal), 2 Analog Out read with a meter (3 V, 3 %), 3 Analog Out and its set value (3 V, 5 %); for each the zero within 300 mV of nominal. Nominal: 19800/4095 mV per count, 0 V at 2068.2 counts. A refused commit changes nothing: the stored points and the held points stay. Discard forgets the held points. Deadband (0-2000 mV: the band around 0 V that closed-loop control reads as 0) is stored at once. Clear erases the stored points of the input and forgets the held ones; the deadband stays. Status 1 with a text for a wrong request, a refused sample or pair, "SD transfer in progress" and "EEPROM write failed". Capability bit 6; the method byte needs feature bit 7 (a build without it does not read the byte). |
-| A7 | GET_ANALOG_CAL | `01 A7` | 34 B: `ver` = 2, `adc_bits`, `source` (0 = nothing stored, 1 = EEPROM), `flags`, then for each input 15 B: `method` (0 = none stored), `raw_a:u16` (counts × 16), `mv_a:i16`, `raw_b:u16`, `mv_b:i16`, `deadband_mv:u16`, `unix_time:u32` | The stored two-point calibration of the analog inputs. `flags`: bit 0 the SD copy is written, bits 2:1 points A and B of Analog In 1 taken and not stored, bits 4:3 the same for Analog In 2, bit 5 only one stored copy is good, bit 6 repeat the calibration of Analog In 2. Also the reply to every accepted action of 0xA6 except a sample. Capability bit 6. |
-| 97 | GET_ANALOG_SAMPLES | `06 97 first:u32 max` | 11 B + `7 × count`: `ver` = 1, `flags`, `next:u32`, `first:u32`, `count`, then `count` × (`ain1_mv:i16`, `ain2_mv:i16`, `supply_ma:u16`, `flags`) | The stored 1 ms samples, as calibrated millivolts and milliamperes. The controller keeps the last 4096. `first` = 0xFFFFFFFF asks for the latest `max` (1–26; 0 or more = 26); a `first` that is no longer kept is moved up to the oldest, one that is not yet taken down to `next` (no samples). `next`: the number the next sample gets. A successful read gets no CMD record in the telemetry. The numbers wrap after 49.7 days, which the firmware does not handle. Reply `flags`: bit 0/1 Analog In 1/2 calibrated, bit 2 the board measures its supply current. Sample `flags`: bit 0/1 Analog In 1/2 held (repeats the sample before), bit 2 supply held, bit 3/4 Analog In 1/2 at an end of the range. Feature bit 15. |
-| AA | SET_DIGITAL_OUT | `03 AA channel state` | empty | channel 1–4; state 0/non-zero. Channel 1/2: a port in role `off` is auto-promoted to `out_programmable`; a port in `in_trigger` or `out_debug_framescan` is refused (status 1). Channel 3/4 (firmware flags bit 7): only while the pair is in output mode (0xAE mode 1), else refused; the level is the same as a PWM duty of 0 or 1000 and is not subject to the PWM host timeout. |
-| AB | GET_DIGITAL_OUT | `01 AB` | `level1:u8, level2:u8` | Live pin reads. |
-| AC | SET_DIO_ROLE | `03 AC port role` | empty | port 1/2; role 0 off, 1 in_trigger, 2 out_programmable, 3 out_debug_framescan. Boot defaults: port 1 = out_programmable (LOW), port 2 = in_trigger. |
-| AD | GET_DIO_ROLE | `01 AD` | `role1, level1, role2, level2` | |
-| AE | SET_DIO34 | `03 AE mode edges` | empty | Digital IO 3 and 4 share one direction: mode 0 = both inputs (after a start), 1 = both outputs (they start low). `edges` (mode 0 only): which edges go to the telemetry, bits 1:0 port 3, bits 3:2 port 4 (0 off, 1 rising, 2 falling, 3 both); bits 7:4 must be 0. Status 1 "this board has no Digital IO 3/4" on a board without them. Firmware flags bit 7. |
-| AF | GET_DIO34 | `01 AF` | 7 B: `flags, mode, edges, level3, level4, overflow_episodes:u16` | `flags`: bit 0 the build drives the ports (a build for two board revisions cannot tell whether the connectors exist), bit 1 edges are being recorded (telemetry events are on; STATE kind 15). All 0 in a build without the ports. Firmware flags bit 7. |
-| 92 | SET_DIO34_PWM | `04 92 channel duty:u16`, `05 92 period_us:u32`, `08 92 channel duty:u16 period_us:u32` or `02 92 timeout_s` | as 0x93 | PWM on Digital IO 3/4 in output mode. `duty` in thousandths, 0–1000 (0 = low, 1000 = high); one `period_us` for both ports, 100–1000000 (1000 after a start). Everything is checked, then applied in one step. `timeout_s` (10 after a start, 0 = off): a duty above 0 set with this command drops to 0 when no command arrived from any host for that long. Any command, streamed frame or moving transfer from any host renews the timeout; a drop writes STATE kind 23. Stop (0x30) and mode 0 set both duties to 0. Feature bit 9; the library also asks for bit 14, because firmware before the brightness range had the two opcodes the other way round under the same bit and left the outputs on at Stop. |
-| 90 | SET_ANALOG_IN_CONFIG | `04 90 mask log_hz:u16` | as 0x91 | `mask`: bit 0 Analog In 1, bit 1 Analog In 2 active; `log_hz` 0 (off), 10, 50, 100, 250 or 500: the mean of each active input goes to the telemetry log that often. An active input is sampled at 1 kHz; firmware with the operating modes samples both from its start, and the mask then chooses what is logged. Not stored. A command with a mask other than 0 starts a new run, also one that changes nothing: counters at 0, and log samples not yet written are dropped. Status 1 during a closed-loop trial, for a wrong mask or rate, and for a rate with no active input. Feature bit 2. |
-| 91 | GET_ANALOG_IN_CONFIG | `01 91` | 21 B: `ver` = 1, `mask`, `sample_hz:u16`, `log_hz:u16`, `flags`, `samples:u32`, `missed:u32`, `log_lost:u32`, `isr_max_us:u16` | `flags`: bit 0 sampling, bit 1 log samples are being recorded (logging on and telemetry events on). Feature bit 2. |
-| 93 | GET_DIO34_PWM | `01 93` | 16 B: `ver` = 1, `flags`, `duty3:u16`, `duty4:u16`, `period_us:u32`, `periods:u32`, `timeout_s`, `timeouts` | `flags`: bit 0 the build drives the ports, bit 1 output mode, bit 2 the timer runs, bit 3 a duty was dropped by the host timeout and none was set since. `timeouts` stops at 255. Feature bit 9. |
-| B0 | GET_I2C_SCAN | `01 B0` | `count, address × count` | The 7-bit addresses (0x08–0x77) that answer on the board's I2C jack. The reply comes when the scan ends (about 12 ms on an empty bus, at most 0.5 s). Status 1 "No Qwiic jack on this hardware variant"; status 4 "I2C bus busy" or "I2C bus error/timeout during scan". Feature bit 1. |
-| B1 | I2C_TRANSFER | `len B1 addr wlen w… rlen` (`len` = 4 + `wlen`) | the `rlen` bytes read | Writes `wlen` bytes to the 7-bit address, then reads `rlen` bytes under a repeated start (no stop between). `wlen` = 0 is a plain read, `rlen` = 0 a plain write, both 0 ask whether the address answers. `rlen` at most 64; the library writes at most 45 bytes, so that the first byte of the command stays below 0x32 (a stream frame). The reply comes when the transfer ends (within 50 ms, when the controller is not busy). The reply does not say which transfer it answers: the library refuses one of another length than it asked for, and after a transfer without a reply it sends a scan (0xB0) before the next transfer, because the controller starts a scan only when the earlier transfer is over and its reply sent (else status 4 "I2C bus busy"). Status 1 a wrong request or "No Qwiic jack on this hardware variant"; 2 "I2C NACK"; 4 the bus is busy or does not work; 5 "I2C short read". Feature bit 1. |
+| A0 | SET_AO_VOLTAGE | `A0 mv:u16` | `mv:u16` | 0–5000 mV on the analog-out BNC. Stops LUT playback. Refused in AO mode 1. |
+| A1 | GET_AO_VOLTAGE | `A1` | 6 B: `mv:u16, boot_status, default_mv:u16, power_down` | **Read back from the DAC** (12-bit quantized), not the commanded value. `boot_status`: the converter's status at the controller's start. `default_mv`: the level it starts with at power-on. `power_down`: bits 1:0 now, bits 5:4 as stored for the next power-on; 0 = the output is on. A converter that does not answer: status 1 "I2C read failed (boot status 0x..)". |
+| A2 | SET_AO_LUT | `A2 mode step_hz:u16 count:u16 mv:u16×count` | `count:u16` | mode 0 = frame-locked, 1 = time-based at `step_hz` (≤ 1000). Each mv 0–5000. **`count` ≤ 21** in this library (see [Quirks](#quirks)). Refused in AO mode 1. |
+| A3 | SET_AO_MODE | `A3 mode` | empty | 0 programmable, 1 frame_number (DAC tracks frame index, 0–5 V across the pattern). |
+| A4 | GET_ANALOG_IN | `A4` | `ain1_mv:i16, ain2_mv:i16, flags` | ±10 V inputs. `flags`: bit 0 Analog In 1 is calibrated, bit 1 Analog In 2 is calibrated (else nominal values), bit 2 12-bit conversion, bit 3 Analog In 1 at an end of the converter's range, bit 4 the same for Analog In 2. |
+| A5 | GET_ANALOG_IN_RAW | `A5` | `raw1:u16, raw2:u16` | Converter counts of Analog In 1 and 2 before calibration (0-4095 at 12 bits): the latest 1 ms mean where the controller samples by itself, else one conversion. Status 1 just after a start, while there is no reading yet. Capability bit 6. |
+| A6 | SET_ANALOG_CAL | `A6 ch action args`. Sample point A or B: `A6 ch 00 mv:i16`, `A6 ch 01 mv:i16`. Deadband: `A6 ch 02 mv:u16`. Commit: `A6 ch 03`, `A6 ch 03 time:u32` or `A6 ch 03 time:u32 method`. Discard: `A6 ch 04`. Clear: `A6 ch FF` | A sample: 12 B `ch`, `point` (0 = A, 1 = B), `mean:u16` and `sd:u16` (counts × 16), `min:u16`, `max:u16`, `n:u16`. The other actions: as 0xA7 | Takes the two-point calibration of Analog In `ch` (1 or 2). Display stopped (else status 10). A sample reads the input for 200 ms (1024 conversions) and holds the mean together with `mv`, the voltage on the input as the host knows it; the point is held in memory only, and a restart forgets it. A new sample replaces the held point. A sample with a reading within 64 counts of an end of the converter's range is refused ("input clipped ...") and leaves no point held. Commit checks the held pair and stores it with the time (0 = none) and the method: 1 a driven source read with a meter (the default: points at least 8 V apart, gain within 3 % of nominal), 2 Analog Out read with a meter (3 V, 3 %), 3 Analog Out and its set value (3 V, 5 %); for each the zero within 300 mV of nominal. Nominal: 19800/4095 mV per count, 0 V at 2068.2 counts. A refused commit changes nothing: the stored points and the held points stay. Discard forgets the held points. Deadband (0-2000 mV: the band around 0 V that closed-loop control reads as 0) is stored at once. Clear erases the stored points of the input and forgets the held ones; the deadband stays. Status 1 with a text for a wrong request, a refused sample or pair, "SD transfer in progress" and "EEPROM write failed". Capability bit 6; the method byte needs feature bit 7 (a build without it does not read the byte). |
+| A7 | GET_ANALOG_CAL | `A7` | 34 B: `ver` = 2, `adc_bits`, `source` (0 = nothing stored, 1 = EEPROM), `flags`, then for each input 15 B: `method` (0 = none stored), `raw_a:u16` (counts × 16), `mv_a:i16`, `raw_b:u16`, `mv_b:i16`, `deadband_mv:u16`, `unix_time:u32` | The stored two-point calibration of the analog inputs. `flags`: bit 0 the SD copy is written, bits 2:1 points A and B of Analog In 1 taken and not stored, bits 4:3 the same for Analog In 2, bit 5 only one stored copy is good, bit 6 repeat the calibration of Analog In 2. Also the reply to every accepted action of 0xA6 except a sample. Capability bit 6. |
+| 97 | GET_ANALOG_SAMPLES | `97 first:u32 max` | 11 B + `7 × count`: `ver` = 1, `flags`, `next:u32`, `first:u32`, `count`, then `count` × (`ain1_mv:i16`, `ain2_mv:i16`, `supply_ma:u16`, `flags`) | The stored 1 ms samples, as calibrated millivolts and milliamperes. The controller keeps the last 4096. `first` = 0xFFFFFFFF asks for the latest `max` (1–26; 0 or more = 26); a `first` that is no longer kept is moved up to the oldest, one that is not yet taken down to `next` (no samples). `next`: the number the next sample gets. A successful read gets no CMD record in the telemetry. The numbers wrap after 49.7 days, which the firmware does not handle. Reply `flags`: bit 0/1 Analog In 1/2 calibrated, bit 2 the board measures its supply current. Sample `flags`: bit 0/1 Analog In 1/2 held (repeats the sample before), bit 2 supply held, bit 3/4 Analog In 1/2 at an end of the range. Feature bit 15. |
+| AA | SET_DIGITAL_OUT | `AA channel state` | empty | channel 1–4; state 0/non-zero. Channel 1/2: a port in role `off` is auto-promoted to `out_programmable`; a port in `in_trigger` or `out_debug_framescan` is refused (status 1). Channel 3/4 (firmware flags bit 7): only while the pair is in output mode (0xAE mode 1), else refused; the level is the same as a PWM duty of 0 or 1000 and is not subject to the PWM host timeout. |
+| AB | GET_DIGITAL_OUT | `AB` | `level1:u8, level2:u8` | Live pin reads. |
+| AC | SET_DIO_ROLE | `AC port role` | empty | port 1/2; role 0 off, 1 in_trigger, 2 out_programmable, 3 out_debug_framescan. Boot defaults: port 1 = out_programmable (LOW), port 2 = in_trigger. |
+| AD | GET_DIO_ROLE | `AD` | `role1, level1, role2, level2` | |
+| AE | SET_DIO34 | `AE mode edges` | empty | Digital IO 3 and 4 share one direction: mode 0 = both inputs (after a start), 1 = both outputs (they start low). `edges` (mode 0 only): which edges go to the telemetry, bits 1:0 port 3, bits 3:2 port 4 (0 off, 1 rising, 2 falling, 3 both); bits 7:4 must be 0. Status 1 "this board has no Digital IO 3/4" on a board without them. Firmware flags bit 7. |
+| AF | GET_DIO34 | `AF` | 7 B: `flags, mode, edges, level3, level4, overflow_episodes:u16` | `flags`: bit 0 the build drives the ports (a build for two board revisions cannot tell whether the connectors exist), bit 1 edges are being recorded (telemetry events are on; STATE kind 15). All 0 in a build without the ports. Firmware flags bit 7. |
+| 92 | SET_DIO34_PWM | `92 channel duty:u16`, `92 period_us:u32`, `92 channel duty:u16 period_us:u32` or `92 timeout_s` | as 0x93 | PWM on Digital IO 3/4 in output mode. `duty` in thousandths, 0–1000 (0 = low, 1000 = high); one `period_us` for both ports, 100–1000000 (1000 after a start). Everything is checked, then applied in one step. `timeout_s` (10 after a start, 0 = off): a duty above 0 set with this command drops to 0 when no command arrived from any host for that long. Any command, streamed frame or moving transfer from any host renews the timeout; a drop writes STATE kind 23. Stop (0x30) and mode 0 set both duties to 0. Feature bit 9; the library also asks for bit 14, because firmware before the brightness range had the two opcodes the other way round under the same bit and left the outputs on at Stop. |
+| 90 | SET_ANALOG_IN_CONFIG | `90 mask log_hz:u16` | as 0x91 | `mask`: bit 0 Analog In 1, bit 1 Analog In 2 active; `log_hz` 0 (off), 10, 50, 100, 250 or 500: the mean of each active input goes to the telemetry log that often. An active input is sampled at 1 kHz; firmware with the operating modes samples both from its start, and the mask then chooses what is logged. Not stored. A command with a mask other than 0 starts a new run, also one that changes nothing: counters at 0, and log samples not yet written are dropped. Status 1 during a closed-loop trial, for a wrong mask or rate, and for a rate with no active input. Feature bit 2. |
+| 91 | GET_ANALOG_IN_CONFIG | `91` | 21 B: `ver` = 1, `mask`, `sample_hz:u16`, `log_hz:u16`, `flags`, `samples:u32`, `missed:u32`, `log_lost:u32`, `isr_max_us:u16` | `flags`: bit 0 sampling, bit 1 log samples are being recorded (logging on and telemetry events on). Feature bit 2. |
+| 93 | GET_DIO34_PWM | `93` | 16 B: `ver` = 1, `flags`, `duty3:u16`, `duty4:u16`, `period_us:u32`, `periods:u32`, `timeout_s`, `timeouts` | `flags`: bit 0 the build drives the ports, bit 1 output mode, bit 2 the timer runs, bit 3 a duty was dropped by the host timeout and none was set since. `timeouts` stops at 255. Feature bit 9. |
+| B0 | GET_I2C_SCAN | `B0` | `count, address × count` | The 7-bit addresses (0x08–0x77) that answer on the board's I2C jack. The reply comes when the scan ends (about 12 ms on an empty bus, at most 0.5 s). Status 1 "No Qwiic jack on this hardware variant"; status 4 "I2C bus busy" or "I2C bus error/timeout during scan". Feature bit 1. |
+| B1 | I2C_TRANSFER | `B1 addr wlen w… rlen` | the `rlen` bytes read | Writes `wlen` bytes to the 7-bit address, then reads `rlen` bytes under a repeated start (no stop between). `wlen` = 0 is a plain read, `rlen` = 0 a plain write, both 0 ask whether the address answers. `rlen` at most 64; the library writes at most 45 bytes (the limit of the earlier form, kept). The reply comes when the transfer ends (within 50 ms, when the controller is not busy). The library refuses a reply of another length than it asked for. A transfer sent while an earlier one is not over is refused (status 4 "I2C bus busy"). Status 1 a wrong request or "No Qwiic jack on this hardware variant"; 2 "I2C NACK"; 4 the bus is busy or does not work; 5 "I2C short read". Feature bit 1. |
 
 ### Identity, health and diagnostics
 
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
-| C2 | GET_CONTROLLER_INFO | `01 C2` | `version:u8, capability:u8, mac[6], n:u8, features[n]` | `version` = 1. This firmware reports capability `0xE3` and `n` = 4. The MAC and the feature list are additive: older firmware sends 2 or 8 bytes. See [capability bits](#capability-and-feature-flags). |
-| CB | GET_FIRMWARE_VERSION | `01 CB` | 46 B: `ver, rows, cols, flags, sha[8], date[10], branch[24]` | ASCII fields right-padded with spaces. `rows` is the number of rows the controller drives (see 0xD2). `ver` 2 and later: 0xD2 and 0xD3 exist. Gated by capability bit 7. |
-| CA | GET_HEALTH | `01 CA` | 140 B (`ver` = 6) | Cumulative counters, previous-boot breadcrumb, watchdog state and, from `ver` 6, a processor load estimate at offset 114 (u16 permille: busy, busy max, interrupts, then input, commands, display, background, output; `loops_per_s:u32`; u16 `window_ms`, `windows`, `windows_dropped`). From `ver` 3 the watchdog timer at offset 89: `cs_at_boot:u32, cs_now:u32`; from `ver` 4 `tick_hz:u32, timeout_ticks:u32, verify:u8` (the register holds the timeout plus the firmware's allowance of 190 ticks: 444 at 127 Hz is 2 s); from `ver` 5 the counter as u16 before a refresh (maximum), after one (minimum, maximum) and now. Offsets never move between versions; the library reads all of these and keeps the whole payload in `Health.raw`. Gated by capability bit 7. |
-| D2 | GET_ACTIVE_ROWS | `01 D2` | `rows, build_rows, cols, source` | Panel rows the controller drives, rows the build can drive, columns, and where the number comes from (0 = default: all rows, 1 = stored setting, 2 = damaged record: all rows). Gate: 0xCB `ver` ≥ 2. |
-| D3 | SET_ACTIVE_ROWS | `02 D3 rows` | as 0xD2 | Stores how many panel rows the controller drives (1 up to the rows of the build; 0 erases the setting: every row). Stored in the controller: it stays over a restart. Display stopped (else status 10); status 1 "rows out of range for this build", "SD transfer in progress", or the setting could not be stored. The controller closes the open pattern, drops a refresh rate set with 0x16 that the new number of panels cannot send, and forgets what the panels received last; when the number of panels changed, the panel inventory and the identity records are void until the host scans again (0xD0). The version record (0xCB) follows. Gate: 0xCB `ver` ≥ 2. |
-| 94 | SET_METRONOME | `02 94 flags` | as 0x95 | `flags` bit 0: clear the counters (all but `ticks` and `samples`). Other bits are refused. Feature bit 15. |
-| 95 | GET_METRONOME | `01 95` | 52 B: `ver` = 1, `flags`, `hz:u16`, `ticks_per_frame:u16`, `pairs`, `lost_ticks:u8`, then u32 `ticks`, `frames`, `late_slots`, `skipped_slots`, `skipped_frames`, `conversions`, `conv_skipped`, `conv_missed`, `samples`, `samples_held`, then u16 `tick_isr_max_us`, `frame_send_us` | Counters of the send clock. `flags`: bit 0 sending, bit 1 supply current sampled, bit 2 analog sampling paused. Feature bit 15. |
-| 9A | SET_POWER_INPUT | `02 9A 00` or `03 9A 00 A5`; `02 9A 01` or `04 9A 01 ma:u16`; `05 9A 02 position ma:u16`; `03 9A 03 A5` | as 0x9B | Power Delivery on the USB-C power input. Action 0: PD off, back to the source's default power; refused during a session (the source has sent its offers) unless `A5` follows, because a source that gets no answers may cut the power. Action 1: PD on, ask for the 5 V supply with up to `ma` (100 to 5000; without `ma` 5000; the library always sends it); refused during a session. Action 2: ask for the offer at `position` (1-based) with `ma`; only a fixed supply of 4.75 to 5.25 V is taken. Action 3 with `A5`: hard reset; the source switches its power off and on, and an arena on this input restarts. The reply is the status of the moment: the negotiation runs on after it (state 1 waiting for the source's offers, 2 requested, then 4 contract, 6 rejected or 5 no answer), and the contract voltage and current in the record are those of the contract made last until a new one is made. Action 2 is refused while a negotiation runs ("negotiation in progress"), when PD is off, and before the source has sent its offers. Status 1 with the reason, or "No power-input hardware on this variant". Feature bit 16. |
-| 9B | GET_POWER_INPUT | `01 9B` | 24 B + `4 × n`: `ver` = 1, `flags`, `pd_state`, `cc`, `type_c_current`, `chip_id`, u16 `imon_x16`, `supply_ma`, `contract_mv`, `contract_ma`, `requested_position`, `n`, `rx_messages:u16`, `tx_failed`, `hard_resets`, `i2c_errors:u16`, `pg_drops`, `last_rx`, then `n` × u32 source power data objects | USB-C power input. `flags`: bit 0 chip answered, 1 power good, 2 current fresh, 3 VBUS present, 4 contract, 5 PD on, 6 source offers received. `pd_state` 0 default power, 1 waiting for the source, 2 requested, 3 accepted, 4 contract, 5 no answer, 6 rejected, 7 bus error. `02 9B 01..03` are bench queries the library does not send. A build that has the command on a board without the input answers status 1 "No power-input hardware on this variant". Feature bit 16. |
-| CC | GET_CRASHREPORT | `01 CC` | 128 B raw | PJRC `arm_fault_info_struct` (44 B) + PJRC breadcrumbs. Not cleared by reading. Gated by firmware flags bit 3. |
-| A8 | SET_TELEMETRY | `02 A8 flags` or `04 A8 flags rate:u16` | empty | bit0 record events (on at boot); bit7 synthetic producer at `rate`/s; bit4 = watchdog bits present, then bit6 watchdog off, bit5 starve watchdog (**resets the controller after 2 s**). Gated by firmware flags bit 2. |
-| A9 | GET_TELEMETRY_BLOCK | `08 A9 ack_seq:u32 max_bytes:u16 flags` | 18-byte header + whole records | Frees records with `seq ≤ ack_seq` (0xFFFFFFFF = no ack), then returns up to min(max_bytes, 178) bytes of records **without** freeing them. Record format below. |
-| C1 | GET_ETHERNET_IP_ADDRESS | `01 C1` | ASCII dotted quad | Ethernet is not started in this build, so the value is not meaningful. |
-| C3 | SET_DIAG_OUTPUT | `02 C3 on` (or `01 C3` = on) | "diag on" / "diag off" | Only has an effect on DEBUG_SERIAL builds. |
-| C4 | GET_DIAG_OUTPUT | `01 C4` | `on:u8` | |
-| 01 | SYSTEM_RESET | `01 01` | "rebooting" | Replies, then resets ~10 ms later. USB drops and re-enumerates. |
+| 9C | GET_LINK_COUNTERS | `9C` | 25 B: `ver` = 1, then u32 `frames_run`, `bad_check_sums`, `given_up`, `refused`, `bytes_dropped`, `replies_sent` | What the controller counted on the link since it started: command frames run; starts of a frame with a wrong check sum; starts given up after 250 ms; commands refused before they ran (request number 0, too long); bytes that belonged to no frame; replies handed to USB. Feature bit 20. |
+| C2 | GET_CONTROLLER_INFO | `C2` | `version:u8, capability:u8, mac[6], n:u8, features[n]` | `version` = 1. This firmware reports capability `0xE3` and `n` = 4. The MAC and the feature list are additive: older firmware sends 2 or 8 bytes. See [capability bits](#capability-and-feature-flags). |
+| CB | GET_FIRMWARE_VERSION | `CB` | 46 B: `ver, rows, cols, flags, sha[8], date[10], branch[24]` | ASCII fields right-padded with spaces. `rows` is the number of rows the controller drives (see 0xD2). `ver` 2 and later: 0xD2 and 0xD3 exist. Gated by capability bit 7. |
+| CA | GET_HEALTH | `CA` | 140 B (`ver` = 6) | Cumulative counters, previous-boot breadcrumb, watchdog state and, from `ver` 6, a processor load estimate at offset 114 (u16 permille: busy, busy max, interrupts, then input, commands, display, background, output; `loops_per_s:u32`; u16 `window_ms`, `windows`, `windows_dropped`). From `ver` 3 the watchdog timer at offset 89: `cs_at_boot:u32, cs_now:u32`; from `ver` 4 `tick_hz:u32, timeout_ticks:u32, verify:u8` (the register holds the timeout plus the firmware's allowance of 190 ticks: 444 at 127 Hz is 2 s); from `ver` 5 the counter as u16 before a refresh (maximum), after one (minimum, maximum) and now. Offsets never move between versions; the library reads all of these and keeps the whole payload in `Health.raw`. Gated by capability bit 7. |
+| D2 | GET_ACTIVE_ROWS | `D2` | `rows, build_rows, cols, source` | Panel rows the controller drives, rows the build can drive, columns, and where the number comes from (0 = default: all rows, 1 = stored setting, 2 = damaged record: all rows). Gate: 0xCB `ver` ≥ 2. |
+| D3 | SET_ACTIVE_ROWS | `D3 rows` | as 0xD2 | Stores how many panel rows the controller drives (1 up to the rows of the build; 0 erases the setting: every row). Stored in the controller: it stays over a restart. Display stopped (else status 10); status 1 "rows out of range for this build", "SD transfer in progress", or the setting could not be stored. The controller closes the open pattern, drops a refresh rate set with 0x16 that the new number of panels cannot send, and forgets what the panels received last; when the number of panels changed, the panel inventory and the identity records are void until the host scans again (0xD0). The version record (0xCB) follows. Gate: 0xCB `ver` ≥ 2. |
+| 94 | SET_METRONOME | `94 flags` | as 0x95 | `flags` bit 0: clear the counters (all but `ticks` and `samples`). Other bits are refused. Feature bit 15. |
+| 95 | GET_METRONOME | `95` | 52 B: `ver` = 1, `flags`, `hz:u16`, `ticks_per_frame:u16`, `pairs`, `lost_ticks:u8`, then u32 `ticks`, `frames`, `late_slots`, `skipped_slots`, `skipped_frames`, `conversions`, `conv_skipped`, `conv_missed`, `samples`, `samples_held`, then u16 `tick_isr_max_us`, `frame_send_us` | Counters of the send clock. `flags`: bit 0 sending, bit 1 supply current sampled, bit 2 analog sampling paused. Feature bit 15. |
+| 9A | SET_POWER_INPUT | `9A 00` or `9A 00 A5`; `9A 01` or `9A 01 ma:u16`; `9A 02 position ma:u16`; `9A 03 A5` | as 0x9B | Power Delivery on the USB-C power input. Action 0: PD off, back to the source's default power; refused during a session (the source has sent its offers) unless `A5` follows, because a source that gets no answers may cut the power. Action 1: PD on, ask for the 5 V supply with up to `ma` (100 to 5000; without `ma` 5000; the library always sends it); refused during a session. Action 2: ask for the offer at `position` (1-based) with `ma`; only a fixed supply of 4.75 to 5.25 V is taken. Action 3 with `A5`: hard reset; the source switches its power off and on, and an arena on this input restarts. The reply is the status of the moment: the negotiation runs on after it (state 1 waiting for the source's offers, 2 requested, then 4 contract, 6 rejected or 5 no answer), and the contract voltage and current in the record are those of the contract made last until a new one is made. Action 2 is refused while a negotiation runs ("negotiation in progress"), when PD is off, and before the source has sent its offers. Status 1 with the reason, or "No power-input hardware on this variant". Feature bit 16. |
+| 9B | GET_POWER_INPUT | `9B` | 24 B + `4 × n`: `ver` = 1, `flags`, `pd_state`, `cc`, `type_c_current`, `chip_id`, u16 `imon_x16`, `supply_ma`, `contract_mv`, `contract_ma`, `requested_position`, `n`, `rx_messages:u16`, `tx_failed`, `hard_resets`, `i2c_errors:u16`, `pg_drops`, `last_rx`, then `n` × u32 source power data objects | USB-C power input. `flags`: bit 0 chip answered, 1 power good, 2 current fresh, 3 VBUS present, 4 contract, 5 PD on, 6 source offers received. `pd_state` 0 default power, 1 waiting for the source, 2 requested, 3 accepted, 4 contract, 5 no answer, 6 rejected, 7 bus error. `02 9B 01..03` are bench queries the library does not send. A build that has the command on a board without the input answers status 1 "No power-input hardware on this variant". Feature bit 16. |
+| CC | GET_CRASHREPORT | `CC` | 128 B raw | PJRC `arm_fault_info_struct` (44 B) + PJRC breadcrumbs. Not cleared by reading. Gated by firmware flags bit 3. |
+| A8 | SET_TELEMETRY | `A8 flags` or `A8 flags rate:u16` | empty | bit0 record events (on at boot); bit7 synthetic producer at `rate`/s; bit4 = watchdog bits present, then bit6 watchdog off, bit5 starve watchdog (**resets the controller after 2 s**). Gated by firmware flags bit 2. |
+| A9 | GET_TELEMETRY_BLOCK | `A9 ack_seq:u32 max_bytes:u16 flags` | 18-byte header + whole records | Frees records with `seq ≤ ack_seq` (0xFFFFFFFF = no ack), then returns up to min(max_bytes, 178) bytes of records **without** freeing them. Record format below. |
+| C1 | GET_ETHERNET_IP_ADDRESS | `C1` | ASCII dotted quad | Ethernet is not started in this build, so the value is not meaningful. |
+| C3 | SET_DIAG_OUTPUT | `C3 on` (or `C3` = on) | "diag on" / "diag off" | Only has an effect on DEBUG_SERIAL builds. |
+| C4 | GET_DIAG_OUTPUT | `C4` | `on:u8` | |
+| 01 | SYSTEM_RESET | `01` | "rebooting" | Replies, then resets ~10 ms later. USB drops and re-enumerates. |
 
 ### The panels as a fleet
 
@@ -276,26 +321,25 @@ controller holds" address no panel and are allowed while the display runs.
 
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
-| D0 | PANEL_INVENTORY_SCAN | `02 D0 action` | page 0 of 0xD1 | Looks for the panels again. `action` 0 = presence only (panels still present keep their fingerprints), 1 = then a fresh fingerprint sweep, 2 = then an identity sweep for 0xDE (feature bit 11; only for panel firmware with the identity queries: older panel firmware shows its PE04 error display when asked). The presence scan is done when the reply comes; the sweeps run in the background, one step per loop pass, and wait while a display runs or an SD transfer is under way. One step on a panel that does not answer can hold the reply to any command for about 3.4 s. Requires ALL_OFF (else status 10 "Stop display before rescanning panels") and no SD transfer. Feature bit 0. |
-| D1 | GET_PANEL_INVENTORY | `01 D1` or `02 D1 first` | 18 B header + `n` × 5 B: `ver` = 1, `panel_count`, `flags`, `first`, `n` (≤ 32), `ref_crc32:u32`, `fp_len:u32`, `age_ms:u32`, `scan_id:u8`, then `status:u8, crc32:u32` per panel | One page of the inventory, from 0-based panel index `first`. `flags`: bit 0 presence valid, 1 fingerprints valid, 2 fingerprint sweep running, 3 a panel image is stored on the controller (`ref_crc32` is its CRC), 4 fingerprints cover a prefix of `fp_len` bytes only, 5 the scan after a start is still due (feature bit 12). `status`: 0 unknown, 1 absent, 2 present, 3 firmware matches the stored image, 4 differs, 5 fingerprinted but no stored image, 6 fingerprint failed. `scan_id` changes with every scan and wraps: pages with different ids are not of one inventory. With a stored panel image, `ref_crc32` and `fp_len` are the image CRC and size of its footer (0xE3), not of the whole file. While the scan after a start runs, a reply can take about 2.4 s. Feature bit 0. |
-| DE | GET_PANEL_IDENTITY | `01 DE` or `02 DE panel` | summary 10 B: `ver` = 1, `flags`, `panel_count`, `panels_read`, `sweep_id`, `panel_in_progress`, `age_ms:u32`; one panel 62 B: `state`, `sweep_id`, 3 × 20 B pages | What the last identity sweep (0xD0 action 2) read; `panel` up to the number of panels of the active rows. Summary `flags`: bit 0 a sweep completed, bit 1 one runs. `state`: bits 0-2 pages 0-2 valid, 3 the panel was asked, 4 a page had an unknown format, 5 the panel answered with a status, 6 the panel was written to after the sweep (tables, label, firmware) and its pages were dropped. Page 0 (format 1): scan mode and its four window lengths, active and stored. Page 1 (format 2): the Triggered window table and trigger edge. Page 2 (format 3): chip id, label (type, serial, date) and a checksum of the configuration. A panel that did not answer the presence scan is not asked. Feature bit 11. |
-| DC | GET_PANEL_BANK_WINDOWS | `02 DC panel` or `03 DC panel page` | 21 B: `panel_status`, then one page (20 B, the pages of 0xDE) | Asks one panel now for a page of its settings: 0 the scan mode and standard window table, 1 the Triggered window table and trigger edge, 2 chip id, label and checksum. Display stopped (else status 10); status 1 while a fingerprint or identity sweep runs, for a panel outside the active rows, and with "no valid reply:" and the bytes that came for a panel that does not answer (panel firmware without the query shows PE04). Panel firmware without pages answers every page with page 0: check the format byte. Feature bit 10 for page 0 (the request without a page byte), bits 10 and 11 for the page byte. |
-| DD | SET_PANEL_BANK_WINDOWS | `0D DD first last action mode 4 × ns:u16` | `first`, `last`, `good`, then one `result` per panel of the range | Sets the scan mode and the four windows for panels `first` to `last`: mode 1 (bank windows) lights each of the four LED banks in its own window, mode 0 (one LED type) lights all columns in every window, so an LED is on for the sum of the four. `action`: 0 in force until the panel restarts, 1 also stored in the panel, 2 erase the stored table (the other bytes 0): the panel goes back to the default of its firmware. One window at most 45000 ns, the four together at most 48000. The controller sends the table, keeps away while the panels write (0.4 s after a store or erase, 1.5 s more for a panel that does not answer at first), reads every panel back and compares. `result`: 0 as asked, 1 no valid reply, 2 the panel holds something else, 3 the panel could not store or erase, 4 the panel answered with an error status or another page format, 5 the panel holds the table and its scan does not run it yet. `good` counts the results 0. Status 0 says the exchange ran, not that every panel took the table. No result but 0 says what the panel holds: 3 is the panel's flag that its last store or erase failed, which the controller looks at before it compares anything (a table that was sent is usually in force then, and the flash may hold the old record, the new one or neither); after 1 nothing is known. The reply names its range and nothing else: a host that timed out on a write cannot tell that write's late reply from the reply to its next write to the same panels. The identity records (0xDE) of the panels are dropped. Display stopped (else status 10); status 1 for a wrong request and during a sweep. Feature bit 10. |
-| DF | SET_PANEL_TRIG_WINDOWS | `0C DF first last action 4 × ns:u16` or `0D DF ... flags` | as 0xDD | The window table a panel uses for Triggered patterns, and with `flags` bit 0 the trigger edge (1 = rising; without the byte, falling). Every command sets the edge with the table. Actions, limits, results and refusals as 0xDD; erase goes back to a table derived from the standard one (a third of each window) and to the falling edge. The controller does not check the windows against a line period: the row a trigger starts is the sum of the four plus 0.2 µs per lit bank, 0.7 µs per dark bank and 0.07 µs, about 1 µs after the edge. A panel that restarted without a stored table runs the derived table and the falling edge: read page 1 of every panel before a Triggered display. Panel firmware from before the edge byte shows PE05 on a set flag. Feature bit 11; the flags byte needs feature bits 11 and 14. |
-| D9 | SET_PANEL_INFO | `0C D9 first last action type:u16 serial:u32 date:u16` | as 0xDD | The label of a panel: its type, serial number and date (days since 2000-01-01, 0 = none). `action` 1 stores it, on one panel (`first` = `last`); 2 erases the label of the range (the other bytes 0). Results and refusals as 0xDD. Feature bit 11. |
-| D4 | GET_PANEL_REPLY_STATS | `01 D4` | 69 B + 2 B per panel of the build: `ver` = 1, `check_on`, `panels`, `panels_max`, u32 `checked`, `match`, `empty`, `none`, `mismatch`, `psram_empty`, `psram_none`, `psram_mismatch`, `absent`, `unchecked`, `shift[3]:u32`, `last_bad_panel` (0xFF = none, else number), `class`, `raw[4]`, `expected[3]`, `ms:u32`, then `bad:u16` per panel | The panel reply check: every panel answers each block with three bytes that confirm the block before, and the controller compares (also with the reply shifted by 1 and 2 bits, which the return path does at high SPI clocks). Each judged reply is one of: `match`; `empty` (`81 00 00`: the panel took no block); `none` (all 00 or all FF: nothing drove the line); `mismatch`. `empty`, `none` and `mismatch` are the bad replies, counted per panel too. After one of the short blocks that play a frame from the panels' memory the same three go to the `psram_` counters, which the firmware does not count as errors. `none` from a position the presence scan found empty counts as `absent`. `checked` is the sum of all of these; `shift[i]` counts the matches at a shift of i bits. The counters wrap. `02 D4 panel` (the first panel is 1; any panel of the build) gives one panel's counters, 43 B: `ver` = 1, `panel`, `flags` (bit 0 in a driven row, bit 1 its expected reply is known, bit 2 the inventory found it absent), `last_class` (of its last reply that was not a match: 1 empty, 2 none, 3 mismatch, 5-7 the same after a stored-frame block; 0xFF = none), u32 `match`, `empty`, `none`, `mismatch`, `psram_empty`, `psram_none`, `psram_mismatch`, `absent`, then `raw[4]` and `expected[3]` of that reply. Feature bit 3. |
-| D5 | SET_PANEL_REPLY_CHECK | `02 D5 flags` or `03 D5 flags period` | as 0xD4 | `flags`: bit 0 check on (on after a start), bit 1 clear the counters. `period`: how often each panel's temperature goes to the telemetry log, in 100 ms (10 after a start, 0 = on change; feature bit 8; at 1, 20 panels write about 2.8 kB a second to the 64 kB ring). Allowed while the display runs. Feature bit 3. |
-| D6 | GET_PANEL_DIAG | `02 D6 panel` | 21 B: `panel_status`, then the panel's record: `format` = 1, `temp_avg:i16`, `temp_last:i16` (0.1 °C, -32768 = no sample yet), `samples:u16`, `messages:u32`, `queue_drops:u16`, `errors_shown:u16`, `frames_skipped:u16`, `sample_us_max:u8`, `scan_faults:u16` | The controller asks ONE panel (the first is 1, within the active rows) for its diagnostics record and reads the answer in the next transaction; the record is the panel firmware's and the controller does not read it. Display stopped (else status 10); refused with status 1 while a fingerprint or identity sweep runs, and for "no valid reply" (the reason, a colon, and the 24 bytes read, in hex). After "no valid reply" the panel may still wait for its read and would lose the next message: send ALL_OFF (three dark frames; the library does). Only for panel firmware with the query: older firmware shows PE04. Feature bit 6. |
-| D8 | GET_PANEL_TAIL | `01 D8` | 4 B + 4 B per panel of the build: `ver` = 1, `flags`, `temp_period`, `panels`, then `temp:u16` (0.1 °C, 0xFFFF = none), `status` (0xFF = none), `age` (0.1 s, 254 = 25.4 s or more, 0xFF = none) | The latest temperature and status flags each panel sent with its replies. `flags`: bit 0 reply check on, bit 1 temperatures are logged. `02 D8 panel` (the first panel is 1; any panel of the build) gives one panel's full record, 41 B: `ver` = 1, `panel`, `flags` (bit 0 in a driven row, bit 1 the inventory found it absent), `temp:u16`, `status`, `last_error` (0 = ERR, 1-99 = PE01-PE99, 100-127 = CE; 0xFF = none), u32 ages in ms of the temperature, the status and the error event (0xFFFFFFFF = none), u32 `accepted`, `rejected`, `stale`, `unknown`, `error_events:u16`, `matched:u32` (the reply check's count for this panel). The four counts and `error_events` are cleared with the reply check's counters. Feature bit 8. |
+| D0 | PANEL_INVENTORY_SCAN | `D0 action` | page 0 of 0xD1 | Looks for the panels again. `action` 0 = presence only (panels still present keep their fingerprints), 1 = then a fresh fingerprint sweep, 2 = then an identity sweep for 0xDE (feature bit 11; only for panel firmware with the identity queries: older panel firmware shows its PE04 error display when asked). The presence scan is done when the reply comes; the sweeps run in the background, one step per loop pass, and wait while a display runs or an SD transfer is under way. One step on a panel that does not answer can hold the reply to any command for about 3.4 s. Requires ALL_OFF (else status 10 "Stop display before rescanning panels") and no SD transfer. Feature bit 0. |
+| D1 | GET_PANEL_INVENTORY | `D1` or `D1 first` | 18 B header + `n` × 5 B: `ver` = 1, `panel_count`, `flags`, `first`, `n` (≤ 32), `ref_crc32:u32`, `fp_len:u32`, `age_ms:u32`, `scan_id:u8`, then `status:u8, crc32:u32` per panel | One page of the inventory, from 0-based panel index `first`. `flags`: bit 0 presence valid, 1 fingerprints valid, 2 fingerprint sweep running, 3 a panel image is stored on the controller (`ref_crc32` is its CRC), 4 fingerprints cover a prefix of `fp_len` bytes only, 5 the scan after a start is still due (feature bit 12). `status`: 0 unknown, 1 absent, 2 present, 3 firmware matches the stored image, 4 differs, 5 fingerprinted but no stored image, 6 fingerprint failed. `scan_id` changes with every scan and wraps: pages with different ids are not of one inventory. With a stored panel image, `ref_crc32` and `fp_len` are the image CRC and size of its footer (0xE3), not of the whole file. While the scan after a start runs, a reply can take about 2.4 s. Feature bit 0. |
+| DE | GET_PANEL_IDENTITY | `DE` or `DE panel` | summary 10 B: `ver` = 1, `flags`, `panel_count`, `panels_read`, `sweep_id`, `panel_in_progress`, `age_ms:u32`; one panel 62 B: `state`, `sweep_id`, 3 × 20 B pages | What the last identity sweep (0xD0 action 2) read; `panel` up to the number of panels of the active rows. Summary `flags`: bit 0 a sweep completed, bit 1 one runs. `state`: bits 0-2 pages 0-2 valid, 3 the panel was asked, 4 a page had an unknown format, 5 the panel answered with a status, 6 the panel was written to after the sweep (tables, label, firmware) and its pages were dropped. Page 0 (format 1): scan mode and its four window lengths, active and stored. Page 1 (format 2): the Triggered window table and trigger edge. Page 2 (format 3): chip id, label (type, serial, date) and a checksum of the configuration. A panel that did not answer the presence scan is not asked. Feature bit 11. |
+| DC | GET_PANEL_BANK_WINDOWS | `DC panel` or `DC panel page` | 21 B: `panel_status`, then one page (20 B, the pages of 0xDE) | Asks one panel now for a page of its settings: 0 the scan mode and standard window table, 1 the Triggered window table and trigger edge, 2 chip id, label and checksum. Display stopped (else status 10); status 1 while a fingerprint or identity sweep runs, for a panel outside the active rows, and with "no valid reply:" and the bytes that came for a panel that does not answer (panel firmware without the query shows PE04). Panel firmware without pages answers every page with page 0: check the format byte. Feature bit 10 for page 0 (the request without a page byte), bits 10 and 11 for the page byte. |
+| DD | SET_PANEL_BANK_WINDOWS | `DD first last action mode 4 × ns:u16` | `first`, `last`, `good`, then one `result` per panel of the range | Sets the scan mode and the four windows for panels `first` to `last`: mode 1 (bank windows) lights each of the four LED banks in its own window, mode 0 (one LED type) lights all columns in every window, so an LED is on for the sum of the four. `action`: 0 in force until the panel restarts, 1 also stored in the panel, 2 erase the stored table (the other bytes 0): the panel goes back to the default of its firmware. One window at most 45000 ns, the four together at most 48000. The controller sends the table, keeps away while the panels write (0.4 s after a store or erase, 1.5 s more for a panel that does not answer at first), reads every panel back and compares. `result`: 0 as asked, 1 no valid reply, 2 the panel holds something else, 3 the panel could not store or erase, 4 the panel answered with an error status or another page format, 5 the panel holds the table and its scan does not run it yet. `good` counts the results 0. Status 0 says the exchange ran, not that every panel took the table. No result but 0 says what the panel holds: 3 is the panel's flag that its last store or erase failed, which the controller looks at before it compares anything (a table that was sent is usually in force then, and the flash may hold the old record, the new one or neither); after 1 nothing is known. The identity records (0xDE) of the panels are dropped. Display stopped (else status 10); status 1 for a wrong request and during a sweep. Feature bit 10. |
+| DF | SET_PANEL_TRIG_WINDOWS | `DF first last action 4 × ns:u16` or `DF ... flags` | as 0xDD | The window table a panel uses for Triggered patterns, and with `flags` bit 0 the trigger edge (1 = rising; without the byte, falling). Every command sets the edge with the table. Actions, limits, results and refusals as 0xDD; erase goes back to a table derived from the standard one (a third of each window) and to the falling edge. The controller does not check the windows against a line period: the row a trigger starts is the sum of the four plus 0.2 µs per lit bank, 0.7 µs per dark bank and 0.07 µs, about 1 µs after the edge. A panel that restarted without a stored table runs the derived table and the falling edge: read page 1 of every panel before a Triggered display. Panel firmware from before the edge byte shows PE05 on a set flag. Feature bit 11; the flags byte needs feature bits 11 and 14. |
+| D9 | SET_PANEL_INFO | `D9 first last action type:u16 serial:u32 date:u16` | as 0xDD | The label of a panel: its type, serial number and date (days since 2000-01-01, 0 = none). `action` 1 stores it, on one panel (`first` = `last`); 2 erases the label of the range (the other bytes 0). Results and refusals as 0xDD. Feature bit 11. |
+| D4 | GET_PANEL_REPLY_STATS | `D4` | 69 B + 2 B per panel of the build: `ver` = 1, `check_on`, `panels`, `panels_max`, u32 `checked`, `match`, `empty`, `none`, `mismatch`, `psram_empty`, `psram_none`, `psram_mismatch`, `absent`, `unchecked`, `shift[3]:u32`, `last_bad_panel` (0xFF = none, else number), `class`, `raw[4]`, `expected[3]`, `ms:u32`, then `bad:u16` per panel | The panel reply check: every panel answers each block with three bytes that confirm the block before, and the controller compares (also with the reply shifted by 1 and 2 bits, which the return path does at high SPI clocks). Each judged reply is one of: `match`; `empty` (`81 00 00`: the panel took no block); `none` (all 00 or all FF: nothing drove the line); `mismatch`. `empty`, `none` and `mismatch` are the bad replies, counted per panel too. After one of the short blocks that play a frame from the panels' memory the same three go to the `psram_` counters, which the firmware does not count as errors. `none` from a position the presence scan found empty counts as `absent`. `checked` is the sum of all of these; `shift[i]` counts the matches at a shift of i bits. The counters wrap. `D4 panel` (the first panel is 1; any panel of the build) gives one panel's counters, 43 B: `ver` = 1, `panel`, `flags` (bit 0 in a driven row, bit 1 its expected reply is known, bit 2 the inventory found it absent), `last_class` (of its last reply that was not a match: 1 empty, 2 none, 3 mismatch, 5-7 the same after a stored-frame block; 0xFF = none), u32 `match`, `empty`, `none`, `mismatch`, `psram_empty`, `psram_none`, `psram_mismatch`, `absent`, then `raw[4]` and `expected[3]` of that reply. Feature bit 3. |
+| D5 | SET_PANEL_REPLY_CHECK | `D5 flags` or `D5 flags period` | as 0xD4 | `flags`: bit 0 check on (on after a start), bit 1 clear the counters. `period`: how often each panel's temperature goes to the telemetry log, in 100 ms (10 after a start, 0 = on change; feature bit 8; at 1, 20 panels write about 2.8 kB a second to the 64 kB ring). Allowed while the display runs. Feature bit 3. |
+| D6 | GET_PANEL_DIAG | `D6 panel` | 21 B: `panel_status`, then the panel's record: `format` = 1, `temp_avg:i16`, `temp_last:i16` (0.1 °C, -32768 = no sample yet), `samples:u16`, `messages:u32`, `queue_drops:u16`, `errors_shown:u16`, `frames_skipped:u16`, `sample_us_max:u8`, `scan_faults:u16` | The controller asks ONE panel (the first is 1, within the active rows) for its diagnostics record and reads the answer in the next transaction; the record is the panel firmware's and the controller does not read it. Display stopped (else status 10); refused with status 1 while a fingerprint or identity sweep runs, and for "no valid reply" (the reason, a colon, and the 24 bytes read, in hex). After "no valid reply" the panel may still wait for its read and would lose the next message: send ALL_OFF (three dark frames; the library does). Only for panel firmware with the query: older firmware shows PE04. Feature bit 6. |
+| D8 | GET_PANEL_TAIL | `D8` | 4 B + 4 B per panel of the build: `ver` = 1, `flags`, `temp_period`, `panels`, then `temp:u16` (0.1 °C, 0xFFFF = none), `status` (0xFF = none), `age` (0.1 s, 254 = 25.4 s or more, 0xFF = none) | The latest temperature and status flags each panel sent with its replies. `flags`: bit 0 reply check on, bit 1 temperatures are logged. `D8 panel` (the first panel is 1; any panel of the build) gives one panel's full record, 41 B: `ver` = 1, `panel`, `flags` (bit 0 in a driven row, bit 1 the inventory found it absent), `temp:u16`, `status`, `last_error` (0 = ERR, 1-99 = PE01-PE99, 100-127 = CE; 0xFF = none), u32 ages in ms of the temperature, the status and the error event (0xFFFFFFFF = none), u32 `accepted`, `rejected`, `stale`, `unknown`, `error_events:u16`, `matched:u32` (the reply check's count for this panel). The four counts and `error_events` are cleared with the reply check's counters. Feature bit 8. |
 
 ### Panel firmware (in-system programming)
 
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
-| E0 | SET_FIRMWARE_FILE | `E0 size:u64 data` | `crc32:u32` (CRC-32/ISO-HDLC of stored bytes) | Writes `/firmware/panel.bin`. Requires ALL_OFF and no transfer. Blocking; idle timeout 30 s. |
-| E3 | GET_FIRMWARE_INFO | `01 E3` | 32 B footer: `magic[8], version[16], crc32:u32, size:u32` | Status 1 if no image. |
-| C8 | G6_PROGRAM_PANEL | `02 C8 panel_number` | ASCII result message | 1-based panel number. Requires ALL_OFF. Blocks for several seconds. |
-| C9 | G6_VERIFY_PANEL | `02 C9 panel_number` | ASCII result message | Status 0 = CRC match. Requires ALL_OFF. |
+| E3 | GET_FIRMWARE_INFO | `E3` | 32 B footer: `magic[8], version[16], crc32:u32, size:u32` | Status 1 if no image. |
+| C8 | G6_PROGRAM_PANEL | `C8 panel_number` | ASCII result message | 1-based panel number. Requires ALL_OFF. Blocks for several seconds. |
+| C9 | G6_VERIFY_PANEL | `C9 panel_number` | ASCII result message | Status 0 = CRC match. Requires ALL_OFF. |
 
 ### Reserved / rejected opcodes
 
@@ -350,6 +394,7 @@ it does not name (`Feature` in `protocol.py`).
 | 17 | larger_pattern | A pattern with the build's columns and more rows than the active rows is played: rows 1 to the active rows are sent, the blocks of the other rows are read (the frame CRC covers them) and not sent. Fewer rows or other columns are refused. 0x88 reports the file's rows |
 | 18 | led_scan | 0xDA, 0xDB (arena_10-10 v2) |
 | 19 | panel_raw | 0xD7 |
+| 20 | framed_link | The command frame of [Message framing](#message-framing); 0x87, 0x89, 0x8B, 0x8D, 0x9C |
 
 Feature lists of the three builds (2026-12-30): `arena-10-10-v2` `0x000FFFFF`,
 `arena-10-14` `0x000AFFFF`, `arena-10-10-v1` `0x0002FFFD`.
@@ -369,7 +414,7 @@ Feature lists of the three builds (2026-12-30): `arena-10-10-v2` `0x000FFFFF`,
 
 ## Pattern file format (.pat)
 
-Patterns on the SD card (and uploaded with 0x85) use the G6 v2 format. The
+Patterns on the SD card (and uploaded) use the G6 v2 format. The
 layout below is what the firmware validates (`SdManager.cpp:validateHeader`,
 `readFrame`) and what `reference/js/pat-encoder.js` / `pat-parser.js` write and
 read. The firmware passes panel blocks to the panels unchanged, apart from the
@@ -487,11 +532,9 @@ while `more` is 1. A lost reply is recovered by resending the same ack.
 
 ## Asynchronous messages
 
-**None.** The firmware never sends unsolicited frames. Every frame is a reply
-to a command, except:
-
-- raw bulk bytes after a 0x84 / 0x8A header (solicited), and
-- `0xFF`-prefixed diagnostic text lines on DEBUG_SERIAL builds.
+The firmware sends no data unasked. Every frame is a reply to a command,
+except the debug text of a DEBUG_SERIAL build, which comes in frames with
+the request number 0 (see [Message framing](#message-framing)).
 
 Anything "streamed" from the device (frame position, analog inputs, health,
 telemetry events) must be **polled** by the host. The telemetry ring is the
@@ -506,17 +549,19 @@ changes) with no gaps.
 |---|---|---|
 | 0 | OK | |
 | 1 | generic error / `CE_UNKNOWN_CMD` | Most validation failures (message in payload); unknown opcode |
-| 2 | `CE_BAD_PAYLOAD_LEN` | (used as glyph code; replies use 1) |
+| 2 | `CE_BAD_PAYLOAD_LEN` | Glyph code. As a reply status: UPLOAD_CHUNK at another offset than expected (payload: the offset expected) |
 | 3 | `CE_BAD_PARAM` | Index out of range (SD manager) |
 | 4 | `CE_SD_NOT_PRESENT` | No SD card |
 | 5 | `CE_SD_FILE_ERROR` | File missing / unreadable / rename or delete failed |
 | 6 | `CE_HEADER_CRC` | Bad pattern header (magic, version, CRC-8) |
-| 7 | `CE_FRAME_CRC` | Bad frame CRC-16 |
+| 7 | `CE_FRAME_CRC` | Bad frame CRC-16; UPLOAD_COMMIT: size or CRC-32 is not the begin's |
 | 8 | `CE_ARENA_MISMATCH` | Pattern geometry does not fit this arena |
 | 9 | `CE_MANIFEST_WRITE_ERROR` | Manifest update failed |
 | 10 | `CE_DISPLAY_ACTIVE` | Command needs ALL_OFF |
 | 11 | `CE_SD_FORMAT_ERROR` | Purge (format) failed |
 | 12 | `CE_OLD_PATTERN` | (glyph code; the reply is status 1) A frame of a pattern file holds a duty, not a brightness range |
+| 13 | `CE_NO_UPLOAD` | UPLOAD_CHUNK or UPLOAD_COMMIT with no upload open |
+| 14 | `CE_LIST_CHANGED` | UPLOAD_COMMIT: the pattern list changed during the upload |
 
 Codes 2–11 appear as reply statuses from the SD handlers (0x83, 0x86,
 0x88, 0x8F) and from `CE_DISPLAY_ACTIVE` guards. The I2C transfer (0xB1)
@@ -552,81 +597,50 @@ running trial at that frame.
 
 ### Malformed input
 
-| Input | Device behaviour |
+| Input | Device behavior |
 |---|---|
-| Unknown first byte | Receive buffer discarded, no reply → host timeout |
-| Stream frame too large for buffer | Receive buffer discarded, no reply |
-| Stream frame of wrong (but bufferable) size | ALL_OFF, status 1 |
-| 0x83 with `name_len` 0 or ≥ 64 (opcode-first) | Receive buffer discarded, no reply |
-| Binary command with wrong parameter count | Status 1 with "Expected […]" message (per handler) |
-| Command or stream frame still incomplete 250 ms after its last byte | Dropped, no reply → host timeout |
+| Bytes that are no frame (no marker, a length of 0 or above 8125) | Dropped and counted, no reply |
+| A frame with a wrong check sum | Its marker is dropped and counted, no reply; the search goes on behind it |
+| A frame still incomplete 250 ms after its marker | Given up and counted, no reply |
+| A command with the request number 0 | Not run, counted, no reply |
+| A command longer than 67 bytes (not 0x32, 0x89) | Status 1, "Command too long" |
+| Stream frame of the wrong size | ALL_OFF, status 1 |
+| Command with wrong parameter count | Status 1 with "Expected […]" message (per handler) |
 
-After input it discards or drops, the device ignores what arrives until 20 ms
-have passed without a byte, so the rest of a broken command is not read as
-commands.
+The texts of the commands that were there before the frame still show the
+earlier form, with its length byte: "Expected [03 16 hz_lo hz_hi]".
 
 ### Recovery
 
-After a timeout, the reply may still arrive, whole or in part. A host can
-drop whole late replies before it sends the next request. It must not drop
-part of a reply (a plain discard of the receive buffer does, and the JS host
-does that): the rest would then be read as replies of its own. A late reply
-is skipped if it echoes another opcode, but it
-cannot be told from the reply to a new request with the same opcode. This
-library therefore waits, before the first request after a timeout, until
-nothing but text lines has arrived for 0.3 s, and drops what arrives
-meanwhile (`Transport.resync`); if bytes still arrive after 3 s it does not
-send. A reply can be later than that: one step of a panel sweep on a panel
-that does not answer holds any reply for about 3.4 s. So the library then
-sends one request of its own, the marker, and waits up to 5 s for the
-answer. The device answers in the order it receives, also the I2C commands
-(the next command of a host stays queued until the I2C reply is sent), so
-that answer proves that every earlier reply has come.
+A reply carries the request number and the opcode of its command. After a
+timeout the reply may still come: this library drops it, because its number
+is not that of the command that waits then, and counts it
+(`Transport.stale`). Part of a reply, or bytes that are no frame, are
+skipped by the frame reader and counted (`Transport.discarded`), and the
+frame behind them is still read. So the next request is sent at once after a
+timeout. Nothing is waited for and no request of the library's own is sent
+first.
 
-The answer to the marker must not be a late reply itself. The library has
-two markers, GET_FIRMWARE_VERSION and GET_HEALTH (GET_CONTROLLER_INFO alone
-for firmware that does not report its version), and sends one whose command
-did not time out and has no marker still unanswered. If a marker is not
-answered, the next request is preceded by the other marker: a device that
-was not listening never saw the first, and the answer to the second, which
-was sent later, proves as much. With every marker unanswered the library
-sends nothing more and waits, at each request, for the answer to the marker
-it sent last. When no marker can serve at the start of a recovery (the only
-one's own command timed out), the quiet line is all it goes by; that marker
-then stays out of use until the answer to another marker has come or the
-port is opened anew, because a late reply of its command would pass for
-its answer. The answer
-to a marker says nothing about a request sent after it (STOP_DISPLAY and
-ALL_OFF are sent without that answer when it does not come): after such a
-request another marker follows. The reply to such a request counts as its
-own only when no earlier request of the command is still without a reply.
-While part of a reply is held, no marker is sent: its answer would be read
-as the rest of that reply. A request number in the reply would make
-all of this unnecessary.
+The same holds toward the controller: a command that was not written whole
+is given up there, and the command behind it is found (see
+[Message framing](#message-framing)). After a write that timed out the port
+stays open and the next request is sent at once. The library does not know
+how much of that command went out: the port may have taken all of it, and
+the controller may have run it. A command that was cut one byte before its
+end can also be run when the next command arrives (see
+[Message framing](#message-framing)). After a write that timed out, read
+back what the command would have changed.
 
-A request the device received only in part stays with it for 250 ms after
-its last byte; until then it takes the next bytes as the rest. The quiet
-time above is longer, so a marker is not taken for the rest of a request
-that was cut short. Waiting does not help when raw bytes of a file are
-still on their way (they can look like replies). The same holds for a
-reply of which only a part has come: the library keeps that part and reads
-the rest with it when it comes, but when nothing follows within the quiet
-time, the rest could later be read as replies of its own. After a write
-that timed out, a bulk transfer that failed, or such a part of a reply,
-this library closes the port and sends nothing more. Connecting again
-sends nothing for 0.3 s first. A device whose main loop runs has by then
-dropped a command or stream frame that was cut short, so the first request,
-GET_CONTROLLER_INFO, is not taken for its last bytes, which for a command
-that stores something are values. The request is repeated until it is
-answered (a device that is starting, or one that holds stray bytes it
-received in the meantime). The wait lowers the risk and is no proof: a
-device that is busy for longer than that (one step of a panel sweep can take
-3.4 s) reads the new bytes before it looks at the time, and bytes of the
-old request that reach it late start the time anew. A reply to a command
-the library did not send is logged as a stale response; after a connection
-that logs one, read back what the command that was cut short would have
-stored. An upload that was cut short is not covered at all: the next bytes
-become the rest of the file, until the device gives up on the upload.
+What a missing reply does not say is whether the command was run. For a
+command that changes something (a stored setting, a file), read the state
+back. An upload is safe to continue: a chunk sent again is not written
+twice, and a wrong offset is answered with the offset expected.
+
+Connecting sends GET_CONTROLLER_INFO once. Bytes the controller received
+before (text echoed by a terminal layer, part of a command of another
+program) are no frame or are given up, and do not take the request with
+them. A controller that does not answer may run firmware older than the
+command frame.
 
 ## Timing
 
@@ -635,11 +649,9 @@ become the rest of the file, until the device gives up on the upload.
 | Normal command reply | well under 1 ms of device time; JS uses a 500 ms timeout | `arena-link.js:70` |
 | PURGE_MEMORY (0x8F) | tens of seconds to minutes (SD format); JS uses 120 s | `arena-wire-g6.js:583` |
 | G6_PROGRAM_PANEL / VERIFY (0xC8/0xC9) | several seconds | `CommandProcessor.cpp:2729` |
-| GET_SD_ARCHIVE (0x8A) header | proportional to file count (stat of up to 258 files) | |
-| Bulk download (0x84/0x8A) | device aborts after 2 s with no host read progress, or 60 s idle | `SerialManager.cpp:sendRaw` |
-| Bulk upload (0x85) | 30 s idle → abort and drain (≤ 5 s more), then status 1 | `CommandProcessor.h:259` |
-| Rejected bulk upload | device drains: 5 s idle / 15 s absolute | `CommandProcessor.cpp:drainBulkData` |
-| Firmware upload (0xE0) | 30 s idle | |
+| Frame not whole | given up 250 ms after its marker was read | wire format, rule 4 |
+| Upload (0x87 to 0x8B) | ended after 30 s without a chunk | |
+| Block read (0x8C) | the file is closed after 2 s without a block | |
 | SYSTEM_RESET | reply then reset after ~10 ms; USB re-enumerates (~1–3 s) | |
 | Boot | panels blanked at boot and again 3.5 s after reset | `constants.h:panel_late_boot_blank_ms` |
 | Error glyph hold | 750 ms, then ALL_OFF | `constants.h:error_display_hold_ms` |
@@ -700,19 +712,18 @@ raise the refresh rate, and check with `play_frames(..., verify=True)`.
 
 ### Concurrency
 
-- The device parses one command at a time and has **one response buffer**. A
-  response that the host has not drained yet can be **overwritten** by the next
-  command's response. The host must wait for each reply before sending the next
-  command (single flight).
-- During a bulk transfer the device does not process other commands on the
-  serial link. The host must not send anything until the transfer completes.
+- The device runs one command at a time and sends one reply at a time: it
+  does not run the next command until USB has taken the reply. The host
+  sends one command, then reads until the reply or until the time is up.
+- During an upload other commands are run as usual; a display that is
+  started refuses the chunks (status 10) until it is stopped.
 
 ## Quirks
 
-1. **Binary command length limit.** Length byte must be ≤ `0x31`, so a binary
-   command carries at most 48 parameter bytes. SET_AO_LUT therefore accepts at
-   most 21 entries per command, although the firmware buffer holds 4096
-   (`CommandProcessor.cpp:938` checks only `needed ≤ 255`).
+1. **Command length limit.** A command other than a stream frame or an
+   upload chunk is at most 67 bytes (opcode and arguments). This library
+   sends at most 21 entries in one SET_AO_LUT and writes at most 45 bytes in
+   one I2C_TRANSFER, the limits of the earlier form.
 2. **Display keeps running after the host disconnects.** USB CDC disconnect
    does not change the device state. A "safe" close must send ALL_OFF (see
    [Host-side decisions](#host-side-decisions)).
@@ -727,7 +738,6 @@ raise the refresh rate, and check with `play_frames(..., verify=True)`.
    feature bit 17 a pattern with more rows is played (the first rows).
 7. **Status 1 is overloaded.** It means both "generic error" and
    `CE_UNKNOWN_CMD`; only the ASCII message distinguishes them.
-8. Bulk download failures are silent: the only signal is a short byte count.
 
 ## Discrepancies
 
@@ -754,21 +764,12 @@ Firmware and JS disagree in the places below. The library follows the firmware.
 
 Behaviour the library adds on top of the wire protocol, as agreed in review.
 
-- **Connecting clears stray input held by the controller** (2026-11-11). The
-  USB parser has no inter-byte timeout and is not reset when a host
-  connects, so bytes received before the host connects can leave it holding
-  the start of a command (at most 50 bytes for a binary frame) that swallows
-  the host's first request. Seen on hardware: with a debug build powered on
-  with USB connected, the start-up text waiting in the Teensy is echoed back
-  by the Linux tty (echo is on until pyserial configures the port), and
-  `" G6 arena…"` reads as a 32-byte command with opcode 0x47. If the first
-  GET_CONTROLLER_INFO goes unanswered, the host resends it up to 26 more
-  times (0.1 s each), which completes any such command; the stray command's
-  reply and late answers are discarded. A stray stream-frame header (0x32)
-  claiming more than 50 bytes is not covered. Text junk claims at least
-  0x2020 = 8224 bytes, which a 2x10 build's receive buffer (about 4 KB)
-  cannot hold, so the firmware discards it; builds with more panels have a
-  larger buffer and could wait for it.
+- **Connecting asks once** (2026-12-31). The first request is
+  GET_CONTROLLER_INFO, sent once. Stray bytes the controller holds (text
+  echoed by a terminal layer before the port was configured) are no frame
+  and do not take the request with them, so it is not repeated. With no
+  answer the connection fails with a text that names the two likely causes:
+  firmware older than the command frame, or another program on the port.
 - **Close sends ALL_OFF by default.** Closing the connection (explicitly or by
   leaving a `with` block, including on an exception) sends ALL_OFF before
   releasing the port, so the arena goes dark. This can be turned off per
@@ -793,7 +794,7 @@ Behaviour the library adds on top of the wire protocol, as agreed in review.
     - An explicit port skips detection entirely; no other port is touched.
     - `find_ports()` lists VID/PID matches and sends nothing.
     - With no port given, a single match is opened directly. With several
-      matches, each is confirmed with `GET_CONTROLLER_INFO` (`01 C2`); this
+      matches, each is confirmed with `GET_CONTROLLER_INFO` (0xC2); this
       probing is on by default and can be turned off with `probe=False`.
       If the choice is still ambiguous, an error lists the candidates and
       asks for an explicit port.
@@ -817,7 +818,7 @@ Behaviour the library adds on top of the wire protocol, as agreed in review.
   **watchdog bits**
   (SET_TELEMETRY bits 4–6: disable or starve the watchdog, which resets the
   controller) are **not exposed**; the library always sends them as 0. Panel
-  firmware update (0xE0, 0xE3, 0xC8, 0xC9) is maintenance rather than bench
+  firmware update (upload to 0xFF02, 0xE3, 0xC8, 0xC9) is maintenance rather than bench
   debugging and gets its own group, `device.panel_firmware`.
 
 - **Arenas are described by geometry, with built-in presets.** An `Arena`

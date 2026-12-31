@@ -29,19 +29,29 @@ simple frames-sent estimate.
 
 from __future__ import annotations
 
-import io
 import math
 import struct
 import threading
 import time
-import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import serial
 
 from ._crc import crc8_autosar, crc16_ccitt_false, crc32
+from .frame import (
+    FRAME_MARKER,
+    LONG_COMMANDS,
+    MAX_COMMAND_LENGTH,
+    MAX_PLAIN_LENGTH,
+    MAX_REPLY_LENGTH,
+    UNASKED,
+    UNASKED_TEXT,
+    Frame,
+    crc16,
+    encode_frame,
+)
 from .messages import INVENTORY_PAGE_PANELS, FirmwareRecord, Requirement
 from .protocol import (
     ANALOG_LOG_RATES_HZ,
@@ -58,6 +68,9 @@ from .protocol import (
     PWM_PERIOD_MAX_US,
     PWM_PERIOD_MIN_US,
     RANGE_MAX,
+    UPLOAD_CHUNK_MAX,
+    UPLOAD_TARGET_FIRMWARE,
+    UPLOAD_TARGET_STAGING,
     ArenaState,
     Capability,
     DioRole,
@@ -87,9 +100,8 @@ _ERROR_HOLD_S = 0.750
 #: Seconds after the last byte of a command that is not whole, after which
 #: the controller drops it (SerialManager: partial_cmd_timeout_ms).
 _PARTIAL_COMMAND_S = 0.250
-#: Seconds without a byte after which the controller reads commands again,
-#: once it dropped input (SerialManager: resync_quiet_ms).
-_RESYNC_QUIET_S = 0.020
+#: Seconds without a chunk after which an upload that is open is ended.
+_UPLOAD_IDLE_S = 30.0
 _TELEMETRY_RECORD_BUDGET = 178
 _DEFAULT_FLAGS = (
     FirmwareFlag.TELEMETRY
@@ -121,6 +133,7 @@ _DEFAULT_FEATURES = (
     | Feature.RANGE
     | Feature.MODES
     | Feature.LARGER_PATTERN
+    | Feature.FRAMED_LINK
 )
 #: Names of the files GET_PATTERN_BLOCK reads at indexes 0xFF00 and 0xFF01.
 _ROOT_FILES = ("MANIFEST.bin", "MANIFEST.txt")
@@ -242,6 +255,11 @@ _GATES: dict[int, Requirement] = {
     Opcode.SET_PANEL_TRIG_WINDOWS: Feature.PANEL_IDENTITY,
     Opcode.SET_PANEL_INFO: Feature.PANEL_IDENTITY,
     Opcode.GET_PATTERN_BLOCK: Feature.PATTERN_BLOCK_READ,
+    Opcode.UPLOAD_BEGIN: Feature.FRAMED_LINK,
+    Opcode.UPLOAD_CHUNK: Feature.FRAMED_LINK,
+    Opcode.UPLOAD_COMMIT: Feature.FRAMED_LINK,
+    Opcode.UPLOAD_CANCEL: Feature.FRAMED_LINK,
+    Opcode.GET_LINK_COUNTERS: Feature.FRAMED_LINK,
 }
 
 
@@ -313,20 +331,113 @@ def make_test_pattern(
 # -- controller --------------------------------------------------------------
 
 
-def _resp(opcode: int, status: int = 0, payload: bytes | str = b"") -> bytes:
+class _Reply(NamedTuple):
+    """What a command answers; the frame around it is made when it is sent."""
+
+    opcode: int
+    status: int
+    payload: bytes
+
+
+def _resp(opcode: int, status: int = 0, payload: bytes | str = b"") -> _Reply:
     if isinstance(payload, str):
         payload = payload.encode("ascii")
-    if 3 + len(payload) >= 200:  # firmware drops oversized payloads
-        payload = b""
-    return bytes([2 + len(payload), status, opcode]) + payload
+    return _Reply(int(opcode), int(status), bytes(payload))
 
 
 @dataclass
 class _Upload:
-    opcode: int
-    pattern_id: int
-    remaining: int
+    """The upload that is open (UPLOAD_BEGIN to UPLOAD_COMMIT)."""
+
+    target: int
+    size: int
+    crc: int
+    generation: int  # of the file list, when it began
+    touched: float  # when the begin or the last chunk came
     data: bytearray = field(default_factory=bytearray)
+    last: tuple[int, int] | None = None  # offset and size of the last chunk
+
+
+class _CommandParser:
+    """The controller's search for command frames in what the host writes.
+
+    Section 4 of the wire format: bytes before a marker are dropped; a
+    marker followed by a length that no frame has is no start; when all
+    bytes of a frame are there, the check sum decides, and a failed start
+    loses its marker only; a start that is not whole 250 ms after its marker
+    was read is given up (every start has its own 250 ms); and a last byte
+    of a frame that is the marker value is looked at a second time, as the
+    start of the next frame, when the byte behind it is no marker.
+    """
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.times: list[float] = []  # when each byte of buf was read
+        # When the last frame given out ended in the marker value, and
+        # nothing came behind it yet: the time that byte was read.
+        self._tail: float | None = None
+        self.bad_checksums = 0
+        self.given_up = 0
+        self.bytes_dropped = 0
+
+    def clear(self) -> None:
+        self.buf.clear()
+        self.times.clear()
+        self._tail = None
+
+    def feed(self, data: bytes, now: float) -> None:
+        if not data:
+            return
+        if self._tail is not None:
+            if data[0] != FRAME_MARKER:
+                self.buf.append(FRAME_MARKER)
+                self.times.append(self._tail)
+            self._tail = None
+        self.buf += data
+        self.times += [now] * len(data)
+
+    def _drop(self, n: int) -> None:
+        del self.buf[:n]
+        del self.times[:n]
+        self.bytes_dropped += n
+
+    def next(self, now: float) -> Frame | None:
+        """The next whole frame, or None when more bytes or more time are needed."""
+        buf = self.buf
+        counted = False  # the starts given up in one look count as one
+        while buf:
+            at = buf.find(FRAME_MARKER)
+            if at != 0:
+                self._drop(len(buf) if at < 0 else at)
+                continue
+            length = int.from_bytes(buf[1:3], "little") if len(buf) >= 3 else None
+            if length is not None and not 1 <= length <= MAX_COMMAND_LENGTH:
+                self._drop(1)
+                continue
+            if length is None or len(buf) < length + 6:
+                if now - self.times[0] <= _PARTIAL_COMMAND_S:
+                    return None
+                self.given_up += not counted
+                counted = True
+                self._drop(1)
+                continue
+            end = 4 + length  # index of the check sum
+            if crc16(bytes(buf[1:end])) != int.from_bytes(buf[end : end + 2], "little"):
+                self.bad_checksums += 1
+                self._drop(1)
+                continue
+            frame = Frame(buf[3], buf[4], bytes(buf[5:end]))
+            last, last_time = buf[end + 1], self.times[end + 1]
+            del buf[: end + 2]
+            del self.times[: end + 2]
+            if last == FRAME_MARKER:
+                if not buf:
+                    self._tail = last_time
+                elif buf[0] != FRAME_MARKER:
+                    buf.insert(0, FRAME_MARKER)
+                    self.times.insert(0, last_time)
+            return frame
+        return None
 
 
 @dataclass
@@ -519,7 +630,9 @@ class FakeController:
             done at once. The sweep of a start is always done at once.
         response_delay: Seconds before each reply becomes readable.
         muted: When True, commands are processed but no reply is sent.
-        received: Every complete message received, in order (for assertions).
+        received: Every command that was run or answered, in order (for
+            assertions): its opcode, then its arguments, as
+            ``Request.command`` gives them. The request number is not kept.
     """
 
     def __init__(
@@ -800,10 +913,11 @@ class FakeController:
         # The record numbers go on over a reset, like the log (the firmware
         # keeps both in memory that a reset leaves alone).
         self._dropped = 0
-        self._parse_buf = bytearray()
-        self._parse_time = now  # when the last byte from the host came
-        self._resync_from: float | None = None  # input is ignored since then
+        self._parser = _CommandParser()
         self._upload: _Upload | None = None
+        # GET_LINK_COUNTERS: frames run, commands refused, replies sent (the
+        # parser has the three others).
+        self._frames_run = self._refused = self._replies_sent = 0
         self._record_state(1, 0, 0)  # STATE(boot)
 
     @property
@@ -1060,138 +1174,66 @@ class FakeController:
         self._set_state(state, pattern_id)
         return True
 
-    # -- byte stream parsing (SerialManager::parseIncoming) ----------------
+    # -- the host's bytes --------------------------------------------------
 
     def feed(self, data: bytes) -> bytes:
-        """Process bytes from the host and return the bytes sent back."""
+        """Process bytes from the host and return the bytes sent back.
+
+        With no bytes: one more look at what is held (a start that has
+        waited for its rest long enough is given up, and a whole frame
+        behind it is run).
+        """
         with self.lock:
             self._tick()
-            if data:  # a command, a streamed frame, bytes of a transfer
-                self._host_heard_from()
             now = self._clock()
-            if (
-                self._parse_buf
-                and self._upload is None
-                and now - self._parse_time > _PARTIAL_COMMAND_S
-            ):
-                # A command that stayed incomplete was dropped then,
-                # without a reply.
-                self._start_resync(self._parse_time + _PARTIAL_COMMAND_S)
-            if self._resync_from is not None:
-                # After input it dropped, the controller ignores what comes
-                # until no byte came for a while: the rest of a broken
-                # command is not read as commands.
-                if now - self._resync_from < _RESYNC_QUIET_S:
-                    if data:
-                        self._resync_from = now
-                    return b""
-                self._resync_from = None
-            if data:
-                self._parse_time = now
-            self._parse_buf += data
+            self._parser.feed(data, now)
             out = bytearray()
-            while True:
-                if self._upload is not None:
-                    take = min(self._upload.remaining, len(self._parse_buf))
-                    self._upload.data += self._parse_buf[:take]
-                    del self._parse_buf[:take]
-                    self._upload.remaining -= take
-                    if self._upload.remaining:
-                        break
-                    upload, self._upload = self._upload, None
-                    out += self._finish_upload(upload)
-                    continue
-                message = self._next_message()
-                if message is None:
-                    break
-                out += message
+            while (frame := self._parser.next(now)) is not None:
+                out += self._run(frame)
             return bytes(out)
 
-    def _next_message(self) -> bytes | None:
-        buf = self._parse_buf
-        if not buf:
-            return None
-        first = buf[0]
-        if first == Opcode.STREAM_FRAME:
-            if len(buf) < 3:
-                return None
-            length = struct.unpack_from("<H", buf, 1)[0]
-            if (
-                3 + length
-                > 3 + stream_frame_size(self.panel_count, GrayLevel.GS16) + 16
-            ):
-                self._start_resync()
-                return b""
-            if len(buf) < 3 + length:
-                return None
-            payload = bytes(buf[3 : 3 + length])
-            self.received.append(bytes(buf[: 3 + length]))
-            del buf[: 3 + length]
-            return self._reply(self._stream_frame(payload))
-        if first <= 0x31:
-            total = 1 + first
-            if len(buf) < total:
-                return None
-            msg = bytes(buf[:total])
-            del buf[:total]
-            self.received.append(msg)
-            if first == 0:
-                return b""
-            return self._reply(self._binary(msg[1], msg[2:]))
-        if first == Opcode.SET_PATTERN_FILENAME:
-            if len(buf) < 4:
-                return None
-            name_len = buf[3]
-            if name_len == 0 or name_len >= 64:
-                self._start_resync()
-                return b""
-            total = 4 + name_len
-            if len(buf) < total:
-                return None
-            msg = bytes(buf[:total])
-            del buf[:total]
-            self.received.append(msg)
-            return self._reply(self._binary(msg[0], msg[1:]))
-        if first in (Opcode.SET_PATTERN_FILE, Opcode.SET_FIRMWARE_FILE):
-            header = 11 if first == Opcode.SET_PATTERN_FILE else 9
-            if len(buf) < header:
-                return None
-            if first == Opcode.SET_PATTERN_FILE:
-                pattern_id = struct.unpack_from("<H", buf, 1)[0]
-                size = struct.unpack_from("<I", buf, 3)[0]
-            else:
-                pattern_id, size = 0, struct.unpack_from("<I", buf, 1)[0]
-            self.received.append(bytes(buf[:header]))
-            del buf[:header]
-            if first == Opcode.SET_PATTERN_FILE and size == 0:
-                return self._reply(_resp(first, 1, "Empty upload not supported"))
-            self._upload = _Upload(first, pattern_id, size)
+    def _run(self, frame: Frame) -> bytes:
+        """Carry out one command frame and return the frame of its reply."""
+        if frame.request == UNASKED:
+            # Number 0 is the controller's own: not run, no reply, counted.
+            self._refused += 1
             return b""
-        self._start_resync()  # unknown leading byte
-        return b""
+        # A command, also one that is then refused: the host is there. Bytes
+        # that are no command do not say so.
+        self._host_heard_from()
+        op, body = frame.opcode, frame.body
+        self.received.append(bytes([op]) + body)
+        if op not in LONG_COMMANDS and 1 + len(body) > MAX_PLAIN_LENGTH:
+            self._refused += 1
+            reply = _resp(op, 1, "Command too long")
+        else:
+            self._frames_run += 1
+            if op == Opcode.STREAM_FRAME:
+                reply = self._stream_frame(body)
+            elif op == Opcode.UPLOAD_CHUNK and self._implements(op):
+                # As the firmware: no CMD record in the telemetry log.
+                reply = _HANDLERS[op](self, body)
+            else:
+                reply = self._binary(op, body)
+        return self._reply(frame.request, reply)
 
-    def _start_resync(self, since: float | None = None) -> None:
-        """Drop the input held, and ignore what comes until the host is quiet.
-
-        As SerialManager::startResync. No reply is sent; with the event log
-        on, a record says which byte the dropped input began with.
-        """
-        self._record_state(6, 0xED, self._parse_buf[0])
-        self._parse_buf.clear()
-        self._resync_from = self._clock() if since is None else since
-
-    def _reply(self, response: bytes) -> bytes:
+    def _reply(self, request: int, reply: _Reply) -> bytes:
         if self.muted:
             return b""
+        if 2 + len(reply.payload) > MAX_REPLY_LENGTH:
+            raise AssertionError(f"reply to 0x{reply.opcode:02x} is too long")
         out = bytearray()
         if FirmwareFlag.DEBUG_BUILD in self.firmware_flags and self._diag_on:
             ms = int((time.monotonic() - self._boot_time) * 1000)
-            out += b"\xff" + f"[{ms}] [cmd] reply status={response[1]}\n".encode()
-        return bytes(out + response)
+            text = f"[{ms}] [cmd] reply status={reply.status}"
+            out += encode_frame(UNASKED, UNASKED_TEXT, text.encode())
+        self._replies_sent += 1
+        body = bytes([reply.status]) + reply.payload
+        return bytes(out + encode_frame(request, reply.opcode, body))
 
     # -- handlers ---------------------------------------------------------
 
-    def _stream_frame(self, payload: bytes) -> bytes:
+    def _stream_frame(self, payload: bytes) -> _Reply:
         sizes = {
             stream_frame_size(self.panel_count, GrayLevel.GS2): GrayLevel.GS2,
             stream_frame_size(self.panel_count, GrayLevel.GS16): GrayLevel.GS16,
@@ -1211,7 +1253,7 @@ class FakeController:
         self._set_state(ArenaState.STREAMING_FRAME)
         return _resp(Opcode.STREAM_FRAME)
 
-    def _binary(self, op: int, p: bytes) -> bytes:
+    def _binary(self, op: int, p: bytes) -> _Reply:
         # Like the firmware, the CMD record carries the receipt time but is
         # appended after the handler, so records it causes (state changes,
         # frames) precede it in the log with later timestamps.
@@ -1226,7 +1268,7 @@ class FakeController:
                     1,
                     "SWITCH_GRAYSCALE dropped for G6; mode inferred from stream size",
                 )
-            echo = op if op >= 0 else self.received[-1][1]
+            echo = op if op >= 0 else self.received[-1][0]
             self._show_error(ErrorCode.UNKNOWN_CMD)
             response = _resp(echo, 1, "Unknown command")
         else:
@@ -1234,13 +1276,13 @@ class FakeController:
         # Reads a host polls many times a second get no CMD record: the
         # telemetry drain, and a successful read of the analog samples.
         polled = op == Opcode.GET_TELEMETRY_BLOCK or (
-            op == Opcode.GET_ANALOG_SAMPLES and response[1] == 0
+            op == Opcode.GET_ANALOG_SAMPLES and response.status == 0
         )
         if not polled:
-            echo_op = response[2]
+            echo_op = response.opcode
             plen = min(len(p), 8)
             self._record(
-                1, struct.pack("<BBB", echo_op, response[1], plen) + p[:plen], t_rx
+                1, struct.pack("<BBB", echo_op, response.status, plen) + p[:plen], t_rx
             )
         return response
 
@@ -1269,11 +1311,11 @@ class FakeController:
 
     # Display control
 
-    def _all_off(self, p: bytes) -> bytes:
+    def _all_off(self, p: bytes) -> _Reply:
         self._enter_all_off()
         return _resp(Opcode.ALL_OFF, 0, "All-Off Received")
 
-    def _all_on(self, p: bytes) -> bytes:
+    def _all_on(self, p: bytes) -> _Reply:
         if self._range_rules:
             if len(p) > 1:
                 return _resp(Opcode.ALL_ON, 1, "Expected [01 FF] or [02 FF range]")
@@ -1287,7 +1329,7 @@ class FakeController:
         self._set_state(ArenaState.ALL_ON)
         return _resp(Opcode.ALL_ON, 0, "All-On Received")
 
-    def _stop(self, p: bytes) -> bytes:
+    def _stop(self, p: bytes) -> _Reply:
         # Stop: dark, and (firmware with the brightness range) every output
         # off. ALL_OFF and the end of a timed trial blank the display only.
         outputs_ok = True
@@ -1310,7 +1352,7 @@ class FakeController:
             )
         return _resp(Opcode.STOP_DISPLAY, 0, "Display has been stopped")
 
-    def _system_reset(self, p: bytes) -> bytes:
+    def _system_reset(self, p: bytes) -> _Reply:
         response = _resp(Opcode.SYSTEM_RESET, 0, "rebooting")
         for port in self._ports:
             port._dead_after_drain = True
@@ -1319,7 +1361,7 @@ class FakeController:
         self._boot()
         return response
 
-    def _trial_params(self, p: bytes) -> bytes:
+    def _trial_params(self, p: bytes) -> _Reply:
         op = Opcode.TRIAL_PARAMS
         if len(p) < 11:
             self._show_error(ErrorCode.BAD_PAYLOAD_LEN)
@@ -1353,7 +1395,7 @@ class FakeController:
             )
         return _resp(op, 1, "TRIAL_PARAMS: load failed")
 
-    def _set_pattern_id(self, p: bytes) -> bytes:
+    def _set_pattern_id(self, p: bytes) -> _Reply:
         op = Opcode.SET_PATTERN_ID
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 03 id_lo id_hi]")
@@ -1363,7 +1405,7 @@ class FakeController:
             return _resp(op, 1, "SET_PATTERN_ID: load failed")
         return _resp(op, 0, p)
 
-    def _set_frame_position(self, p: bytes) -> bytes:
+    def _set_frame_position(self, p: bytes) -> _Reply:
         op = Opcode.SET_FRAME_POSITION
         self._cmd70 += 1
         if len(p) < 2:
@@ -1385,7 +1427,7 @@ class FakeController:
         self._set_state(ArenaState.SHOW_FRAME, self._pattern_id)
         return _resp(op)
 
-    def _get_frame_position(self, p: bytes) -> bytes:
+    def _get_frame_position(self, p: bytes) -> _Reply:
         # As the firmware: the count of the pattern opened last, also
         # after that pattern was closed.
         return _resp(
@@ -1394,7 +1436,7 @@ class FakeController:
             struct.pack("<HH", self._cur_frame, self._last_frames),
         )
 
-    def _psram_index(self, p: bytes) -> bytes:
+    def _psram_index(self, p: bytes) -> _Reply:
         if not self._range_rules:
             if len(p) < 2:
                 self._show_error(ErrorCode.BAD_PAYLOAD_LEN)
@@ -1411,7 +1453,7 @@ class FakeController:
         self._set_state(ArenaState.PSRAM_PLAY)
         return _resp(Opcode.DISPLAY_PSRAM_INDEX)
 
-    def _set_refresh(self, p: bytes) -> bytes:
+    def _set_refresh(self, p: bytes) -> _Reply:
         if len(p) != 2:
             return _resp(Opcode.SET_REFRESH_RATE, 1, "Expected [03 16 hz_lo hz_hi]")
         hz = struct.unpack("<H", p)[0]
@@ -1426,12 +1468,12 @@ class FakeController:
         self._refresh_hz, self._refresh_explicit = hz, True
         return _resp(Opcode.SET_REFRESH_RATE)
 
-    def _get_refresh(self, p: bytes) -> bytes:
+    def _get_refresh(self, p: bytes) -> _Reply:
         return _resp(
             Opcode.GET_REFRESH_RATE, 0, struct.pack("<H", self._refresh_hz & 0xFFFF)
         )
 
-    def _set_panel_mode(self, p: bytes) -> bytes:
+    def _set_panel_mode(self, p: bytes) -> _Reply:
         op = Opcode.SET_PANEL_DISPLAY_MODE
         if len(p) != 1:
             return _resp(op, 1, "Expected [02 1B mode]")
@@ -1440,10 +1482,10 @@ class FakeController:
         self._panel_mode = p[0]
         return _resp(op, 0, p)
 
-    def _get_panel_mode(self, p: bytes) -> bytes:
+    def _get_panel_mode(self, p: bytes) -> _Reply:
         return _resp(Opcode.GET_PANEL_DISPLAY_MODE, 0, bytes([self._panel_mode]))
 
-    def _set_operating_mode(self, p: bytes) -> bytes:
+    def _set_operating_mode(self, p: bytes) -> _Reply:
         op = Opcode.SET_OPERATING_MODE
         if len(p) != 1 or p[0] not in _MODE_TABLE:
             return _resp(op, 1, "Expected [02 1D mode], mode 0 Standard, 1 2P imaging")
@@ -1457,10 +1499,10 @@ class FakeController:
         self._refresh_explicit = False
         return self._operating_mode_reply(op)
 
-    def _get_operating_mode(self, p: bytes) -> bytes:
+    def _get_operating_mode(self, p: bytes) -> _Reply:
         return self._operating_mode_reply(Opcode.GET_OPERATING_MODE)
 
-    def _operating_mode_reply(self, op: int) -> bytes:
+    def _operating_mode_reply(self, op: int) -> _Reply:
         panel_mode, refresh_hz, tick_source, dark_on_error = _MODE_TABLE[self._op_mode]
         in_force = (panel_mode, refresh_hz) == (self._panel_mode, self._refresh_hz)
         record = struct.pack(
@@ -1481,24 +1523,24 @@ class FakeController:
         )
         return _resp(op, 0, record)
 
-    def _frames_sent_get(self, p: bytes) -> bytes:
+    def _frames_sent_get(self, p: bytes) -> _Reply:
         return _resp(
             Opcode.GET_FRAMES_SENT,
             0,
             struct.pack("<I", int(self._frames_sent) & 0xFFFFFFFF),
         )
 
-    def _frames_sent_reset(self, p: bytes) -> bytes:
+    def _frames_sent_reset(self, p: bytes) -> _Reply:
         self._frames_sent = 0.0
         return _resp(Opcode.RESET_FRAMES_SENT)
 
     # SD card
 
-    def _file_count(self, p: bytes) -> bytes:
+    def _file_count(self, p: bytes) -> _Reply:
         count = len(self.pattern_names) if self.sd_card else 0
         return _resp(Opcode.GET_FILE_COUNT, 0, struct.pack("<H", count))
 
-    def _pattern_filename(self, p: bytes) -> bytes:
+    def _pattern_filename(self, p: bytes) -> _Reply:
         op = Opcode.GET_PATTERN_FILENAME
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 82 idx_lo idx_hi]")
@@ -1509,7 +1551,7 @@ class FakeController:
         raw = names[idx - 1].encode()
         return _resp(op, 0, bytes([len(raw)]) + raw)
 
-    def _pattern_info(self, p: bytes) -> bytes:
+    def _pattern_info(self, p: bytes) -> _Reply:
         op = Opcode.GET_PATTERN_INFO
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 88 idx_lo idx_hi]")
@@ -1545,7 +1587,7 @@ class FakeController:
             payload = payload[:-1]  # firmware before the range: no flags byte
         return _resp(op, 0, payload)
 
-    def _rename(self, p: bytes) -> bytes:
+    def _rename(self, p: bytes) -> _Reply:
         op = Opcode.SET_PATTERN_FILENAME
         if len(p) < 3:
             return _resp(op, 1, "Too short")
@@ -1578,13 +1620,13 @@ class FakeController:
         """A file was added, deleted, renamed or rewritten."""
         self._generation = self._generation % 0xFFFF + 1
 
-    def _pattern_block(self, p: bytes) -> bytes:
+    def _pattern_block(self, p: bytes) -> _Reply:
         op = Opcode.GET_PATTERN_BLOCK
         if self._display_running():
             return _resp(op, ErrorCode.DISPLAY_ACTIVE, "Stop display first")
-        if len(p) != 7:
-            return _resp(op, 1, "Expected [08 8C idx_lo idx_hi off(4) len]")
-        idx, offset, want = struct.unpack("<HIB", p)
+        if len(p) != 8:
+            return _resp(op, 1, "Expected [8C index u16, offset u32, length u16]")
+        idx, offset, want = struct.unpack("<HIH", p)
         if not self.sd_card:
             return _resp(op, ErrorCode.SD_NOT_PRESENT, "SD card not present")
         if idx >= MANIFEST_BIN_INDEX:
@@ -1605,46 +1647,117 @@ class FakeController:
         header = struct.pack("<IIHH", len(data), offset, self._generation, idx)
         return _resp(op, 0, header + piece)
 
-    def _get_pattern_file(self, p: bytes) -> bytes:
-        op = Opcode.GET_PATTERN_FILE
-        if self._display_running():
-            return _resp(op, ErrorCode.DISPLAY_ACTIVE, "Stop display first")
-        if len(p) != 2:
-            return _resp(op, 1, "Expected [03 84 idx_lo idx_hi]")
-        idx = struct.unpack("<H", p)[0]
-        names = self.pattern_names if self.sd_card else []
-        if not 1 <= idx <= len(names):
-            return _resp(op, 1, "Index out of range")
-        data = self.files[names[idx - 1]]
-        return _resp(op, 0, struct.pack("<Q", len(data))) + data
+    # Files in frames: begin, chunks, commit
 
-    def _finish_upload(self, upload: _Upload) -> bytes:
-        op = upload.opcode
-        data = bytes(upload.data)
+    def _upload_open(self) -> _Upload | None:
+        """The upload that is open, if it has not been left for too long."""
+        upload = self._upload
+        if upload is not None and self._clock() - upload.touched >= _UPLOAD_IDLE_S:
+            upload = self._upload = None
+        return upload
+
+    def _upload_begin(self, p: bytes) -> _Reply:
+        op = Opcode.UPLOAD_BEGIN
+        if len(p) != 10:
+            return _resp(op, 1, "Expected [87 target u16, size u32, CRC-32 u32]")
+        target, size, crc = struct.unpack("<HII", p)
         if self._display_running():
-            return self._reply(
-                _resp(op, ErrorCode.DISPLAY_ACTIVE, "Stop display before writing to SD")
+            return _resp(
+                op, ErrorCode.DISPLAY_ACTIVE, "Stop display before writing to SD"
             )
-        if op == Opcode.SET_FIRMWARE_FILE:
-            if not self.sd_card:
-                return self._reply(_resp(op, 1, "SD open failed"))
-            self.firmware_image = data
-            return self._reply(_resp(op, 0, struct.pack("<I", crc32(data))))
-        names = self.pattern_names if self.sd_card else []
-        if upload.pattern_id > len(names):
-            return self._reply(_resp(op, 1, "Index out of range"))
+        self._upload = None  # a begin ends an upload that was left open
         if not self.sd_card:
-            return self._reply(_resp(op, 1, "SD open failed"))
-        if upload.pattern_id == 0:
-            self.pattern_temp = data
-        else:
-            name = names[upload.pattern_id - 1]
-            self.files[name] = data
-            if self._open and self._open.name == name:
-                self._open = None
-        return self._reply(_resp(op))
+            return _resp(op, ErrorCode.SD_NOT_PRESENT, "SD card not present")
+        if size == 0:
+            return _resp(op, 1, "Empty upload not supported")
+        if target != UPLOAD_TARGET_FIRMWARE and target > len(self.pattern_names):
+            return _resp(op, 1, "Index out of range")
+        self._upload = _Upload(target, size, crc, self._generation, self._clock())
+        return _resp(op, 0, struct.pack("<H", UPLOAD_CHUNK_MAX))
 
-    def _delete(self, p: bytes) -> bytes:
+    def _upload_chunk(self, p: bytes) -> _Reply:
+        op = Opcode.UPLOAD_CHUNK
+        if self._display_running():  # the upload stays open
+            return _resp(
+                op, ErrorCode.DISPLAY_ACTIVE, "Stop display before writing to SD"
+            )
+        if len(p) < 5:
+            return _resp(op, 1, "Expected [89 offset u32, 1 to 4096 bytes]")
+        upload = self._upload_open()
+        if upload is None:
+            return _resp(op, ErrorCode.NO_UPLOAD, "No upload is open")
+        offset, piece = struct.unpack_from("<I", p)[0], p[4:]
+        upload.touched = self._clock()
+        if len(piece) > UPLOAD_CHUNK_MAX:
+            return _resp(op, 1, "Expected 1 to 4096 bytes")
+        if upload.last == (offset, len(piece)):
+            # The last chunk again (its reply did not arrive): not written twice.
+            return _resp(op, 0, struct.pack("<I", len(upload.data)))
+        if offset != len(upload.data):
+            return _resp(op, 2, struct.pack("<I", len(upload.data)))
+        if offset + len(piece) > upload.size:
+            return _resp(op, 1, "More bytes than the begin named")
+        upload.data += piece
+        upload.last = (offset, len(piece))
+        return _resp(op, 0, struct.pack("<I", len(upload.data)))
+
+    def _upload_commit(self, p: bytes) -> _Reply:
+        op = Opcode.UPLOAD_COMMIT
+        if self._display_running():  # the upload stays open
+            return _resp(
+                op, ErrorCode.DISPLAY_ACTIVE, "Stop display before writing to SD"
+            )
+        upload = self._upload_open()
+        if upload is None:
+            return _resp(op, ErrorCode.NO_UPLOAD, "No upload is open")
+        self._upload = None  # whatever comes of it
+        data = bytes(upload.data)
+        if len(data) != upload.size:
+            return _resp(op, 7, "Fewer bytes than the begin named")
+        if crc32(data) != upload.crc:
+            return _resp(op, 7, "CRC-32 does not match")
+        pattern = upload.target not in (UPLOAD_TARGET_STAGING, UPLOAD_TARGET_FIRMWARE)
+        if pattern and upload.generation != self._generation:
+            return _resp(
+                op, ErrorCode.LIST_CHANGED, "The pattern list changed during the upload"
+            )
+        if not self.sd_card:
+            return _resp(op, 1, "SD write error (card full?)")
+        # An index that named these bytes names others from here on, also
+        # for the staging file: the generation of the list goes up.
+        self._open = None
+        if pattern:
+            self.files[self.pattern_names[upload.target - 1]] = data
+        else:
+            if upload.target == UPLOAD_TARGET_FIRMWARE:
+                self.firmware_image = data
+            else:
+                self.pattern_temp = data
+            self._files_changed()
+        return _resp(op, 0, struct.pack("<I", crc32(data)))
+
+    def _upload_cancel(self, p: bytes) -> _Reply:
+        self._upload = None
+        return _resp(Opcode.UPLOAD_CANCEL)
+
+    def _link_counters(self, p: bytes) -> _Reply:
+        parser = self._parser
+        return _resp(
+            Opcode.GET_LINK_COUNTERS,
+            0,
+            struct.pack(
+                "<B6I",
+                1,
+                self._frames_run,
+                parser.bad_checksums,
+                parser.given_up,
+                self._refused,
+                parser.bytes_dropped,
+                self._replies_sent,
+            ),
+        )
+
+    def _delete(self, p: bytes) -> _Reply:
         op = Opcode.DELETE_PATTERN_FILE
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 86 idx_lo idx_hi]")
@@ -1664,7 +1777,7 @@ class FakeController:
             self._open = None
         return _resp(op)
 
-    def _purge(self, p: bytes) -> bytes:
+    def _purge(self, p: bytes) -> _Reply:
         op = Opcode.PURGE_MEMORY
         if self._display_running():
             return _resp(op, ErrorCode.DISPLAY_ACTIVE, "Stop display first")
@@ -1673,26 +1786,12 @@ class FakeController:
         self.files.clear()
         self.pattern_temp = self.firmware_image = None
         self._open = None
+        self._upload = None  # its temporary file goes with the rest
         return _resp(op)
-
-    def _archive(self, p: bytes) -> bytes:
-        op = Opcode.GET_SD_ARCHIVE
-        if self._display_running():
-            return _resp(op, ErrorCode.DISPLAY_ACTIVE, "Stop display first")
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
-            if self.sd_card:
-                for name in _ROOT_FILES:
-                    if name in self.files:
-                        zf.writestr(name, self.files[name])
-                for name in self.pattern_names[:_MAX_PATTERNS]:
-                    zf.writestr(f"patterns/{name}", self.files[name])
-        data = buf.getvalue()
-        return _resp(op, 0, struct.pack("<Q", len(data))) + data
 
     # Analog / digital I/O
 
-    def _set_ao(self, p: bytes) -> bytes:
+    def _set_ao(self, p: bytes) -> _Reply:
         op = Opcode.SET_AO_VOLTAGE
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 A0 mv_lo mv_hi]")
@@ -1708,7 +1807,7 @@ class FakeController:
         self._ao_mv, self._ao_lut = mv, []
         return _resp(op, 0, p)
 
-    def _get_ao(self, p: bytes) -> bytes:
+    def _get_ao(self, p: bytes) -> _Reply:
         if self.analog_out_fault:
             return _resp(Opcode.GET_AO_VOLTAGE, 1, "I2C read failed (boot status 0x00)")
         code = self._ao_mv * 4095 // 5000
@@ -1716,7 +1815,7 @@ class FakeController:
         payload = struct.pack("<HBHB", code * 5000 // 4095, 0, 0, 0)
         return _resp(Opcode.GET_AO_VOLTAGE, 0, payload)
 
-    def _set_ao_lut(self, p: bytes) -> bytes:
+    def _set_ao_lut(self, p: bytes) -> _Reply:
         op = Opcode.SET_AO_LUT
         if len(p) < 5:
             return _resp(op, 1, "Too short (need mode+step_hz+count)")
@@ -1737,7 +1836,7 @@ class FakeController:
         self._ao_lut, self._ao_mv = values, values[0]
         return _resp(op, 0, struct.pack("<H", count))
 
-    def _set_ao_mode(self, p: bytes) -> bytes:
+    def _set_ao_mode(self, p: bytes) -> _Reply:
         op = Opcode.SET_AO_MODE
         if len(p) != 1:
             return _resp(op, 1, "Expected [02 A3 mode]")
@@ -1807,7 +1906,7 @@ class FakeController:
             return 0
         return self.analog_calibrated[0] | self.analog_calibrated[1] << 1
 
-    def _analog_in(self, p: bytes) -> bytes:
+    def _analog_in(self, p: bytes) -> _Reply:
         ain1, ain2 = self._analog_now()
         flags = (
             self._analog_cal_flags()
@@ -1817,7 +1916,7 @@ class FakeController:
         )
         return _resp(Opcode.GET_ANALOG_IN, 0, struct.pack("<hhB", ain1, ain2, flags))
 
-    def _analog_in_raw(self, p: bytes) -> bytes:
+    def _analog_in_raw(self, p: bytes) -> _Reply:
         # The counts the calibration record below stands for: 12 bits, its
         # point A at 0 V and its point B at 5 V.
         counts = [
@@ -1826,7 +1925,7 @@ class FakeController:
         ]
         return _resp(Opcode.GET_ANALOG_IN_RAW, 0, struct.pack("<HH", *counts))
 
-    def _analog_in_config_reply(self, op: int) -> bytes:
+    def _analog_in_config_reply(self, op: int) -> _Reply:
         # Firmware with the operating modes samples from its start; other
         # firmware while an input is active.
         always = Feature.MODES in self.features
@@ -1883,7 +1982,7 @@ class FakeController:
                 )
                 self._record(3, struct.pack("<BBH", 18, code, mv & 0xFFFF), stamp)
 
-    def _set_analog_in_config(self, p: bytes) -> bytes:
+    def _set_analog_in_config(self, p: bytes) -> _Reply:
         op = Opcode.SET_ANALOG_IN_CONFIG
         if len(p) != 3:
             return _resp(op, 1, "Expected [04 90 active_mask log_hz_lo log_hz_hi]")
@@ -1907,10 +2006,10 @@ class FakeController:
         self._ain_mask, self._ain_log_hz = mask, log_hz
         return self._analog_in_config_reply(op)
 
-    def _analog_in_config(self, p: bytes) -> bytes:
+    def _analog_in_config(self, p: bytes) -> _Reply:
         return self._analog_in_config_reply(Opcode.GET_ANALOG_IN_CONFIG)
 
-    def _analog_samples(self, p: bytes) -> bytes:
+    def _analog_samples(self, p: bytes) -> _Reply:
         op = Opcode.GET_ANALOG_SAMPLES
         if len(p) != 5:
             return _resp(op, 1, "Expected [06 97 first u32 max u8]")
@@ -1954,10 +2053,10 @@ class FakeController:
             record += struct.pack("<BHhHhHI", *cal)
         return record
 
-    def _analog_cal(self, p: bytes) -> bytes:
+    def _analog_cal(self, p: bytes) -> _Reply:
         return _resp(Opcode.GET_ANALOG_CAL, 0, self._analog_cal_record())
 
-    def _set_analog_cal(self, p: bytes) -> bytes:
+    def _set_analog_cal(self, p: bytes) -> _Reply:
         op = Opcode.SET_ANALOG_CAL
         if len(p) < 2:
             return _resp(op, 1, "Expected [len A6 ch action args]")
@@ -2038,7 +2137,7 @@ class FakeController:
             return self._dio_out[port]
         return self.dio_inputs[port]
 
-    def _set_dout(self, p: bytes) -> bytes:
+    def _set_dout(self, p: bytes) -> _Reply:
         op = Opcode.SET_DIGITAL_OUT
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 AA channel state]")
@@ -2069,7 +2168,7 @@ class FakeController:
         self._dio_out[i] = bool(state)
         return _resp(op)
 
-    def _get_dout(self, p: bytes) -> bytes:
+    def _get_dout(self, p: bytes) -> _Reply:
         return _resp(
             Opcode.GET_DIGITAL_OUT, 0, bytes([self._dio_level(0), self._dio_level(1)])
         )
@@ -2134,7 +2233,7 @@ class FakeController:
         phase = (time.monotonic() - self._pwm_phase0) * 1e6 % self._pwm_period_us
         return phase < duty * self._pwm_period_us / PWM_DUTY_MAX
 
-    def _set_dio34(self, p: bytes) -> bytes:
+    def _set_dio34(self, p: bytes) -> _Reply:
         op = Opcode.SET_DIO34
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 AE mode edges]")
@@ -2153,7 +2252,7 @@ class FakeController:
         self._dio34_mode, self._dio34_edges = mode, edges
         return _resp(op)
 
-    def _get_dio34(self, p: bytes) -> bytes:
+    def _get_dio34(self, p: bytes) -> _Reply:
         op = Opcode.GET_DIO34
         if not self.dio34_present:
             return _resp(op, 0, bytes(7))
@@ -2171,7 +2270,7 @@ class FakeController:
         )
         return _resp(op, 0, payload)
 
-    def _pwm_record(self, op: int) -> bytes:
+    def _pwm_record(self, op: int) -> _Reply:
         self._pwm_advance()
         flags = (
             (0x01 if self.dio34_present else 0)
@@ -2192,7 +2291,7 @@ class FakeController:
         )
         return _resp(op, 0, payload)
 
-    def _set_pwm(self, p: bytes) -> bytes:
+    def _set_pwm(self, p: bytes) -> _Reply:
         op = Opcode.SET_DIO34_PWM
         if len(p) == 1:  # the host timeout, in every mode
             self._pwm_timeout_s = p[0]
@@ -2235,10 +2334,10 @@ class FakeController:
             self._pwm_phase0 = self._pwm_since  # a period starts now
         return self._pwm_record(op)
 
-    def _get_pwm(self, p: bytes) -> bytes:
+    def _get_pwm(self, p: bytes) -> _Reply:
         return self._pwm_record(Opcode.GET_DIO34_PWM)
 
-    def _i2c_transfer(self, p: bytes) -> bytes:
+    def _i2c_transfer(self, p: bytes) -> _Reply:
         op = Opcode.I2C_TRANSFER
         if Feature.QWIIC not in self.features:
             return _resp(op, 1, "No Qwiic jack on this hardware variant")
@@ -2272,7 +2371,7 @@ class FakeController:
         self._i2c_pointer[address] = (pointer + rlen) & 0xFF
         return _resp(op, 0, read)
 
-    def _i2c_scan(self, p: bytes) -> bytes:
+    def _i2c_scan(self, p: bytes) -> _Reply:
         op = Opcode.GET_I2C_SCAN
         if Feature.QWIIC not in self.features:
             return _resp(op, 1, "No Qwiic jack on this hardware variant")
@@ -2283,7 +2382,7 @@ class FakeController:
         found = sorted({a for a in self.i2c_devices if 0x08 <= a <= 0x77})
         return _resp(op, 0, bytes([len(found), *found]))
 
-    def _set_dio_role(self, p: bytes) -> bytes:
+    def _set_dio_role(self, p: bytes) -> _Reply:
         op = Opcode.SET_DIO_ROLE
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 AC port role]")
@@ -2301,7 +2400,7 @@ class FakeController:
         self._dio_out[port - 1] = False
         return _resp(op)
 
-    def _get_dio_role(self, p: bytes) -> bytes:
+    def _get_dio_role(self, p: bytes) -> _Reply:
         payload = bytes(
             [
                 self._dio_role[0],
@@ -2314,7 +2413,7 @@ class FakeController:
 
     # Identity, health, diagnostics
 
-    def _controller_info(self, p: bytes) -> bytes:
+    def _controller_info(self, p: bytes) -> _Reply:
         payload = bytes([1, self.capabilities]) + self.mac
         if self.mac and self._feature_list:
             # The list follows the MAC address, so firmware without one has none.
@@ -2322,7 +2421,7 @@ class FakeController:
             payload += bytes([size]) + int(self.features).to_bytes(size, "little")
         return _resp(Opcode.GET_CONTROLLER_INFO, 0, payload)
 
-    def _firmware_version(self, p: bytes) -> bytes:
+    def _firmware_version(self, p: bytes) -> _Reply:
         payload = (
             bytes([self.firmware_record, self.rows, self.cols, self.firmware_flags])
             + self.git_sha.encode()[:8].ljust(8)
@@ -2331,7 +2430,7 @@ class FakeController:
         )
         return _resp(Opcode.GET_FIRMWARE_VERSION, 0, payload)
 
-    def _health(self, p: bytes) -> bytes:
+    def _health(self, p: bytes) -> _Reply:
         uptime_ms = int((time.monotonic() - self._boot_time) * 1000)
         flags = (
             (0x01 if self.sd_card else 0)
@@ -2392,14 +2491,14 @@ class FakeController:
             )
         return _resp(Opcode.GET_HEALTH, 0, bytes(payload))
 
-    def _active_rows(self, p: bytes) -> bytes:
+    def _active_rows(self, p: bytes) -> _Reply:
         return _resp(
             Opcode.GET_ACTIVE_ROWS,
             0,
             bytes([self.rows, self.build_rows, self.cols, self.rows_source]),
         )
 
-    def _set_active_rows(self, p: bytes) -> bytes:
+    def _set_active_rows(self, p: bytes) -> _Reply:
         op = Opcode.SET_ACTIVE_ROWS
         if len(p) != 1:
             return _resp(op, 1, "Expected [02 D3 rows]")
@@ -2446,7 +2545,7 @@ class FakeController:
             op, 0, bytes([self.rows, self.build_rows, self.cols, self.rows_source])
         )
 
-    def _set_metronome(self, p: bytes) -> bytes:
+    def _set_metronome(self, p: bytes) -> _Reply:
         op = Opcode.SET_METRONOME
         if len(p) != 1 or p[0] & ~0x01:
             return _resp(
@@ -2459,10 +2558,10 @@ class FakeController:
             self._met_zero = (ticks, self._metronome_frames)
         return self._metronome_record(op)
 
-    def _metronome(self, p: bytes) -> bytes:
+    def _metronome(self, p: bytes) -> _Reply:
         return self._metronome_record(Opcode.GET_METRONOME)
 
-    def _metronome_record(self, op: int) -> bytes:
+    def _metronome_record(self, op: int) -> _Reply:
         self._tick()
         ticks = int((time.monotonic() - self._boot_time) * _METRONOME_HZ)
         counted = ticks - self._met_zero[0]  # since the counters were cleared
@@ -2492,7 +2591,7 @@ class FakeController:
         )
         return _resp(op, 0, payload)
 
-    def _power_input(self, p: bytes) -> bytes:
+    def _power_input(self, p: bytes) -> _Reply:
         op = Opcode.GET_POWER_INPUT
         if Feature.POWER_INPUT not in self.features:
             # The build has the command, the board has no USB-C power input.
@@ -2578,7 +2677,7 @@ class FakeController:
                 self._pd_state = 4  # PdState.CONTRACT
                 self._pd_mv, self._pd_ma = 5000, self._pd_asked_ma
 
-    def _set_power_input(self, p: bytes) -> bytes:
+    def _set_power_input(self, p: bytes) -> _Reply:
         op = Opcode.SET_POWER_INPUT
         if Feature.POWER_INPUT not in self.features:
             return _resp(op, 1, "No power-input hardware on this variant")
@@ -2636,10 +2735,10 @@ class FakeController:
             return _resp(op, 1, refusal)
         return _resp(op, 0, self._power_status())
 
-    def _crash_report(self, p: bytes) -> bytes:
+    def _crash_report(self, p: bytes) -> _Reply:
         return _resp(Opcode.GET_CRASHREPORT, 0, bytes(128))
 
-    def _set_telemetry(self, p: bytes) -> bytes:
+    def _set_telemetry(self, p: bytes) -> _Reply:
         op = Opcode.SET_TELEMETRY
         if len(p) not in (1, 3):
             return _resp(
@@ -2654,7 +2753,7 @@ class FakeController:
         self._record_state(6, flags, self._synthetic_rate)
         return _resp(op)
 
-    def _telemetry_block(self, p: bytes) -> bytes:
+    def _telemetry_block(self, p: bytes) -> _Reply:
         op = Opcode.GET_TELEMETRY_BLOCK
         if len(p) < 6:
             return _resp(op, 1, "Expected [08 A9 ack_seq(4) max_bytes(2) flags]")
@@ -2688,7 +2787,7 @@ class FakeController:
         )
         return _resp(op, 0, header + b"".join(chosen))
 
-    def _sd_info(self, p: bytes) -> bytes:
+    def _sd_info(self, p: bytes) -> _Reply:
         if not self.sd_card:
             return _resp(Opcode.GET_SD_INFO, 1, bytes([1, 0, 0, 0]) + bytes(26))
         cid = (
@@ -2705,7 +2804,7 @@ class FakeController:
         )
         return _resp(Opcode.GET_SD_INFO, 0, payload)
 
-    def _set_sd_diag(self, p: bytes) -> bytes:
+    def _set_sd_diag(self, p: bytes) -> _Reply:
         op = Opcode.SET_SD_DIAG
         if len(p) != 1:
             return _resp(op, 1, "Expected [02 CE flags]")
@@ -2714,31 +2813,31 @@ class FakeController:
         self._legacy_seek, self._no_skip = bool(p[0] & 1), bool(p[0] & 2)
         return _resp(op, 0, p)
 
-    def _set_diag(self, p: bytes) -> bytes:
+    def _set_diag(self, p: bytes) -> _Reply:
         self._diag_on = p[0] != 0 if p else True
         return _resp(
             Opcode.SET_DIAG_OUTPUT, 0, "diag on" if self._diag_on else "diag off"
         )
 
-    def _get_diag(self, p: bytes) -> bytes:
+    def _get_diag(self, p: bytes) -> _Reply:
         return _resp(Opcode.GET_DIAG_OUTPUT, 0, bytes([self._diag_on]))
 
-    def _set_spi(self, p: bytes) -> bytes:
+    def _set_spi(self, p: bytes) -> _Reply:
         op = Opcode.SET_SPI_CLOCK
         if len(p) != 2:
             return _resp(op, 1, "Expected [03 C5 mhz_lo mhz_hi]")
         self._spi_mhz = min(30, max(1, struct.unpack("<H", p)[0]))
         return _resp(op, 0, struct.pack("<H", self._spi_mhz))
 
-    def _get_spi(self, p: bytes) -> bytes:
+    def _get_spi(self, p: bytes) -> _Reply:
         return _resp(Opcode.GET_SPI_CLOCK, 0, struct.pack("<H", self._spi_mhz))
 
-    def _get_ip(self, p: bytes) -> bytes:
+    def _get_ip(self, p: bytes) -> _Reply:
         return _resp(Opcode.GET_ETHERNET_IP_ADDRESS, 0, "")
 
     # Panel firmware
 
-    def _firmware_info(self, p: bytes) -> bytes:
+    def _firmware_info(self, p: bytes) -> _Reply:
         op = Opcode.GET_FIRMWARE_INFO
         if self.firmware_image is None:
             return _resp(op, 1, "No firmware image present")
@@ -2746,7 +2845,7 @@ class FakeController:
             return _resp(op, 1, "Firmware image too small")
         return _resp(op, 0, self.firmware_image[-_FOOTER_SIZE:])
 
-    def _panel_isp(self, op: int, p: bytes, verb: str) -> bytes:
+    def _panel_isp(self, op: int, p: bytes, verb: str) -> _Reply:
         if self._display_running():
             return _resp(
                 op, ErrorCode.DISPLAY_ACTIVE, f"Stop display before {verb} a panel"
@@ -2762,9 +2861,9 @@ class FakeController:
             return _resp(op, 1, "no /firmware/panel.bin (simulated)")
         return _resp(op, 0, f"panel {number}: {verb} OK (simulated)")
 
-    def _program(self, p: bytes) -> bytes:
+    def _program(self, p: bytes) -> _Reply:
         reply = self._panel_isp(Opcode.PROGRAM_PANEL, p, "flashing")
-        if reply[1] == 0 and self.firmware_image is not None:
+        if reply.status == 0 and self.firmware_image is not None:
             reference = self._reference()
             # The panel runs the image now. The inventory keeps what its last
             # sweep found; the panel's identity record is void.
@@ -2860,7 +2959,7 @@ class FakeController:
             return left
         return left - 1
 
-    def _inventory_page(self, op: int, first: int) -> bytes:
+    def _inventory_page(self, op: int, first: int) -> _Reply:
         numbers = range(
             first + 1, min(first + INVENTORY_PAGE_PANELS, self.panel_count) + 1
         )
@@ -2882,7 +2981,7 @@ class FakeController:
             )
         return _resp(op, 0, payload)
 
-    def _inventory_scan(self, p: bytes) -> bytes:
+    def _inventory_scan(self, p: bytes) -> _Reply:
         op = Opcode.PANEL_INVENTORY_SCAN
         if len(p) != 1:
             return _resp(op, 1, "Expected [02 D0 action]")
@@ -2905,7 +3004,7 @@ class FakeController:
             self._start_identity()
         return self._inventory_page(op, 0)
 
-    def _get_inventory(self, p: bytes) -> bytes:
+    def _get_inventory(self, p: bytes) -> _Reply:
         if len(p) > 1:
             return _resp(
                 Opcode.GET_PANEL_INVENTORY, 1, "Expected [01 D1] or [02 D1 first]"
@@ -2944,7 +3043,7 @@ class FakeController:
                 pages[1:] = [bytes(20), bytes(20)]
             self._identity[number] = bytes([state, self._sweep_id]) + b"".join(pages)
 
-    def _panel_identity(self, p: bytes) -> bytes:
+    def _panel_identity(self, p: bytes) -> _Reply:
         op = Opcode.GET_PANEL_IDENTITY
         if not p:
             self._identity_reads_left = self._sweep_step(self._identity_reads_left)
@@ -2974,7 +3073,7 @@ class FakeController:
         record = self._identity.get(p[0], bytes([0, self._sweep_id]) + bytes(60))
         return _resp(op, 0, record)
 
-    def _reply_stats_reply(self, op: int) -> bytes:
+    def _reply_stats_reply(self, op: int) -> _Reply:
         self._tick()
         match, absent = (c & 0xFFFFFFFF for c in self._reply_counts)
         counts = [(match + absent) & 0xFFFFFFFF, match, 0, 0, 0, 0, 0, 0, absent, 0]
@@ -2994,7 +3093,7 @@ class FakeController:
         )
         return _resp(op, 0, payload + bytes(2 * self._build_panels))
 
-    def _reply_stats(self, p: bytes) -> bytes:
+    def _reply_stats(self, p: bytes) -> _Reply:
         op = Opcode.GET_PANEL_REPLY_STATS
         if len(p) > 1:
             return _resp(op, 1, "Expected [01 D4] or [02 D4 panel]")
@@ -3014,7 +3113,7 @@ class FakeController:
         counts = (match, 0, 0, 0, 0, 0, 0, absent)
         return _resp(op, 0, struct.pack("<4B8I7x", 1, number, flags, 0xFF, *counts))
 
-    def _set_reply_check(self, p: bytes) -> bytes:
+    def _set_reply_check(self, p: bytes) -> _Reply:
         op = Opcode.SET_PANEL_REPLY_CHECK
         tail = Feature.PANEL_TAIL in self.features
         if len(p) not in ((1, 2) if tail else (1,)) or p[0] & ~0x03:
@@ -3039,7 +3138,7 @@ class FakeController:
             self._tail_accepted = 0
         return self._reply_stats_reply(op)
 
-    def _panel_tail(self, p: bytes) -> bytes:
+    def _panel_tail(self, p: bytes) -> _Reply:
         op = Opcode.GET_PANEL_TAIL
         if len(p) > 1:
             return _resp(op, 1, "Expected [01 D8] or [02 D8 panel]")
@@ -3057,7 +3156,7 @@ class FakeController:
                 payload += struct.pack("<HBB", 300 + 6 * ((number - 1) % 6), 0, 5)
         return _resp(op, 0, payload)
 
-    def _panel_tail_record(self, number: int) -> bytes:
+    def _panel_tail_record(self, number: int) -> _Reply:
         op = Opcode.GET_PANEL_TAIL
         if not 1 <= number <= self._build_panels:
             return _resp(op, 1, "Panel number out of range")
@@ -3158,7 +3257,7 @@ class FakeController:
             "<2B8sHIHH", 3, flags, chip, *(config.label or (0, 0, 0)), config.checksum
         )
 
-    def _panel_refusal(self, op: int) -> bytes | None:
+    def _panel_refusal(self, op: int) -> _Reply | None:
         """Why the controller does not address a panel now, if it does not."""
         if self._display_running():
             return _resp(
@@ -3176,7 +3275,7 @@ class FakeController:
             if number in self._identity:
                 self._identity[number] = bytes([0x48, self._sweep_id]) + bytes(60)
 
-    def _get_panel_bank_windows(self, p: bytes) -> bytes:
+    def _get_panel_bank_windows(self, p: bytes) -> _Reply:
         op = Opcode.GET_PANEL_BANK_WINDOWS
         pages = Feature.PANEL_IDENTITY in self.features
         if not pages and len(p) != 1:
@@ -3206,7 +3305,7 @@ class FakeController:
         page: int,
         value: tuple[Any, ...],
         want: bytes,
-    ) -> bytes:
+    ) -> _Reply:
         """Send a setting to a range of panels, then read each of them back.
 
         ``value`` is the table or the label as ``_PanelConfig`` holds it,
@@ -3288,7 +3387,7 @@ class FakeController:
             return 2
         return done
 
-    def _set_panel_bank_windows(self, p: bytes) -> bytes:
+    def _set_panel_bank_windows(self, p: bytes) -> _Reply:
         op = Opcode.SET_PANEL_BANK_WINDOWS
         if len(p) != 12:
             return _resp(op, 1, "Expected [0D DD first last action mode 4 x u16 ns]")
@@ -3310,7 +3409,7 @@ class FakeController:
         want = struct.pack("<B4H", mode, *windows)
         return self._write_panels(op, first, last, action, 0, table, want)
 
-    def _set_panel_trig_windows(self, p: bytes) -> bytes:
+    def _set_panel_trig_windows(self, p: bytes) -> _Reply:
         op = Opcode.SET_PANEL_TRIG_WINDOWS
         with_flags = len(p) == 12 and Feature.RANGE in self.features
         if len(p) != 11 and not with_flags:
@@ -3342,7 +3441,7 @@ class FakeController:
         want = struct.pack("<B4H", flags, *windows)
         return self._write_panels(op, first, last, action, 1, table, want)
 
-    def _set_panel_info(self, p: bytes) -> bytes:
+    def _set_panel_info(self, p: bytes) -> _Reply:
         op = Opcode.SET_PANEL_INFO
         if len(p) != 11:
             return _resp(
@@ -3361,7 +3460,7 @@ class FakeController:
         want = struct.pack("<HIH", *label)
         return self._write_panels(op, first, last, action, 2, tuple(label), want)
 
-    def _panel_diag(self, p: bytes) -> bytes:
+    def _panel_diag(self, p: bytes) -> _Reply:
         op = Opcode.GET_PANEL_DIAG
         if len(p) != 1:
             return _resp(op, 1, "Expected [02 D6 panel]")
@@ -3390,11 +3489,11 @@ class FakeController:
         )
         return _resp(op, 0, record)
 
-    def _verify(self, p: bytes) -> bytes:
+    def _verify(self, p: bytes) -> _Reply:
         return self._panel_isp(Opcode.VERIFY_PANEL, p, "verifying")
 
 
-_HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
+_HANDLERS: dict[int, Callable[[FakeController, bytes], _Reply]] = {
     Opcode.ALL_OFF: FakeController._all_off,
     Opcode.ALL_ON: FakeController._all_on,
     Opcode.STOP_DISPLAY: FakeController._stop,
@@ -3416,11 +3515,14 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.GET_PATTERN_FILENAME: FakeController._pattern_filename,
     Opcode.GET_PATTERN_INFO: FakeController._pattern_info,
     Opcode.SET_PATTERN_FILENAME: FakeController._rename,
-    Opcode.GET_PATTERN_FILE: FakeController._get_pattern_file,
     Opcode.GET_PATTERN_BLOCK: FakeController._pattern_block,
     Opcode.DELETE_PATTERN_FILE: FakeController._delete,
     Opcode.PURGE_MEMORY: FakeController._purge,
-    Opcode.GET_SD_ARCHIVE: FakeController._archive,
+    Opcode.UPLOAD_BEGIN: FakeController._upload_begin,
+    Opcode.UPLOAD_CHUNK: FakeController._upload_chunk,
+    Opcode.UPLOAD_COMMIT: FakeController._upload_commit,
+    Opcode.UPLOAD_CANCEL: FakeController._upload_cancel,
+    Opcode.GET_LINK_COUNTERS: FakeController._link_counters,
     Opcode.SET_AO_VOLTAGE: FakeController._set_ao,
     Opcode.GET_AO_VOLTAGE: FakeController._get_ao,
     Opcode.SET_AO_LUT: FakeController._set_ao_lut,
@@ -3495,7 +3597,7 @@ class FakePort:
         >>> from arena_interface import messages
         >>> port = FakePort()
         >>> with Transport(port) as link:
-        ...     reply = link.request(messages.get_file_count().frame, expect=0x80)
+        ...     reply = link.request(messages.Opcode.GET_FILE_COUNT)
         >>> messages.decode_u16(reply.payload)
         2
     """
@@ -3539,15 +3641,22 @@ class FakePort:
         now = time.monotonic()
         return sum(len(d) for t, d in self._rx if t <= now)
 
+    def _poll(self) -> None:
+        """Let the controller look at its input again: time has passed."""
+        if not self._dead and self.is_open:
+            self._push(self.controller.feed(b""), self.controller.response_delay)
+
     @property
     def in_waiting(self) -> int:
         """Bytes ready to read."""
+        self._poll()
         with self._cond:
             self._check()
             return self._ready_bytes()
 
     def read(self, size: int = 1) -> bytes:
         """Read up to ``size`` bytes, waiting up to ``timeout`` for the first."""
+        self._poll()
         deadline = time.monotonic() + (self.timeout or 0)
         with self._cond:
             while True:

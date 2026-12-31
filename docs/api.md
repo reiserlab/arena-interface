@@ -1,7 +1,6 @@
 # API reference
 
-Everything below, except the [transport](#transport), the
-[strict link](#strict-link) and the
+Everything below, except the [transport](#transport) and the
 [check of what a request requires](#what-a-request-requires), is importable
 from the package itself, e.g.
 `from arena_interface import Device, Pattern, TrialMode`.
@@ -194,29 +193,19 @@ Import these from their modules, e.g.
         - Transport
         - SerialPortLike
         - TraceHook
-        - RESYNC_QUIET
-        - RESYNC_LIMIT
-
-::: arena_interface.framing
-    options:
-      members:
-        - encode_request
-        - check_request
-        - Response
-        - DiagnosticLine
-        - FrameReader
-        - MAX_TEXT_LINE
 
 ## The command frame
 
-The envelope of the controller link's wire format, version 1. The transport
-does not use it yet, and the names are not in the package itself: import
+The envelope of the controller link's wire format, version 1a: what the
+transport writes and reads. The names are not in the package itself: import
 them from the module, `from arena_interface.frame import encode_frame`.
 
 ::: arena_interface.frame
     options:
       members:
         - encode_frame
+        - command_parts
+        - check_command
         - Frame
         - Response
         - FrameReader
@@ -225,25 +214,10 @@ them from the module, `from arena_interface.frame import encode_frame`.
         - FRAME_MARKER
         - MAX_COMMAND_LENGTH
         - MAX_PLAIN_LENGTH
+        - LONG_COMMANDS
         - MAX_REPLY_LENGTH
         - UNASKED
         - UNASKED_TEXT
-
-## Strict link
-
-For a program that tests a controller: see
-[Testing the controller itself](user-guide.md#testing-the-controller-itself).
-Import it from its module, `from arena_interface.strict import StrictLink`.
-
-::: arena_interface.strict
-    options:
-      members:
-        - StrictLink
-        - RESYNC_QUIET
-        - RESYNC_LIMIT
-        - MARKER_TIMEOUT
-        - PARTIAL_COMMAND_WAIT
-        - STREAM_MAX
 
 ## Exceptions
 

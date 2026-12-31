@@ -7,6 +7,116 @@ library up to the G6 controller firmware that is about to become 1.0 (firmware b
 whose source is the same), so that it can be the lab's one Python interface. This note is
 kept out of the built documentation site (`exclude_docs`).
 
+## Branch `frame-v2`: the command frame (2026-12-31)
+
+`frame-v2` starts at `fw-1.0-update` (`0c4e2fb`) and speaks the controller link's wire
+format version 1a only (see `PROTOCOL.md`, "Message framing"): every command and every
+reply is a frame with a marker, a length, a request number, the opcode, the body and a
+CRC-16. It follows the firmware work's `command-frame-spec-2026-12-31.md`, its test
+vectors (`tests/data/command_frame_vectors.json`) and firmware commit `257a88e` on
+`claude/fw-command-frame`. The rest of this note describes `fw-1.0-update`, which stays
+as it is: it is the library for firmware that speaks the earlier form.
+
+**Not run on a controller.** When this was written no controller had the new firmware.
+Everything below was shown on the simulated controller, which reads commands by the
+controller's rules and runs the 14 sequences of the vector file with their times.
+
+What a caller notices:
+
+- A controller with earlier firmware does not answer: `Device.open` fails with
+  `DeviceTimeout` and a text that names the two likely causes. The earlier form is not
+  tried. The frame's bytes are no command for such a controller, but they can end a
+  command that another program left unfinished there.
+- `Device.send_raw(opcode, body)` takes the opcode and the arguments (it took the bytes
+  of a whole command). It checks only that a frame can carry them, and that the
+  opcode is an int and the arguments are bytes (`True` is not opcode 1).
+- `messages.Request` holds `opcode` and `body`; `Request.command` is the two as bytes.
+  `Request.frame`, `Request.exchange`, `Request.data` and `messages.Exchange` are gone:
+  the frame is made by the transport, with the request number of the moment.
+  `messages.lacking` takes a request or an opcode, no bytes.
+- `Response` has a fourth field, `request`.
+- Files go in frames. `patterns.upload` and `panel_firmware.upload` send begin, chunks
+  of up to 4096 bytes and a commit; the target is as it was until the commit, also with
+  `overwrite=True`. `patterns.download`, `manifest` and `archive` read blocks of up to
+  4096 bytes; the archive's ZIP is built by the library. `download` has no `blocks`
+  option. Gone from `messages`: `set_pattern_file`, `get_pattern_file`,
+  `set_firmware_file`, `get_sd_archive`, `decode_bulk_size`. New: `upload_begin`,
+  `upload_chunk`, `upload_commit`, `upload_cancel`, `get_link_counters`,
+  `decode_link_counters`, `LinkCounters`.
+- New: `Device.stale_replies`, `Device.discarded_bytes`,
+  `diagnostics.link_counters()`.
+- Gone: the modules `arena_interface.framing` and `arena_interface.strict`
+  (`StrictLink`), the exceptions `LinkFault`, `NotSent` and `LinkTimeout`,
+  `Device.resync`, `Transport.resync` and the `marker` options, `DiagnosticLine`. A
+  write that timed out no longer closes the connection; how much of the command went
+  out is then not known.
+- `Opcode`: `GET_PATTERN_FILE` (0x84), `SET_PATTERN_FILE` (0x85), `GET_SD_ARCHIVE`
+  (0x8A) and `SET_FIRMWARE_FILE` (0xE0) are gone; `UPLOAD_BEGIN` (0x87), `UPLOAD_CHUNK`
+  (0x89), `UPLOAD_COMMIT` (0x8B), `UPLOAD_CANCEL` (0x8D) and `GET_LINK_COUNTERS` (0x9C)
+  are new, behind `Feature.FRAMED_LINK` (bit 20). `ErrorCode.NO_UPLOAD` (13) and
+  `ErrorCode.LIST_CHANGED` (14) are new. The names follow the firmware's.
+- A trace function gets the kinds `tx`, `rx`, `unasked` and `drop`, each with a whole
+  frame (or the bytes that were no frame).
+
+What went with the request number, against `0c4e2fb` (lines of `src/arena_interface`):
+
+| | Before | After |
+|---|---|---|
+| `transport.py` | 1016 | 433 |
+| `framing.py` (earlier forms) | 415 | gone |
+| `frame.py` (the frame) | 0 | 429 |
+| `device.py` | 3750 | 3690 |
+| `messages.py` | 4795 | 4733 |
+| `strict.py` | 1005 | gone |
+| `testing.py` (simulated controller) | 3595 | 3704 |
+
+Gone from the host: the wait for a quiet line after a timeout, the library's own marker
+requests and their bookkeeping, the repeated first request at connect and its 0.3 s
+wait, the held-back stop, the closing of the port after a cut write or a part of a
+reply, the stream-of-bytes file transfers and their failure handling. New in the host:
+the stamp and the comparison of the request number, the upload in chunks, the archive
+built from block reads.
+
+Limits and open points of the branch:
+
+- The frame's boundary is in one module (`frame.py`). The firmware work has open
+  questions on it (escaping the marker, a CRC-32): either is a change there and in the
+  vectors.
+- This library still sends at most 21 entries in one SET_AO_LUT and writes at most 45
+  bytes in one I2C_TRANSFER, the limits of the earlier form. A frame would carry more.
+- `tests/data/wire_vectors.json` (shared with the JavaScript tools) is still in the
+  earlier form; the test compares what the envelope carries. Capture it again when the
+  JavaScript tools speak the frame.
+- The reply checks that told a late reply from the right one by its content (the same
+  panel, the echoed rows, the calibration action) are kept as checks of the controller's
+  answer. They are no longer needed against late replies.
+- After a commit whose reply did not come, whether the file is in place is not known
+  (a commit sent again answers status 13): read the file.
+- An upload and an archive hold the device's lock from the first frame to the last, so
+  another thread's `stop()` waits until they end. The display is off during both.
+- The request number has 255 values and says nothing about the connection. With the
+  replies of one connection read in order, a late reply could be taken for the right
+  one only after 255 requests in a row without a reply, and only with the same opcode.
+  A reply to a request of an earlier connection has 1 chance in 255 of carrying the
+  number that waits (the first number of a connection is drawn at random).
+- A `messages.Request` pickled by an earlier version does not load as the same request.
+- The simulated controller does not model the full list of 256 patterns, and it counts
+  a start's 250 ms by its clock, not in passes of the main loop of at most 20 ms.
+- `overwrite=True` looks the pattern's id up by name and checks the name again when the
+  upload is open; the controller refuses the commit when its list of files changed
+  after that. A change in between gives `ProtocolError`, and nothing is replaced.
+- A file name on the card that is not ASCII is read with a replacement character. When
+  two such names come out the same, `archive()` refuses (`ProtocolError`): download the
+  patterns by id.
+- The controller lists 256 patterns. An upload to a full list leaves the file on the card
+  without an id; `patterns.upload` says so (`ProtocolError`).
+- The archive is built in memory: the card's files and the ZIP, twice the card's size.
+- What the frame cannot tell apart is not the library's to mend: a whole frame inside
+  the bytes of a reply that was cut is read as a reply (see the firmware work's notes
+  on the frame boundary). The library gives the start of a reply up when its request
+  times out; the rest, when it still comes, is then read as bytes that are no frame
+  (`discarded_bytes`), not as one late reply (`stale_replies`).
+
 ## What changed against upstream `2f0f248`
 
 One commit per subject, oldest first, so that pieces can be offered upstream:
@@ -125,14 +235,6 @@ Changes a caller of the upstream library will notice:
   the wording of two `ValueError` texts of `send_raw`: the module `arena_interface.strict`
   with `StrictLink`; the exceptions `LinkFault`, `NotSent` and `LinkTimeout` (a
   `LinkTimeout` is also a `DeviceTimeout`); `messages.raw_request_opcode`.
-- On the branch `frame-v2` (local): a `messages.Request` holds its opcode and its
-  arguments (`body`), not the frame. `Request(opcode, frame_bytes)` raises `TypeError`:
-  everything but the opcode is given by name, so that a frame is not taken for the
-  arguments. `Request.frame` is still there and is computed
-  (`framing.encode_request`); a request whose arguments its framing cannot carry as one
-  whole request (a rename whose name is not as long as it says, a cut upload header)
-  raises `ValueError` when it is made, no longer in `lacking`. A request pickled by an
-  earlier version does not load as the same request.
 
 ## Firmware commands
 

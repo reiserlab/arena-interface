@@ -424,7 +424,7 @@ def test_stream_image() -> None:
         dev.stream_image(img)
         assert ctrl.state is ArenaState.STREAMING_FRAME
     sent = ctrl.received[-2]  # last message before the ALL_OFF on close
-    assert sent[3:] == Pattern.from_frames([img]).stream_payload(0)
+    assert sent[1:] == Pattern.from_frames([img]).stream_payload(0)
 
 
 def test_stream_image_from_smaller_rig() -> None:

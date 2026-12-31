@@ -1,7 +1,9 @@
 """The command frame: encoding, and the reader's search rules.
 
 ``data/command_frame_vectors.json`` is the firmware session's file of
-2026-12-31 (wire format version 1), as it came.
+2026-12-31 (wire format version 1a), as it came. The reader here is a
+host's: the controller's rules with their times are tested on the simulated
+controller (``test_fake_port.py``), with the sequences of the same file.
 """
 
 import hashlib
@@ -25,6 +27,7 @@ from arena_interface.frame import (
     Frame,
     FrameReader,
     Response,
+    command_parts,
     crc16,
     encode_frame,
     next_request_number,
@@ -60,11 +63,11 @@ def _all(reader: FrameReader, *, final: bool = False) -> list[Frame]:
 
 
 def test_the_vector_file_is_the_one_expected() -> None:
-    """The copy of 2026-12-31 09:39 (see ``data/README.md``)."""
+    """The copy of 2026-12-31 10:23, version 1a (see ``data/README.md``)."""
     assert hashlib.sha256(_PATH.read_bytes()).hexdigest() == (
-        "4386f89b23a29b98eab7840043d2c6c0685c7a88539a208a16f184828865de4b"
+        "41e2872f85c918b572fe9d4d97a385ef0b3afc862dad1bc1d05b4dcc7ddd3a4d"
     )
-    assert len(VECTORS) == 17 and len(REPLIES) == 7 and len(_FILE["sequences"]) == 9
+    assert len(VECTORS) == 17 and len(REPLIES) == 7 and len(_FILE["sequences"]) == 14
 
 
 @pytest.mark.parametrize(
@@ -223,11 +226,13 @@ def test_a_command_left_unfinished_then_a_stop(cut: int) -> None:
 
 
 def test_a_frame_cut_before_its_last_byte_can_take_the_next_marker() -> None:
-    """What the format cannot rule out, and why a sender waits after a cut write.
+    """What a host's reader does not deal with (replies come whole).
 
     All on with request number 149 ends in the marker value. Written
     without that byte, it is made whole by the marker of the Stop behind
-    it: the all on is given out, the Stop is not.
+    it: this reader gives the all on out and not the Stop. The controller
+    looks at such a last byte a second time, as a start, and runs both (the
+    simulated controller does too): a host need not wait after a cut write.
     """
     on, stop = encode_frame(149, 0xFF, b"\x03"), encode_frame(150, 0x30)
     assert on[-1] == FRAME_MARKER
@@ -237,7 +242,7 @@ def test_a_frame_cut_before_its_last_byte_can_take_the_next_marker() -> None:
     reader.feed(stop)
     assert _all(reader, final=True) == [Frame(149, 0xFF, b"\x03")]
     assert reader.discarded == len(stop) - 1
-    # Given up before the Stop comes (the sender waited), the Stop is whole.
+    # Given up before the Stop comes, the Stop is whole.
     reader.feed(on[:-1])
     assert reader.next(final=True) is None
     reader.feed(stop)
@@ -263,6 +268,35 @@ def test_final_gives_up_a_start_that_is_not_whole() -> None:
         reader.feed(start)
         assert reader.next() is None and len(reader) == len(start)
         assert reader.next(final=True) is None and len(reader) == 0
+
+
+@pytest.mark.parametrize("opcode", [True, 1.0, "1", None, b"\x01"])
+def test_an_opcode_is_an_int_and_nothing_like_one(opcode: object) -> None:
+    """``True`` would be opcode 1, the restart of the controller."""
+    with pytest.raises(TypeError, match="opcode must be an int"):
+        command_parts(opcode)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="opcode must be an int"):
+        encode_frame(1, opcode)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("body", [5, "ab", [1, 2], None])
+def test_a_body_is_bytes_and_nothing_like_them(body: object) -> None:
+    """``bytes(5)`` would be five zero bytes."""
+    with pytest.raises(TypeError, match="body must be bytes"):
+        command_parts(0x16, body)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="body must be bytes"):
+        encode_frame(1, 0x16, body)  # type: ignore[arg-type]
+
+
+def test_command_parts() -> None:
+    assert command_parts(0x30) == (0x30, b"")
+    assert command_parts(0x16, memoryview(b"\x90\x01")) == (0x16, b"\x90\x01")
+    for opcode in (-1, 256):
+        with pytest.raises(ValueError, match="0..255"):
+            command_parts(opcode)
+    assert command_parts(0x32, bytes(MAX_COMMAND_LENGTH - 1))[0] == 0x32
+    with pytest.raises(ValueError, match="at most 8124 body bytes"):
+        command_parts(0x32, bytes(MAX_COMMAND_LENGTH))
 
 
 def test_a_wrong_check_sum_is_no_frame() -> None:
@@ -319,33 +353,31 @@ def test_a_damaged_a_cut_and_a_doubled_reply(reply: dict[str, object]) -> None:
 
 
 def test_the_parser_sequences_give_the_frames_expected() -> None:
-    """The sequences of the vector file.
+    """The sequences of the vector file, without their times.
 
     A reader has no clock: a start that stays incomplete is given up when
-    the reader is told to. So a sequence whose last command the controller
-    runs before its 250 ms are over is read without giving anything up, and
-    the others only with it.
+    the reader is told to, here at the end of a sequence. The sequences
+    about a cut frame whose last byte is the marker are left to the
+    simulated controller: they need the controller's second look at that
+    byte, or its clock.
     """
-    waited = []
+    read = 0
     for sequence in _FILE["sequences"]:
+        name = sequence["name"]
+        if "cut before that byte" in name or name.startswith("the same"):
+            continue
         reader = FrameReader(max_length=MAX_COMMAND_LENGTH)
         got = []
         for _, data in sequence["writes"]:
             reader.feed(bytes.fromhex(data))
             got += _all(reader)
-        expect = [
+        got += _all(reader, final=True)
+        assert got == [
             Frame(r, op, bytes.fromhex(body)) for r, op, body in sequence["expect"]
-        ]
-        if sequence["last_by_ms"] < 250:
-            assert got == expect, sequence["name"]
-            reader.clear()
-        else:
-            waited.append(sequence["name"])
-            assert len(got) < len(expect), sequence["name"]
-            got += _all(reader, final=True)
-            assert got == expect, sequence["name"]
+        ], name
         assert len(reader) == 0
-    assert len(waited) == 3
+        read += 1
+    assert read == 11
 
 
 def test_on_drop_may_use_the_reader_and_may_raise() -> None:

@@ -2,7 +2,7 @@
 
 * CRC-8/AUTOSAR: ``.pat`` header byte 17.
 * CRC-16/CCITT-FALSE: per-frame trailer of ``.pat`` files.
-* CRC-32/ISO-HDLC: SET_FIRMWARE_FILE reply (same as ``zlib.crc32``).
+* CRC-32/ISO-HDLC: an upload's begin and commit (same as ``zlib.crc32``).
 
 Parameters match ``reference/firmware/Crc.h``.
 """
@@ -63,7 +63,7 @@ def crc16_ccitt_false(data: bytes) -> int:
 
 
 def crc32(data: bytes) -> int:
-    """CRC-32/ISO-HDLC, as returned by SET_FIRMWARE_FILE.
+    """CRC-32/ISO-HDLC, as UPLOAD_BEGIN takes and UPLOAD_COMMIT returns it.
 
     Example:
         >>> hex(crc32(b"123456789"))

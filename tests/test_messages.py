@@ -11,11 +11,20 @@ import pytest
 
 from arena_interface import CommandError, ProtocolError, telemetry, testing
 from arena_interface import messages as m
-from arena_interface.framing import MAX_BINARY_PARAMS, Response
+from arena_interface.frame import (
+    MAX_COMMAND_LENGTH,
+    MAX_PLAIN_LENGTH,
+    FrameReader,
+    Response,
+    encode_frame,
+)
 from arena_interface.protocol import (
     I2C_WRITE_MAX,
     MANIFEST_BIN_INDEX,
     PATTERN_BLOCK_MAX,
+    UPLOAD_CHUNK_MAX,
+    UPLOAD_TARGET_FIRMWARE,
+    UPLOAD_TARGET_STAGING,
     AnalogCalMethod,
     AnalogCalPoint,
     AoLutMode,
@@ -43,80 +52,88 @@ from arena_interface.protocol import (
     stream_frame_size,
 )
 
-# -- request frames ---------------------------------------------------------
-# Expected bytes are taken from docs/PROTOCOL.md and the firmware handlers.
+# -- requests ---------------------------------------------------------------
+# The opcode, then the arguments: what a frame carries. Expected bytes are
+# taken from docs/PROTOCOL.md and the firmware handlers.
 
 FRAMES = [
-    (m.all_off(), "01 00"),
-    (m.all_on(), "01 ff"),
-    (m.all_on(0), "02 ff 00"),
-    (m.all_on(6), "02 ff 06"),
-    (m.stop_display(), "01 30"),
-    (m.system_reset(), "01 01"),
-    (m.set_pattern_id(258), "03 03 02 01"),
-    (m.set_frame_position(1), "03 70 01 00"),
-    (m.get_frame_position(), "01 72"),
-    (m.display_psram_index(7, 3), "04 3a 07 00 03"),
-    (m.set_refresh_rate(500), "03 16 f4 01"),
-    (m.get_refresh_rate(), "01 17"),
-    (m.set_operating_mode(OperatingMode.TWO_PHOTON), "02 1d 01"),
-    (m.get_operating_mode(), "01 1e"),
-    (m.get_frames_sent(), "01 33"),
-    (m.reset_frames_sent(), "01 34"),
-    (m.get_file_count(), "01 80"),
-    (m.get_pattern_filename(1), "03 82 01 00"),
-    (m.get_pattern_info(3), "03 88 03 00"),
-    (m.get_pattern_file(2), "03 84 02 00"),
-    (m.delete_pattern_file(0), "03 86 00 00"),
-    (m.purge_memory(), "01 8f"),
-    (m.get_sd_archive(), "01 8a"),
-    (m.set_ao_voltage(5000), "03 a0 88 13"),
-    (m.get_ao_voltage(), "01 a1"),
-    (m.set_ao_mode(AoMode.FRAME_NUMBER), "02 a3 01"),
-    (m.get_analog_in(), "01 a4"),
-    (m.get_analog_in_raw(), "01 a5"),
-    (m.set_digital_out(2, True), "03 aa 02 01"),
-    (m.set_digital_out(4, False), "03 aa 04 00"),
-    (m.get_analog_samples(), "06 97 ff ff ff ff 1a"),
-    (m.get_analog_samples(count=1), "06 97 ff ff ff ff 01"),
-    (m.get_analog_samples(70000, 5), "06 97 70 11 01 00 05"),
-    (m.get_analog_cal(), "01 a7"),
-    (m.set_dio34(Dio34Mode.INPUTS), "03 ae 00 00"),
-    (m.set_dio34(Dio34Mode.OUTPUTS), "03 ae 01 00"),
-    (m.set_dio34(Dio34Mode.INPUTS, DioEdge.RISING, DioEdge.BOTH), "03 ae 00 0d"),
-    (m.get_dio34(), "01 af"),
-    (m.set_dio34_pwm(3, 250), "04 92 03 fa 00"),
-    (m.set_dio34_pwm(period_us=1000), "05 92 e8 03 00 00"),
-    (m.set_dio34_pwm(4, 500, 100_000), "08 92 04 f4 01 a0 86 01 00"),
-    (m.set_dio34_pwm_timeout(0), "02 92 00"),
-    (m.get_dio34_pwm(), "01 93"),
-    (m.get_i2c_scan(), "01 b0"),
-    (m.set_metronome(), "02 94 01"),
-    (m.set_metronome(clear=False), "02 94 00"),
-    (m.get_digital_out(), "01 ab"),
-    (m.set_dio_role(1, DioRole.IN_TRIGGER), "03 ac 01 01"),
-    (m.get_dio_role(), "01 ad"),
-    (m.get_controller_info(), "01 c2"),
-    (m.get_firmware_version(), "01 cb"),
-    (m.get_health(), "01 ca"),
-    (m.get_crash_report(), "01 cc"),
-    (m.set_telemetry(True), "02 a8 01"),
-    (m.set_telemetry(False, synthetic=True, synthetic_rate=1000), "04 a8 80 e8 03"),
-    (m.get_telemetry_block(), "08 a9 ff ff ff ff b2 00 00"),
+    (m.all_off(), "00"),
+    (m.all_on(), "ff"),
+    (m.all_on(0), "ff 00"),
+    (m.all_on(6), "ff 06"),
+    (m.stop_display(), "30"),
+    (m.system_reset(), "01"),
+    (m.set_pattern_id(258), "03 02 01"),
+    (m.set_frame_position(1), "70 01 00"),
+    (m.get_frame_position(), "72"),
+    (m.display_psram_index(7, 3), "3a 07 00 03"),
+    (m.set_refresh_rate(500), "16 f4 01"),
+    (m.get_refresh_rate(), "17"),
+    (m.set_operating_mode(OperatingMode.TWO_PHOTON), "1d 01"),
+    (m.get_operating_mode(), "1e"),
+    (m.get_frames_sent(), "33"),
+    (m.reset_frames_sent(), "34"),
+    (m.get_file_count(), "80"),
+    (m.get_pattern_filename(1), "82 01 00"),
+    (m.get_pattern_info(3), "88 03 00"),
+    (m.delete_pattern_file(0), "86 00 00"),
+    (m.purge_memory(), "8f"),
+    (m.get_pattern_block(3, 70000, 100), "8c 03 00 70 11 01 00 64 00"),
+    (m.get_pattern_block(3, 0), "8c 03 00 00 00 00 00 00 10"),
+    (m.upload_begin(0, 1000, 0x12345678), "87 00 00 e8 03 00 00 78 56 34 12"),
+    (m.upload_begin(3, 1, 0), "87 03 00 01 00 00 00 00 00 00 00"),
+    (m.upload_begin(0xFF02, 70000, 1), "87 02 ff 70 11 01 00 01 00 00 00"),
+    (m.upload_chunk(4096, b"\x01\x02"), "89 00 10 00 00 01 02"),
+    (m.upload_commit(), "8b"),
+    (m.upload_cancel(), "8d"),
+    (m.get_link_counters(), "9c"),
+    (m.set_ao_voltage(5000), "a0 88 13"),
+    (m.get_ao_voltage(), "a1"),
+    (m.set_ao_mode(AoMode.FRAME_NUMBER), "a3 01"),
+    (m.get_analog_in(), "a4"),
+    (m.get_analog_in_raw(), "a5"),
+    (m.set_digital_out(2, True), "aa 02 01"),
+    (m.set_digital_out(4, False), "aa 04 00"),
+    (m.get_analog_samples(), "97 ff ff ff ff 1a"),
+    (m.get_analog_samples(count=1), "97 ff ff ff ff 01"),
+    (m.get_analog_samples(70000, 5), "97 70 11 01 00 05"),
+    (m.get_analog_cal(), "a7"),
+    (m.set_dio34(Dio34Mode.INPUTS), "ae 00 00"),
+    (m.set_dio34(Dio34Mode.OUTPUTS), "ae 01 00"),
+    (m.set_dio34(Dio34Mode.INPUTS, DioEdge.RISING, DioEdge.BOTH), "ae 00 0d"),
+    (m.get_dio34(), "af"),
+    (m.set_dio34_pwm(3, 250), "92 03 fa 00"),
+    (m.set_dio34_pwm(period_us=1000), "92 e8 03 00 00"),
+    (m.set_dio34_pwm(4, 500, 100_000), "92 04 f4 01 a0 86 01 00"),
+    (m.set_dio34_pwm_timeout(0), "92 00"),
+    (m.get_dio34_pwm(), "93"),
+    (m.get_i2c_scan(), "b0"),
+    (m.set_metronome(), "94 01"),
+    (m.set_metronome(clear=False), "94 00"),
+    (m.get_digital_out(), "ab"),
+    (m.set_dio_role(1, DioRole.IN_TRIGGER), "ac 01 01"),
+    (m.get_dio_role(), "ad"),
+    (m.get_controller_info(), "c2"),
+    (m.get_firmware_version(), "cb"),
+    (m.get_health(), "ca"),
+    (m.get_crash_report(), "cc"),
+    (m.set_telemetry(True), "a8 01"),
+    (m.set_telemetry(False, synthetic=True, synthetic_rate=1000), "a8 80 e8 03"),
+    (m.get_telemetry_block(), "a9 ff ff ff ff b2 00 00"),
     (
         m.get_telemetry_block(ack_seq=0x01020304, max_bytes=64),
-        "08 a9 04 03 02 01 40 00 00",
+        "a9 04 03 02 01 40 00 00",
     ),
-    (m.get_sd_info(), "01 cd"),
-    (m.set_sd_diag(legacy_seek=True, no_same_index_skip=True), "02 ce 03"),
-    (m.set_diag_output(False), "02 c3 00"),
-    (m.get_diag_output(), "01 c4"),
-    (m.set_spi_clock(30), "03 c5 1e 00"),
-    (m.get_spi_clock(), "01 c6"),
-    (m.get_ethernet_ip_address(), "01 c1"),
-    (m.get_firmware_info(), "01 e3"),
-    (m.program_panel(12), "02 c8 0c"),
-    (m.verify_panel(1), "02 c9 01"),
+    (m.get_sd_info(), "cd"),
+    (m.set_sd_diag(legacy_seek=True, no_same_index_skip=True), "ce 03"),
+    (m.set_diag_output(False), "c3 00"),
+    (m.get_diag_output(), "c4"),
+    (m.set_spi_clock(30), "c5 1e 00"),
+    (m.get_spi_clock(), "c6"),
+    (m.get_ethernet_ip_address(), "c1"),
+    (m.get_firmware_info(), "e3"),
+    (m.program_panel(12), "c8 0c"),
+    (m.verify_panel(1), "c9 01"),
 ]
 
 
@@ -124,8 +141,9 @@ FRAMES = [
     ("request_", "expected"), FRAMES, ids=lambda x: getattr(x, "opcode", x)
 )
 def test_request_frames(request_: m.Request, expected: str) -> None:
-    assert request_.frame.hex(" ") == expected
-    assert request_.opcode == request_.frame[1]
+    assert request_.command.hex(" ") == expected
+    assert request_.opcode == request_.command[0]
+    assert request_.command[1:] == request_.body
 
 
 def test_trial_params_without_range() -> None:
@@ -138,15 +156,15 @@ def test_trial_params_without_range() -> None:
         duration=2.5,
     )
     # [0C 08 mode pat rate init gain dur]; dur = 250 ticks of 10 ms
-    assert req.frame.hex(" ") == "0c 08 02 04 00 e2 ff 07 00 ec ff fa 00"
+    assert req.command.hex(" ") == "08 02 04 00 e2 ff 07 00 ec ff fa 00"
 
 
 def test_trial_params_with_range() -> None:
     # Parameter 11 is the range plus one: 0 stands for the pattern's own bytes.
     req = m.trial_params(3, 1, brightness_range=0)
-    assert req.frame.hex(" ") == "0d 08 03 01 00 00 00 00 00 00 00 00 00 01"
+    assert req.command.hex(" ") == "08 03 01 00 00 00 00 00 00 00 00 00 01"
     req = m.trial_params(3, 1, brightness_range=6)
-    assert req.frame.hex(" ") == "0d 08 03 01 00 00 00 00 00 00 00 00 00 07"
+    assert req.command.hex(" ") == "08 03 01 00 00 00 00 00 00 00 00 00 07"
 
 
 def test_commands_with_a_range_need_the_range_feature() -> None:
@@ -159,45 +177,83 @@ def test_commands_with_a_range_need_the_range_feature() -> None:
     assert psram == Feature.PSRAM_RANGE | Feature.RANGE
 
 
-def test_set_pattern_filename_is_opcode_first() -> None:
+def test_set_pattern_filename() -> None:
     name = "x" * 63
     req = m.set_pattern_filename(5, name)
-    assert req.frame[:4] == bytes([0x83, 0x05, 0x00, 63])
-    assert req.frame[4:] == name.encode()
+    assert req.command[:4] == bytes([0x83, 0x05, 0x00, 63])
+    assert req.command[4:] == name.encode()
     assert req.opcode is Opcode.SET_PATTERN_FILENAME
 
 
-def test_set_pattern_file_is_bulk_write() -> None:
-    data = bytes(1000)
-    req = m.set_pattern_file(0, data)
-    assert req.exchange is m.Exchange.BULK_WRITE
-    assert req.frame == bytes([0x85, 0, 0]) + (1000).to_bytes(8, "little")
-    assert req.data == data
+def test_bytes_are_bytes_and_nothing_like_them() -> None:
+    """``bytes(5)`` is five zero bytes: a number is never taken for data."""
+    with pytest.raises(TypeError, match="data must be bytes"):
+        m.upload_chunk(0, 5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="body must be bytes"):
+        m.Request(Opcode.ALL_ON, body=5)  # type: ignore[arg-type]
+    assert m.Request(Opcode.ALL_ON, body=bytearray(b"\x03")).body == b"\x03"
 
 
-def test_set_firmware_file_is_bulk_write() -> None:
-    req = m.set_firmware_file(b"\x01\x02\x03")
-    assert req.exchange is m.Exchange.BULK_WRITE
-    assert req.frame == bytes([0xE0]) + (3).to_bytes(8, "little")
+def test_upload_requests() -> None:
+    begin = m.upload_begin(UPLOAD_TARGET_STAGING, 5, 0xFFFFFFFF)
+    assert begin.opcode is Opcode.UPLOAD_BEGIN and begin.timeout == m.SD_TIMEOUT
+    assert m.upload_begin(UPLOAD_TARGET_FIRMWARE, 5, 0).body[:2] == b"\x02\xff"
+    whole = m.upload_chunk(0, bytes(UPLOAD_CHUNK_MAX))
+    assert len(whole.command) == 5 + UPLOAD_CHUNK_MAX <= MAX_COMMAND_LENGTH
+    # A chunk can be sent again well inside the 30 s the controller keeps
+    # an upload open.
+    assert whole.timeout == m.UPLOAD_CHUNK_TIMEOUT < 30
+    assert m.upload_cancel().timeout == m.UPLOAD_CHUNK_TIMEOUT
+    assert m.upload_commit().timeout == m.SD_TIMEOUT
+    for request in (begin, whole, m.upload_commit(), m.upload_cancel()):
+        assert request.requires == Feature.FRAMED_LINK
+    # The data is kept as it was when the request was made.
+    data = bytearray(b"ab")
+    chunk = m.upload_chunk(7, data)
+    data += b"cd"
+    assert chunk.body == (7).to_bytes(4, "little") + b"ab"
+    for bad in (
+        lambda: m.upload_begin(-1, 1, 0),
+        lambda: m.upload_begin(0x10000, 1, 0),
+        lambda: m.upload_begin(MANIFEST_BIN_INDEX, 1, 0),  # a manifest: no target
+        lambda: m.upload_begin(0xFF03, 1, 0),
+        lambda: m.upload_begin(0, 0, 0),  # an upload of nothing
+        lambda: m.upload_begin(0, 1 << 32, 0),
+        lambda: m.upload_begin(0, 1, 1 << 32),
+        lambda: m.upload_chunk(0, b""),
+        lambda: m.upload_chunk(0, bytes(UPLOAD_CHUNK_MAX + 1)),
+        lambda: m.upload_chunk(-1, b"a"),
+        lambda: m.upload_chunk(1 << 32, b"a"),
+    ):
+        with pytest.raises(ValueError):
+            bad()
 
 
-@pytest.mark.parametrize("req", [m.get_pattern_file(1), m.get_sd_archive()])
-def test_bulk_reads(req: m.Request) -> None:
-    assert req.exchange is m.Exchange.BULK_READ
+def test_link_counters() -> None:
+    assert m.get_link_counters().requires == Feature.FRAMED_LINK
+    payload = bytes([1]) + struct.pack("<6I", 10, 1, 2, 3, 400, 9)
+    counters = m.decode_link_counters(payload)
+    assert counters == m.LinkCounters(1, 10, 1, 2, 3, 400, 9)
+    assert counters.raw == payload
+    # A later version of the record may be longer.
+    longer = m.decode_link_counters(bytes([2]) + payload[1:] + bytes(4))
+    assert longer.version == 2 and longer.replies_sent == 9
+    with pytest.raises(ProtocolError):
+        m.decode_link_counters(payload[:-1])
 
 
 def test_stream_frame() -> None:
     payload = bytes(stream_frame_size(20, GrayLevel.GS16))
     req = m.stream_frame(payload)
     assert req.opcode is Opcode.STREAM_FRAME
-    assert req.frame[:3] == bytes([0x32]) + len(payload).to_bytes(2, "little")
+    assert req.command == bytes([0x32]) + payload  # no length of its own
 
 
-def test_ao_lut_largest_fits_binary_framing() -> None:
+def test_ao_lut_largest_fits_a_plain_command() -> None:
     req = m.set_ao_lut([5000] * 21, AoLutMode.TIME_BASED, step_hz=1000)
-    # firmware requires claimed_len == 6 + 2 * count
-    assert req.frame[0] == 6 + 2 * 21
-    assert req.frame[1:7] == bytes([0xA2, 1, 0xE8, 0x03, 21, 0])
+    # the firmware requires 6 + 2 * count bytes of opcode and arguments
+    assert len(req.command) == 6 + 2 * 21 <= MAX_PLAIN_LENGTH
+    assert req.command[:6] == bytes([0xA2, 1, 0xE8, 0x03, 21, 0])
 
 
 def test_slow_commands_have_long_timeouts() -> None:
@@ -265,7 +321,6 @@ BAD_ARGS = [
     (lambda: m.set_pattern_filename(1, "x" * 64), ValueError),
     (lambda: m.set_pattern_filename(1, "café.pat"), ValueError),
     (lambda: m.set_pattern_filename(1, "a/b.pat"), ValueError),
-    (lambda: m.set_pattern_file(1, b""), ValueError),
     (lambda: m.set_ao_voltage(5001), ValueError),
     (lambda: m.set_ao_lut([]), ValueError),
     (lambda: m.set_ao_lut([0] * 22), ValueError),
@@ -312,17 +367,18 @@ def test_invalid_arguments(make: object, exc: type[Exception]) -> None:
 
 
 def test_check_passes_ok_response() -> None:
-    resp = Response(0, 0x30, b"Display has been stopped")
+    resp = Response(0, 0x30, b"Display has been stopped", 1)
     assert m.check(resp) is resp
 
 
 def test_check_raises_command_error() -> None:
-    resp = Response(10, 0x84, b"Stop display first")
+    resp = Response(10, 0x87, b"Stop display before writing to SD", 1)
     with pytest.raises(CommandError) as excinfo:
         m.check(resp)
     err = excinfo.value
-    assert (err.opcode, err.status, err.message) == (0x84, 10, "Stop display first")
-    assert "0x84" in str(err) and "Stop display first" in str(err)
+    text = "Stop display before writing to SD"
+    assert (err.opcode, err.status, err.message) == (0x87, 10, text)
+    assert "0x87" in str(err) and text in str(err)
 
 
 # -- decoders ---------------------------------------------------------------
@@ -332,7 +388,6 @@ def test_decode_scalars() -> None:
     assert m.decode_u16(b"\x2c\x01") == 300
     assert m.decode_u32(b"\x01\x00\x00\x01") == 0x01000001
     assert m.decode_u8(b"\x03") == 3
-    assert m.decode_bulk_size((2**33 + 5).to_bytes(8, "little")) == 2**33 + 5
 
 
 def test_short_payload_raises_protocol_error() -> None:
@@ -451,12 +506,12 @@ def test_decode_analog_in_signed() -> None:
 
 
 def test_analog_in_config_requests() -> None:
-    assert m.set_analog_in_config(True, False).frame == bytes([4, 0x90, 1, 0, 0])
-    assert m.set_analog_in_config(True, True, 500).frame == bytes(
-        [4, 0x90, 3, 0xF4, 0x01]
+    assert m.set_analog_in_config(True, False).command == bytes([0x90, 1, 0, 0])
+    assert m.set_analog_in_config(True, True, 500).command == bytes(
+        [0x90, 3, 0xF4, 0x01]
     )
-    assert m.set_analog_in_config(False, False).frame == bytes([4, 0x90, 0, 0, 0])
-    assert m.get_analog_in_config().frame == bytes([1, 0x91])
+    assert m.set_analog_in_config(False, False).command == bytes([0x90, 0, 0, 0])
+    assert m.get_analog_in_config().command == bytes([0x91])
     for request in (m.set_analog_in_config(False, True, 10), m.get_analog_in_config()):
         assert request.requires is Feature.AI_SAMPLER
     for log_hz in (1, 20, 1000, -10, True, 10.0, 10.5, "10"):
@@ -492,15 +547,14 @@ def test_decode_analog_in_config() -> None:
 
 
 def test_i2c_transfer_request() -> None:
-    # Write a register number, read two bytes: [len B1 addr wlen w... rlen].
+    # Write a register number, read two bytes: [B1 addr wlen w... rlen].
     request = m.i2c_transfer(0x44, b"\xfd", 2)
-    assert request.frame == bytes([5, 0xB1, 0x44, 1, 0xFD, 2])
+    assert request.command == bytes([0xB1, 0x44, 1, 0xFD, 2])
     assert request.requires is Feature.QWIIC
-    assert m.i2c_transfer(0x6A).frame == bytes([4, 0xB1, 0x6A, 0, 0])  # a probe
-    assert m.i2c_transfer(0x6A, read=64).frame == bytes([4, 0xB1, 0x6A, 0, 64])
-    # The longest write: its length byte stays below 0x32, a stream frame's.
-    longest = m.i2c_transfer(0x10, bytes(45))
-    assert longest.frame[0] == 0x31 and len(longest.frame) == 0x32
+    assert m.i2c_transfer(0x6A).command == bytes([0xB1, 0x6A, 0, 0])  # a probe
+    assert m.i2c_transfer(0x6A, read=64).command == bytes([0xB1, 0x6A, 0, 64])
+    longest = m.i2c_transfer(0x10, bytes(I2C_WRITE_MAX))
+    assert len(longest.command) == 4 + I2C_WRITE_MAX <= MAX_PLAIN_LENGTH
     with pytest.raises(ValueError, match="at most 45"):
         m.i2c_transfer(0x10, bytes(46))
     for address in (-1, 128):
@@ -513,10 +567,9 @@ def test_i2c_transfer_request() -> None:
         with pytest.raises(TypeError, match="bytes"):
             m.i2c_transfer(0x6A, wrong, 1)  # type: ignore[arg-type]
     for same in (bytearray(b"\x0f"), memoryview(b"\x0f")):
-        assert m.i2c_transfer(0x6A, same, 1).frame == bytes([5, 0xB1, 0x6A, 1, 0x0F, 1])
+        assert m.i2c_transfer(0x6A, same, 1).command == bytes([0xB1, 0x6A, 1, 0x0F, 1])
     with pytest.raises(ValueError, match="at most 45"):
         m.i2c_transfer(0x10, memoryview(bytes(46)))
-    assert I2C_WRITE_MAX == MAX_BINARY_PARAMS - 3  # address, both counts
     assert request.timeout == m.I2C_TRANSFER_TIMEOUT > m.I2C_SCAN_TIMEOUT
 
 
@@ -628,6 +681,7 @@ def test_feature_bit_numbers() -> None:
         "LARGER_PATTERN": 17,
         "LED_SCAN": 18,
         "PANEL_RAW": 19,
+        "FRAMED_LINK": 20,
     }
     assert {f.name: int(f).bit_length() - 1 for f in Feature} == numbers
     for name, bit in numbers.items():
@@ -724,17 +778,17 @@ def test_a_damaged_text_does_not_read_as_a_clean_one() -> None:
 
 
 def test_new_identity_requests() -> None:
-    assert m.get_active_rows().frame == bytes([0x01, 0xD2])
+    assert m.get_active_rows().command == bytes([0xD2])
     assert m.get_active_rows().requires == m.FirmwareRecord(2)
-    assert m.get_metronome().frame == bytes([0x01, 0x95])
+    assert m.get_metronome().command == bytes([0x95])
     assert m.get_metronome().requires is Feature.MODES
-    assert m.get_power_input().frame == bytes([0x01, 0x9B])
+    assert m.get_power_input().command == bytes([0x9B])
     assert m.get_power_input().requires is Feature.POWER_INPUT
 
 
 def test_set_active_rows_request() -> None:
-    assert m.set_active_rows(2).frame == bytes([0x02, 0xD3, 2])
-    assert m.set_active_rows(0).frame == bytes([0x02, 0xD3, 0])  # erase
+    assert m.set_active_rows(2).command == bytes([0xD3, 2])
+    assert m.set_active_rows(0).command == bytes([0xD3, 0])  # erase
     assert m.set_active_rows(2).requires == m.FirmwareRecord(2)
     for rows in (-1, 256):
         with pytest.raises(ValueError, match="rows"):
@@ -745,14 +799,12 @@ def test_set_active_rows_request() -> None:
 
 
 def test_power_delivery_requests() -> None:
-    assert m.start_power_delivery().frame == bytes([0x04, 0x9A, 1, 0x88, 0x13])
-    assert m.start_power_delivery(1500).frame == bytes([0x04, 0x9A, 1, 0xDC, 0x05])
-    assert m.stop_power_delivery().frame == bytes([0x02, 0x9A, 0])
-    assert m.stop_power_delivery(force=True).frame == bytes([0x03, 0x9A, 0, 0xA5])
-    assert m.request_power_source(1, 3000).frame == bytes(
-        [0x05, 0x9A, 2, 1, 0xB8, 0x0B]
-    )
-    assert m.power_hard_reset().frame == bytes([0x03, 0x9A, 3, 0xA5])
+    assert m.start_power_delivery().command == bytes([0x9A, 1, 0x88, 0x13])
+    assert m.start_power_delivery(1500).command == bytes([0x9A, 1, 0xDC, 0x05])
+    assert m.stop_power_delivery().command == bytes([0x9A, 0])
+    assert m.stop_power_delivery(force=True).command == bytes([0x9A, 0, 0xA5])
+    assert m.request_power_source(1, 3000).command == bytes([0x9A, 2, 1, 0xB8, 0x0B])
+    assert m.power_hard_reset().command == bytes([0x9A, 3, 0xA5])
     for request in (
         m.start_power_delivery(),
         m.stop_power_delivery(),
@@ -781,26 +833,22 @@ def test_power_delivery_requests() -> None:
 
 def test_analog_calibration_requests() -> None:
     sample = m.sample_analog_cal(1, AnalogCalPoint.A, -5000)
-    assert sample.frame == bytes([0x05, 0xA6, 1, 0, 0x78, 0xEC])
-    assert m.sample_analog_cal(2, 1, 5000).frame == bytes(
-        [0x05, 0xA6, 2, 1, 0x88, 0x13]
-    )
+    assert sample.command == bytes([0xA6, 1, 0, 0x78, 0xEC])
+    assert m.sample_analog_cal(2, 1, 5000).command == bytes([0xA6, 2, 1, 0x88, 0x13])
     deadband = m.set_analog_deadband(1, 20)
-    assert deadband.frame == bytes([0x05, 0xA6, 1, 2, 20, 0])
+    assert deadband.command == bytes([0xA6, 1, 2, 20, 0])
     # A commit sends its time, and the method only when it is not the default.
     undated = m.commit_analog_cal(1)
-    assert undated.frame == bytes([0x07, 0xA6, 1, 3, 0, 0, 0, 0])
+    assert undated.command == bytes([0xA6, 1, 3, 0, 0, 0, 0])
     driven = m.commit_analog_cal(1, unix_time=1798675200, method=AnalogCalMethod.DRIVEN)
-    assert driven.frame == bytes([0x07, 0xA6, 1, 3]) + struct.pack("<I", 1798675200)
+    assert driven.command == bytes([0xA6, 1, 3]) + struct.pack("<I", 1798675200)
     commanded = m.commit_analog_cal(
         2, unix_time=1798675200, method=AnalogCalMethod.AO_COMMANDED
     )
-    assert commanded.frame == bytes([0x08, 0xA6, 2, 3]) + struct.pack(
-        "<IB", 1798675200, 3
-    )
+    assert commanded.command == bytes([0xA6, 2, 3]) + struct.pack("<IB", 1798675200, 3)
     discard, clear = m.discard_analog_cal(1), m.clear_analog_cal(2)
-    assert discard.frame == bytes([0x03, 0xA6, 1, 4])
-    assert clear.frame == bytes([0x03, 0xA6, 2, 0xFF])
+    assert discard.command == bytes([0xA6, 1, 4])
+    assert clear.command == bytes([0xA6, 2, 0xFF])
     for request in (sample, deadband, undated, driven, discard, clear):
         assert request.requires is Capability.AI_CAL
     # The method byte is read by firmware with the feature bit only.
@@ -1257,40 +1305,40 @@ def test_decode_firmware_info() -> None:
 
 
 def test_panel_fleet_requests() -> None:
-    assert m.panel_inventory_scan().frame == bytes([0x02, 0xD0, 0x00])
-    assert m.panel_inventory_scan(PanelScan.FINGERPRINT).frame == bytes([2, 0xD0, 1])
+    assert m.panel_inventory_scan().command == bytes([0xD0, 0x00])
+    assert m.panel_inventory_scan(PanelScan.FINGERPRINT).command == bytes([0xD0, 1])
     sweep = m.panel_inventory_scan(PanelScan.IDENTITY)
-    assert sweep.frame == bytes([0x02, 0xD0, 0x02])
+    assert sweep.command == bytes([0xD0, 0x02])
     assert sweep.requires == Feature.PANEL_INVENTORY | Feature.PANEL_IDENTITY
     assert m.panel_inventory_scan().requires is Feature.PANEL_INVENTORY
     assert m.panel_inventory_scan().timeout == m.PANEL_SCAN_TIMEOUT
     with pytest.raises(ValueError):
         m.panel_inventory_scan(3)
-    assert m.get_panel_inventory().frame == bytes([0x01, 0xD1])
-    assert m.get_panel_inventory(32).frame == bytes([0x02, 0xD1, 0x20])
-    assert m.get_panel_identity().frame == bytes([0x01, 0xDE])
-    assert m.get_panel_identity(5).frame == bytes([0x02, 0xDE, 0x05])
+    assert m.get_panel_inventory().command == bytes([0xD1])
+    assert m.get_panel_inventory(32).command == bytes([0xD1, 0x20])
+    assert m.get_panel_identity().command == bytes([0xDE])
+    assert m.get_panel_identity(5).command == bytes([0xDE, 0x05])
     with pytest.raises(ValueError):
         m.get_panel_identity(0)
-    assert m.get_panel_reply_stats().frame == bytes([0x01, 0xD4])
-    assert m.set_panel_reply_check().frame == bytes([0x02, 0xD5, 0x01])
-    assert m.set_panel_reply_check(False, clear=True).frame == bytes([2, 0xD5, 2])
+    assert m.get_panel_reply_stats().command == bytes([0xD4])
+    assert m.set_panel_reply_check().command == bytes([0xD5, 0x01])
+    assert m.set_panel_reply_check(False, clear=True).command == bytes([0xD5, 2])
     period = m.set_panel_reply_check(temperature_period=0)
-    assert period.frame == bytes([0x03, 0xD5, 0x01, 0x00])
+    assert period.command == bytes([0xD5, 0x01, 0x00])
     assert period.requires == Feature.PANEL_REPLY_CHECK | Feature.PANEL_TAIL
     assert m.set_panel_reply_check().requires is Feature.PANEL_REPLY_CHECK
-    assert m.get_panel_tail().frame == bytes([0x01, 0xD8])
+    assert m.get_panel_tail().command == bytes([0xD8])
     assert m.get_panel_tail().requires is Feature.PANEL_TAIL
-    assert m.get_panel_diag(7).frame == bytes([0x02, 0xD6, 0x07])
+    assert m.get_panel_diag(7).command == bytes([0xD6, 0x07])
     assert m.get_panel_diag(7).requires is Feature.PANEL_DIAG
     assert m.get_panel_diag(7).timeout == m.PANEL_READ_TIMEOUT
     for wrong in (0, 256):
         with pytest.raises(ValueError):
             m.get_panel_diag(wrong)
     # One panel: the number follows; the same feature bits.
-    assert m.get_panel_reply_stats(7).frame == bytes([0x02, 0xD4, 0x07])
+    assert m.get_panel_reply_stats(7).command == bytes([0xD4, 0x07])
     assert m.get_panel_reply_stats(7).requires is Feature.PANEL_REPLY_CHECK
-    assert m.get_panel_tail(40).frame == bytes([0x02, 0xD8, 40])
+    assert m.get_panel_tail(40).command == bytes([0xD8, 40])
     assert m.get_panel_tail(40).requires is Feature.PANEL_TAIL
     for build in (m.get_panel_reply_stats, m.get_panel_tail):
         with pytest.raises(ValueError):
@@ -1704,14 +1752,15 @@ def test_decode_panel_tail_refuses_what_cannot_be_a_table() -> None:
 
 
 def test_pattern_block_requests() -> None:
-    assert m.get_pattern_block(3, 70000, 100).frame == bytes.fromhex(
-        "08 8c 03 00 70 11 01 00 64"
+    # index u16, offset u32, length u16: a block is up to 4096 bytes.
+    assert m.get_pattern_block(3, 70000, 100).command == bytes.fromhex(
+        "8c 03 00 70 11 01 00 64 00"
     )
-    assert m.get_pattern_block(3, 0).frame == bytes.fromhex(
-        "08 8c 03 00 00 00 00 00 b8"
-    )
+    whole = m.get_pattern_block(3, 0)
+    assert whole.body[-2:] == PATTERN_BLOCK_MAX.to_bytes(2, "little")
+    assert PATTERN_BLOCK_MAX == 4096
     manifest = m.get_pattern_block(MANIFEST_BIN_INDEX, 0, 0)
-    assert manifest.frame == bytes.fromhex("08 8c 00 ff 00 00 00 00 00")
+    assert manifest.command == bytes.fromhex("8c 00 ff 00 00 00 00 00 00")
     assert manifest.requires == Feature.PATTERN_BLOCK_READ
     assert manifest.opcode == Opcode.GET_PATTERN_BLOCK
     for bad in (
@@ -1734,7 +1783,8 @@ def test_decode_pattern_block() -> None:
     assert end.data == b""
     for bad in (
         payload[:11],  # short header
-        payload + b"\x00",  # more than a block holds
+        # more than a block holds
+        struct.pack("<IIHH", 10000, 0, 7, 3) + bytes(PATTERN_BLOCK_MAX + 1),
         struct.pack("<IIHH", 1000, 990, 7, 3) + bytes(11),  # past the end
     ):
         with pytest.raises(ProtocolError):
@@ -1853,9 +1903,9 @@ def test_decode_i2c_scan() -> None:
 
 
 def test_panel_settings_requests() -> None:
-    assert m.get_panel_bank_windows(3).frame == bytes([0x02, 0xDC, 3])
+    assert m.get_panel_bank_windows(3).command == bytes([0xDC, 3])
     assert m.get_panel_bank_windows(3).requires == Feature.PANEL_WINDOWS
-    assert m.get_panel_bank_windows(3, 2).frame == bytes([0x03, 0xDC, 3, 2])
+    assert m.get_panel_bank_windows(3, 2).command == bytes([0xDC, 3, 2])
     # The pages came later than the command: a build must have both.
     for page in (1, 2):
         assert m.get_panel_bank_windows(3, page).requires == (
@@ -1865,38 +1915,38 @@ def test_panel_settings_requests() -> None:
     table = (5000, 6000, 7000, 8000)
     packed = struct.pack("<4H", *table)
     request = m.set_panel_bank_windows(1, 20, 1, table, store=True)
-    assert request.frame == bytes([0x0D, 0xDD, 1, 20, 1, 1]) + packed
+    assert request.command == bytes([0xDD, 1, 20, 1, 1]) + packed
     assert request.timeout == m.PANEL_WRITE_TIMEOUT
     assert request.requires == Feature.PANEL_WINDOWS
     named = m.set_panel_bank_windows(
         1, 20, PanelScanMode.BANK_WINDOWS, table, store=True
     )
-    assert named.frame == request.frame
+    assert named.command == request.command
     with pytest.raises(ValueError, match="mode must be one of ONE_TYPE=0"):
         # Another enumeration's 0 is not a scan mode.
         m.set_panel_bank_windows(1, 20, PanelDisplayMode.ONESHOT, table)
     erase = m.erase_panel_bank_windows(2, 3)
-    assert erase.frame == bytes([0x0D, 0xDD, 2, 3, 2]) + bytes(9)
-    assert m.set_panel_trig_windows(1, 2, table, rising_edge=False).frame == (
-        bytes([0x0C, 0xDF, 1, 2, 0]) + packed
+    assert erase.command == bytes([0xDD, 2, 3, 2]) + bytes(9)
+    assert m.set_panel_trig_windows(1, 2, table, rising_edge=False).command == (
+        bytes([0xDF, 1, 2, 0]) + packed
     )
     edge = m.set_panel_trig_windows(1, 2, table, rising_edge=True)
-    assert edge.frame == bytes([0x0D, 0xDF, 1, 2, 0]) + packed + b"\x01"
+    assert edge.command == bytes([0xDF, 1, 2, 0]) + packed + b"\x01"
     # The command came with the identity pages, the edge with the range.
     assert edge.requires == Feature.PANEL_IDENTITY | Feature.RANGE
     with pytest.raises(TypeError, match="rising_edge"):
         # Every command sets the edge: there is no default to forget.
         m.set_panel_trig_windows(1, 2, table)  # type: ignore[call-arg]
     erase = m.erase_panel_trig_windows(1, 2)
-    assert erase.frame == bytes([0x0C, 0xDF, 1, 2, 2]) + bytes(8)
+    assert erase.command == bytes([0xDF, 1, 2, 2]) + bytes(8)
     day = datetime.date(2000, 1, 2)
-    assert m.set_panel_info(9, 0xFFFF, 0xFFFFFFFF, day).frame == (
-        bytes([0x0C, 0xD9, 9, 9, 1]) + b"\xff\xff" + b"\xff\xff\xff\xff" + b"\x01\x00"
+    assert m.set_panel_info(9, 0xFFFF, 0xFFFFFFFF, day).command == (
+        bytes([0xD9, 9, 9, 1]) + b"\xff\xff" + b"\xff\xff\xff\xff" + b"\x01\x00"
     )
-    assert m.set_panel_info(9, 1, 2).frame[-2:] == b"\x00\x00"  # no date
+    assert m.set_panel_info(9, 1, 2).command[-2:] == b"\x00\x00"  # no date
     stamp = datetime.datetime(2027, 1, 5, 12, 30)
     assert m.set_panel_info(9, 1, 2, stamp) == m.set_panel_info(9, 1, 2, stamp.date())
-    assert m.erase_panel_info(1, 20).frame == bytes([0x0C, 0xD9, 1, 20, 2]) + bytes(8)
+    assert m.erase_panel_info(1, 20).command == bytes([0xD9, 1, 20, 2]) + bytes(8)
 
 
 @pytest.mark.parametrize(
@@ -2028,10 +2078,10 @@ _SAMPLE_ARGUMENTS: dict[str, object] = {
 _SAMPLE_OVERRIDES: dict[str, dict[str, object]] = {
     "trial_params": {"mode": 2},
     "stream_frame": {"payload": b"FR\x00\x00" + bytes(8)},
-    "set_pattern_file": {"data": bytes(64)},
-    "set_firmware_file": {"data": bytes(64)},
     "set_panel_bank_windows": {"mode": 1},
     "get_pattern_block": {"index": 1},
+    "upload_begin": {"target": 0, "size": 64, "crc32": 0},
+    "upload_chunk": {"data": bytes(64)},
     "set_dio34_pwm": {"period_us": 1000},
 }
 
@@ -2117,7 +2167,7 @@ def test_the_pwm_commands_require_both_bits() -> None:
         + bytes([4])
         + int(Feature.DIO34_PWM).to_bytes(4, "little")
     )
-    assert m.lacking(bytes([0x01, int(Opcode.GET_DIO34_PWM)]), only_pwm) == both
+    assert m.lacking(int(Opcode.GET_DIO34_PWM), only_pwm) == both
 
 
 def test_opcode_requires_covers_the_simulated_gates() -> None:
@@ -2129,17 +2179,28 @@ def test_opcode_requires_covers_the_simulated_gates() -> None:
 def test_a_built_request_begins_with_its_own_opcode(name: str) -> None:
     request = _plain(name)
     opcode, body = int(request.opcode), request.body
-    # The envelope, written out here a second time.
-    if opcode == 0x32:
-        frame = bytes([0x32]) + len(body).to_bytes(2, "little") + body
-    elif opcode in (0x83, 0x85, 0xE0):
-        frame = bytes([opcode]) + body
-    else:
-        frame = bytes([len(body) + 1, opcode]) + body
-        assert m._whole_frame_opcode(frame) == opcode
-    assert request.frame == frame
+    assert request.command == bytes([opcode]) + body
+    # One frame carries it, and the frame gives the same two back.
+    reader = FrameReader(max_length=MAX_COMMAND_LENGTH)
+    reader.feed(encode_frame(1, opcode, body))
+    frame = reader.next()
+    assert frame is not None and (frame.opcode, frame.body) == (opcode, body)
     everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
     assert m.lacking(request, everything, _firmware(9, 0xFF)) is None
+
+
+def _reply(ctrl: testing.FakeController, request: m.Request) -> Response | None:
+    """What the simulated controller answers to a request, sent in a frame."""
+    reader = FrameReader()
+    reader.feed(ctrl.feed(encode_frame(1, request.opcode, request.body)))
+    frame = reader.next()
+    return None if frame is None else Response.from_frame(frame)
+
+
+def _payload(ctrl: testing.FakeController, request: m.Request) -> bytes:
+    reply = _reply(ctrl, request)
+    assert reply is not None
+    return m.check(reply).payload
 
 
 def _info(payload: bytes) -> m.ControllerInfo:
@@ -2148,7 +2209,7 @@ def _info(payload: bytes) -> m.ControllerInfo:
 
 def _firmware(version: int, flags: int = 0) -> m.FirmwareVersion:
     ctrl = testing.FakeController()
-    record = m.decode_firmware_version(ctrl.feed(m.get_firmware_version().frame)[3:])
+    record = m.decode_firmware_version(_payload(ctrl, m.get_firmware_version()))
     return dataclasses.replace(record, version=version, flags=FirmwareFlag(flags))
 
 
@@ -2183,16 +2244,17 @@ def test_lacking_checks_a_request_made_by_hand_by_its_opcode() -> None:
         + int(Feature.MODES).to_bytes(4, "little")
     )
     by_hand = m.Request(Opcode.GET_OPERATING_MODE)
-    assert by_hand.requires is None and by_hand.frame == bytes([0x01, 0x1E])
+    assert by_hand.requires is None and by_hand.command == bytes([0x1E])
     assert m.lacking(by_hand, old) is Feature.MODES and m.lacking(by_hand, new) is None
-    assert m.lacking(bytes([0x01, 0x1E]), old) is Feature.MODES
-    assert m.lacking(bytes([0x01, 0x1E]), new) is None
+    assert m.lacking(0x1E, old) is Feature.MODES
+    assert m.lacking(0x1E, new) is None
     # Nothing is required of these, by hand or built.
-    assert m.lacking(bytes([0x01, 0x30]), old) is None
+    assert m.lacking(0x30, old) is None
     assert m.lacking(m.all_on(), old) is None
     # The request's own requirement counts where the opcode's is less.
     assert m.lacking(m.all_on(2), old) is Feature.RANGE
-    assert m.lacking(bytes([0x02, 0xFF, 2]), old) is None  # by hand: the opcode's only
+    by_hand_on = m.Request(Opcode.ALL_ON, body=bytes([2]))
+    assert m.lacking(by_hand_on, old) is None  # by hand: the opcode's only
     scan = m.panel_inventory_scan(PanelScan.IDENTITY)
     inventory_only = _info(
         bytes([1, 0])
@@ -2202,8 +2264,9 @@ def test_lacking_checks_a_request_made_by_hand_by_its_opcode() -> None:
     )
     assert m.lacking(scan, inventory_only) == scan.requires
     assert m.lacking(m.panel_inventory_scan(), inventory_only) is None
-    with pytest.raises(ValueError):
-        m.lacking(bytes([0x03, 0x17]), old)
+    # Bytes are not a request: nothing says where a command in them ends.
+    with pytest.raises((TypeError, ValueError)):
+        m.lacking(bytes([0x17]), old)  # type: ignore[arg-type]
 
 
 def test_lacking_knows_three_commands_that_have_no_function() -> None:
@@ -2214,10 +2277,10 @@ def test_lacking_knows_three_commands_that_have_no_function() -> None:
         + bytes([4])
         + int(Feature.LED_SCAN).to_bytes(4, "little")
     )
-    assert m.lacking(bytes([0x01, 0xDA]), old) is Feature.LED_SCAN
-    assert m.lacking(bytes([0x02, 0xDB, 0]), old) is Feature.LED_SCAN
-    assert m.lacking(bytes([0x01, 0xDA]), scan) is None
-    assert m.lacking(bytes([0x03, 0xD7, 1, 0]), scan) is Feature.PANEL_RAW
+    assert m.lacking(0xDA, old) is Feature.LED_SCAN
+    assert m.lacking(0xDB, old) is Feature.LED_SCAN
+    assert m.lacking(0xDA, scan) is None
+    assert m.lacking(0xD7, scan) is Feature.PANEL_RAW
     by_hand = m.Request(0xDA)  # type: ignore[arg-type]
     assert m.lacking(by_hand, old) is Feature.LED_SCAN
 
@@ -2227,166 +2290,60 @@ def test_lacking_does_not_pass_an_opcode_it_does_not_know(opcode: int) -> None:
     """None would read as "send it": an unknown command ends a display."""
     everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
     with pytest.raises(ValueError, match="not a command this library knows"):
-        m.lacking(bytes([0x01, opcode]), everything)
+        m.lacking(opcode, everything)
     with pytest.raises(ValueError, match="not a command this library knows"):
         m.lacking(m.Request(opcode), everything)  # type: ignore[arg-type]
 
 
 def test_a_request_holds_its_opcode_and_arguments_not_the_envelope() -> None:
-    """The envelope is made from the two, in ``framing.encode_request``."""
+    """The frame is made from the two, in ``frame.encode_frame``."""
     rate = m.Request(Opcode.SET_REFRESH_RATE, body=bytearray([5, 0]))
     assert rate.body == bytes([5, 0]) and isinstance(rate.body, bytes)
-    assert rate.frame == bytes([0x03, 0x16, 5, 0])
+    assert rate.command == bytes([0x16, 5, 0])
     stream = m.Request(Opcode.STREAM_FRAME, body=b"FR\0\0")
-    assert stream.frame == bytes([0x32, 4, 0]) + b"FR\0\0"
+    assert stream.command == bytes([0x32]) + b"FR\0\0"
     rename = m.Request(Opcode.SET_PATTERN_FILENAME, body=bytes([1, 0, 2, 97, 98]))
-    assert rename.frame == bytes([0x83, 1, 0, 2, 97, 98])
+    assert rename.command == bytes([0x83, 1, 0, 2, 97, 98])
     assert m.get_refresh_rate() == m.Request(Opcode.GET_REFRESH_RATE)
 
 
-def test_a_frame_is_not_taken_for_the_arguments() -> None:
-    """The second value of a request used to be the whole frame.
+def test_the_arguments_are_given_by_name() -> None:
+    """A second value without a name could be taken for a whole command.
 
-    Taken as the arguments it would be sent behind a second length and
-    opcode: ``02 c3 00`` (diagnostics off) as ``04 c3 02 c3 00``, which a
-    controller reads as diagnostics on.
+    ``c3 00`` (diagnostics off) given as the arguments would be sent as
+    ``c3 c3 00``, which a controller reads as diagnostics on.
     """
     with pytest.raises(TypeError):
-        m.Request(Opcode.SET_DIAG_OUTPUT, bytes.fromhex("02 c3 00"))  # type: ignore[misc]
+        m.Request(Opcode.SET_DIAG_OUTPUT, bytes.fromhex("c3 00"))  # type: ignore[misc]
     with pytest.raises(TypeError):
         m.Request(Opcode.GET_REFRESH_RATE, b"")  # type: ignore[misc]
 
 
 def test_a_request_keeps_the_bytes_it_was_made_with() -> None:
-    data = bytearray(b"ab")
-    header = bytes([1, 0]) + (2).to_bytes(8, "little")
-    upload = m.Request(
-        Opcode.SET_PATTERN_FILE, body=header, exchange=m.Exchange.BULK_WRITE, data=data
-    )
-    data += b"\x01\xff"  # an all-on, were it sent behind the file
-    assert upload.data == b"ab"
-    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
-    assert m.lacking(upload, everything) is None
+    body = bytearray([0])
+    request = m.Request(Opcode.SET_DIAG_OUTPUT, body=body)
+    body[0] = 1
+    assert request.body == bytes([0]) and request.command == bytes([0xC3, 0])
 
 
 @pytest.mark.parametrize(
     ("opcode", "body"),
     [
-        (Opcode.GET_REFRESH_RATE, bytes(49)),  # more than a length byte counts
-        (Opcode.STREAM_FRAME, b""),
-        (Opcode.STREAM_FRAME, bytes(0x10000)),
-        # Opcode first: a rename whose name is shorter or longer than it says
-        # (the controller would take the next command as the rest of the
-        # name, or read the rest as a command: here an all-on).
-        (Opcode.SET_PATTERN_FILENAME, bytes([1, 0, 3, 97, 98])),
-        (Opcode.SET_PATTERN_FILENAME, bytes([1, 0, 1, 97, 1, 0xFF])),
-        (Opcode.SET_PATTERN_FILENAME, bytes([1, 0, 0])),
-        (Opcode.SET_PATTERN_FILENAME, b""),
-        # A name of 64 characters: the controller drops the rename unanswered.
-        (Opcode.SET_PATTERN_FILENAME, bytes([1, 0, 64]) + b"a" * 64),
-        # The header of an upload that is cut, or too long.
-        (Opcode.SET_FIRMWARE_FILE, bytes([8, 0, 0, 0])),
-        (Opcode.SET_FIRMWARE_FILE, b""),
-        (Opcode.SET_FIRMWARE_FILE, bytes(9)),
-        (Opcode.SET_PATTERN_FILE, bytes(8)),
-        (Opcode.SET_PATTERN_FILE, bytes(11)),
+        # More than the controller takes for a command (it answers status 1).
+        (Opcode.GET_REFRESH_RATE, bytes(MAX_PLAIN_LENGTH)),
+        (Opcode.SET_PATTERN_FILENAME, bytes(MAX_PLAIN_LENGTH)),
+        (Opcode.GET_PATTERN_BLOCK, bytes(MAX_PLAIN_LENGTH)),
+        # More than a frame to the controller can be.
+        (Opcode.STREAM_FRAME, bytes(MAX_COMMAND_LENGTH)),
+        (Opcode.UPLOAD_CHUNK, bytes(MAX_COMMAND_LENGTH)),
     ],
 )
-def test_a_request_no_frame_can_carry_is_not_made(opcode: Opcode, body: bytes) -> None:
-    with pytest.raises(ValueError):
-        m.Request(opcode, body=body)
-
-
-@pytest.mark.parametrize(
-    "request_",
-    [
-        # An upload header that is not followed by the data it names.
-        m.Request(
-            Opcode.SET_PATTERN_FILE,
-            body=bytes([1, 0, 9, 0, 0, 0, 0, 0, 0, 0]),
-            exchange=m.Exchange.BULK_WRITE,
-            data=bytes(8),
-        ),
-        m.Request(
-            Opcode.SET_PATTERN_FILE,
-            body=bytes([1, 0, 8, 0, 0, 0, 0, 0, 0, 0]),
-            data=bytes(8),  # carried as a command: the data would not be sent
-        ),
-        # The request of a download carried as a command, and the other way.
-        m.Request(Opcode.GET_SD_ARCHIVE),
-        m.Request(Opcode.GET_REFRESH_RATE, exchange=m.Exchange.BULK_READ),
-        m.Request(
-            Opcode.SET_PATTERN_FILENAME,
-            body=bytes([1, 0, 1, 97]),
-            exchange=m.Exchange.BULK_READ,
-        ),
-        # An upload of nothing.
-        m.Request(
-            Opcode.SET_FIRMWARE_FILE, body=bytes(8), exchange=m.Exchange.BULK_WRITE
-        ),
-    ],
-)
-def test_lacking_refuses_a_request_that_is_not_carried_as_its_command_is(
-    request_: m.Request,
+def test_a_request_the_controller_would_not_take_is_not_made(
+    opcode: Opcode, body: bytes
 ) -> None:
-    """A program with its own link has no other check of a request by hand."""
-    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
-    with pytest.raises(ValueError):
-        m.lacking(request_, everything, _firmware(9, 0xFF))
-
-
-@pytest.mark.parametrize(
-    "frame",
-    [
-        b"",
-        bytes([0x01]),  # cut
-        # A length of 0: the controller reads the all-on that follows.
-        bytes([0x00, 0x01, 0xFF]),
-        # Two commands: a read, then an all-on.
-        bytes([0x01, 0x17, 0x01, 0xFF]),
-        bytes([0x02, 0x17]),  # too short
-        bytes([0x32, 4, 0, 1, 2, 3]),
-        bytes([0xFF, 0x01, 0xFF]),  # 0xFF first
-    ],
-)
-def test_lacking_refuses_bytes_that_are_not_one_whole_request(frame: bytes) -> None:
-    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
-    with pytest.raises(ValueError):
-        m.lacking(frame, everything, _firmware(9, 0xFF))
-
-
-@pytest.mark.parametrize("opcode", [0x32, 0x85, 0xE0])
-def test_bytes_with_a_length_byte_cannot_carry_these_three(opcode: int) -> None:
-    """The controller answers "unknown command" and shows the error glyph."""
-    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
-    with pytest.raises(ValueError, match="has its own framing"):
-        m.raw_request_opcode(bytes([0x01, opcode]))
-    with pytest.raises(ValueError, match="has its own framing"):
-        m.lacking(bytes([0x01, opcode]), everything)
-
-
-def test_lacking_takes_a_rename_in_both_framings() -> None:
-    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
-    longest = m.set_pattern_filename(1, "a" * 59 + ".pat")  # 63 characters
-    assert longest.frame[3] == 63 and m.lacking(longest, everything) is None
-    behind_a_length = bytes([0x06, 0x83, 1, 0, 2, 97, 98])
-    assert m.lacking(behind_a_length, everything) is None
-    by_hand = m.Request(Opcode.SET_PATTERN_FILENAME, body=behind_a_length[2:])
-    assert m.lacking(by_hand, everything) is None
-    assert by_hand.frame == behind_a_length[1:]  # sent with the opcode first
-
-
-def test_lacking_takes_a_download_as_a_request_only() -> None:
-    """Bytes are what a link with one reply per request carries."""
-    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
-    for request in (m.get_sd_archive(), m.get_pattern_file(1)):
-        assert m.lacking(request, everything) is None
-        with pytest.raises(ValueError, match="file download"):
-            m.lacking(request.frame, everything)
-    rename = m.set_pattern_filename(1, "a.pat")
-    assert m.lacking(rename, everything) is None
-    with pytest.raises(ValueError, match="not a length"):
-        m.lacking(rename.frame, everything)
+    with pytest.raises(ValueError, match="at most"):
+        m.Request(opcode, body=body)
+    m.Request(opcode, body=body[1:])  # one byte less is taken
 
 
 def test_lacking_names_both_kinds_a_short_span_calibration_needs() -> None:
@@ -2438,7 +2395,7 @@ def test_records_keep_their_bytes_and_do_not_compare_them() -> None:
     ctrl = testing.FakeController()
 
     def payload(request: m.Request) -> bytes:
-        return ctrl.feed(request.frame)[3:]
+        return _payload(ctrl, request)
 
     for request, decode in [
         (m.get_controller_info(), m.decode_controller_info),
@@ -2462,8 +2419,7 @@ def test_operating_modes_table_is_what_the_simulated_controller_sets() -> None:
     ctrl = testing.FakeController()
     assert set(m.OPERATING_MODES) == set(OperatingMode)
     for mode, row in m.OPERATING_MODES.items():
-        reply = ctrl.feed(m.set_operating_mode(mode).frame)
-        status = m.decode_operating_mode(reply[3:])
+        status = m.decode_operating_mode(_payload(ctrl, m.set_operating_mode(mode)))
         assert status.mode is mode
         assert row == m.OperatingModeSettings(
             status.panel_display_mode,
@@ -2494,12 +2450,9 @@ def _simulated_replies(ctrl: testing.FakeController) -> dict[str, bytes]:
         parameters = inspect.signature(build).parameters.values()
         if any(p.default is p.empty for p in parameters):
             continue
-        request = build()
-        if request.exchange is not m.Exchange.COMMAND:
-            continue
-        reply = ctrl.feed(request.frame)
-        if len(reply) >= 3 and reply[1] == 0 and reply[0] == len(reply) - 1:
-            replies[name] = bytes(reply[3:])
+        reply = _reply(ctrl, build())
+        if reply is not None and reply.ok:
+            replies[name] = reply.payload
     return replies
 
 

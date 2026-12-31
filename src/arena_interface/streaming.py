@@ -200,9 +200,10 @@ class Telemetry:
     def _read_raw(self) -> tuple[TelemetryBlock, float]:
         """Read one block, acknowledging everything already fetched."""
         with self._dev._lock:
-            # What a timeout left to do is not part of the exchange that
-            # is timed here: the records are dated by its midpoint.
-            self._dev._recover()
+            # Reading the rows after a change in doubt is not part of the
+            # exchange that is timed here: the records are dated by its
+            # midpoint.
+            self._dev._settle_rows()
             t0 = time.time()
             block = self.read_block(self._fetched_seq)
             return block, (t0 + time.time()) / 2

@@ -12,6 +12,9 @@ __all__ = [
     "PANEL_SIZE",
     "RANGE_MAX",
     "PATTERN_BLOCK_MAX",
+    "UPLOAD_CHUNK_MAX",
+    "UPLOAD_TARGET_STAGING",
+    "UPLOAD_TARGET_FIRMWARE",
     "MANIFEST_BIN_INDEX",
     "MANIFEST_TXT_INDEX",
     "AnalogCalMethod",
@@ -47,7 +50,13 @@ PANEL_SIZE = 20
 #: step halves it (range 6 is 1/64). It replaced the duty byte (1-255).
 RANGE_MAX = 6
 #: Most bytes of a file in one GET_PATTERN_BLOCK reply.
-PATTERN_BLOCK_MAX = 184
+PATTERN_BLOCK_MAX = 4096
+#: Most bytes of a file in one UPLOAD_CHUNK command.
+UPLOAD_CHUNK_MAX = 4096
+#: Upload target: a staging file, which SET_PATTERN_FILENAME then names.
+UPLOAD_TARGET_STAGING = 0
+#: Upload target: the panel firmware image.
+UPLOAD_TARGET_FIRMWARE = 0xFF02
 #: Index of the card's ``MANIFEST.bin`` for GET_PATTERN_BLOCK.
 MANIFEST_BIN_INDEX = 0xFF00
 #: Index of the card's ``MANIFEST.txt`` for GET_PATTERN_BLOCK.
@@ -58,14 +67,13 @@ FRAME_PREFIX_SIZE = 4
 DURATION_TICK_S = 0.010
 #: Largest pattern name (excluding the terminating NUL the firmware adds).
 MAX_PATTERN_NAME = 63
-#: Most entries a single SET_AO_LUT command can carry (binary framing limit).
+#: Most entries a single SET_AO_LUT command carries.
 MAX_AO_LUT_ENTRIES = 21
 #: Highest analog-output level in millivolts.
 MAX_AO_MV = 5000
 #: Log rates of the analog inputs that SET_ANALOG_IN_CONFIG takes, in Hz.
 ANALOG_LOG_RATES_HZ = (0, 10, 50, 100, 250, 500)
-#: Most bytes one I2C_TRANSFER writes. The command's first byte is 4 plus
-#: this count, and a first byte of 0x32 starts a stream frame.
+#: Most bytes one I2C_TRANSFER writes.
 I2C_WRITE_MAX = 45
 #: Most bytes one I2C_TRANSFER reads.
 I2C_READ_MAX = 64
@@ -116,12 +124,15 @@ class Opcode(IntEnum):
     GET_FILE_COUNT = 0x80
     GET_PATTERN_FILENAME = 0x82
     SET_PATTERN_FILENAME = 0x83
-    GET_PATTERN_FILE = 0x84
-    SET_PATTERN_FILE = 0x85
+    # 0x84, 0x85, 0x8A and 0xE0 (raw file transfers) are retired with the
+    # command frame: the numbers are not used again.
     DELETE_PATTERN_FILE = 0x86
+    UPLOAD_BEGIN = 0x87
     GET_PATTERN_INFO = 0x88
+    UPLOAD_CHUNK = 0x89
+    UPLOAD_COMMIT = 0x8B
     GET_PATTERN_BLOCK = 0x8C
-    GET_SD_ARCHIVE = 0x8A
+    UPLOAD_CANCEL = 0x8D
     PURGE_MEMORY = 0x8F
     SET_ANALOG_IN_CONFIG = 0x90
     GET_ANALOG_IN_CONFIG = 0x91
@@ -132,6 +143,7 @@ class Opcode(IntEnum):
     GET_ANALOG_SAMPLES = 0x97
     SET_POWER_INPUT = 0x9A
     GET_POWER_INPUT = 0x9B
+    GET_LINK_COUNTERS = 0x9C
     SET_AO_VOLTAGE = 0xA0
     GET_AO_VOLTAGE = 0xA1
     SET_AO_LUT = 0xA2
@@ -176,7 +188,6 @@ class Opcode(IntEnum):
     SET_PANEL_BANK_WINDOWS = 0xDD
     GET_PANEL_IDENTITY = 0xDE
     SET_PANEL_TRIG_WINDOWS = 0xDF
-    SET_FIRMWARE_FILE = 0xE0
     GET_FIRMWARE_INFO = 0xE3
     ALL_ON = 0xFF
 
@@ -201,6 +212,10 @@ class ErrorCode(IntEnum):
     SD_FORMAT_ERROR = 11
     OLD_PATTERN = 12
     """A pattern file stores a duty (a byte above 6), not a brightness range."""
+    NO_UPLOAD = 13
+    """No upload is open (a chunk or a commit without a begin, or after its end)."""
+    LIST_CHANGED = 14
+    """The pattern list changed since the upload began."""
 
 
 class ArenaState(IntEnum):
@@ -524,6 +539,10 @@ class Feature(IntFlag):
     """LED_SCAN (0xDB) and GET_LED_SCAN (0xDA)."""
     PANEL_RAW = 1 << 19
     """PANEL_RAW (0xD7)."""
+    FRAMED_LINK = 1 << 20
+    """The command frame (wire format version 1): every command and reply in a
+    frame with a request number and a check sum; files in frames (UPLOAD_BEGIN
+    0x87 and the commands with it, 4096-byte block reads); GET_LINK_COUNTERS (0x9C)."""
 
 
 class FirmwareFlag(IntFlag):

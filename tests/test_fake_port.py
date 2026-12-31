@@ -3,23 +3,34 @@
 from __future__ import annotations
 
 import datetime
-import io
+import json
 import logging
 import struct
 import time
-import zipfile
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from arena_interface import DeviceDisconnected, DeviceTimeout, ProtocolError
 from arena_interface import messages as m
 from arena_interface._crc import crc16_ccitt_false, crc32
-from arena_interface.framing import Response
+from arena_interface.frame import (
+    MAX_PLAIN_LENGTH,
+    UNASKED,
+    UNASKED_TEXT,
+    Frame,
+    FrameReader,
+    Response,
+    encode_frame,
+)
 from arena_interface.protocol import (
     MANIFEST_BIN_INDEX,
     MANIFEST_TXT_INDEX,
+    PATTERN_BLOCK_MAX,
+    UPLOAD_CHUNK_MAX,
+    UPLOAD_TARGET_FIRMWARE,
     AnalogCalMethod,
     AnalogCalPoint,
     AoMode,
@@ -67,18 +78,49 @@ def link(ctrl: FakeController) -> Iterator[Transport]:
 
 
 def send(link: Transport, req: m.Request) -> Response:
-    if req.exchange is m.Exchange.BULK_WRITE:
-        return link.request_bulk_write(req.frame, req.data, expect=req.opcode)
-    return link.request(req.frame, expect=req.opcode, timeout=req.timeout)
+    return link.request(req.opcode, req.body, timeout=req.timeout)
 
 
 def ok(link: Transport, req: m.Request) -> bytes:
     return m.check(send(link, req)).payload
 
 
-def raw(link: Transport, frame: bytes) -> Response:
-    """Send bytes the library's builders would not make (frame[1] is the opcode)."""
-    return link.request(frame, expect=frame[1])
+def raw(link: Transport, command: bytes) -> Response:
+    """Send what the builders would not make: the opcode, then the arguments."""
+    return link.request(command[0], command[1:])
+
+
+def upload(link: Transport, target: int, data: bytes, chunk: int = 4096) -> Response:
+    """Begin, chunks, commit: the commit's reply, or the first that is not OK."""
+    reply = send(link, m.upload_begin(target, len(data), crc32(data)))
+    for at in range(0, len(data), chunk):
+        if not reply.ok:
+            break
+        reply = send(link, m.upload_chunk(at, data[at : at + chunk]))
+    return send(link, m.upload_commit()) if reply.ok else reply
+
+
+def download(link: Transport, index: int) -> bytes:
+    """A file of the card, read in blocks."""
+    data = bytearray()
+    while True:
+        block = m.decode_pattern_block(ok(link, m.get_pattern_block(index, len(data))))
+        assert (block.index, block.offset) == (index, len(data))
+        data += block.data
+        if len(data) == block.file_size:
+            return bytes(data)
+        assert block.data, "a block without bytes before the end of the file"
+
+
+def frames(data: bytes) -> list[Frame]:
+    """The frames in bytes the controller sent; nothing else may be there."""
+    reader = FrameReader()
+    reader.feed(data)
+    found = []
+    while (frame := reader.next(final=True)) is not None:
+        found.append(frame)
+    assert reader.discarded == 0
+    return found
 
 
 # -- identity ---------------------------------------------------------------
@@ -125,7 +167,7 @@ def test_refresh_rate_of_a_build_without_the_send_clock() -> None:
         assert m.decode_u16(ok(t, m.get_refresh_rate())) == 300
         ok(t, m.set_pattern_id(2))
         assert m.decode_u16(ok(t, m.get_refresh_rate())) == 1000
-        assert raw(t, b"\x03\x16\x00\x00").status == 0
+        assert raw(t, b"\x16\x00\x00").status == 0
         ok(t, m.set_refresh_rate(777))
         assert m.decode_u16(ok(t, m.get_refresh_rate())) == 777
 
@@ -142,7 +184,7 @@ def test_unknown_opcode_glyph_then_all_off(
     link: Transport, ctrl: FakeController
 ) -> None:
     ok(link, m.all_on())
-    reply = link.request(bytes([0x01, 0x71]), expect=0x71)  # reserved opcode
+    reply = raw(link, bytes([0x71]))  # reserved opcode
     assert (reply.status, reply.text) == (1, "Unknown command")
     assert ctrl.state is ArenaState.ERROR_DISPLAY
     time.sleep(0.8)
@@ -240,11 +282,11 @@ def test_all_on_refuses_a_range_above_six(
     link: Transport, ctrl: FakeController
 ) -> None:
     ok(link, m.all_on(1))
-    reply = link.request(b"\x02\xff\x07", expect=0xFF)
+    reply = raw(link, b"\xff\x07")
     assert (reply.status, reply.text) == (1, RANGE_REFUSED)
     # Nothing is sent: the display and the range stay, and no glyph shows.
     assert (ctrl.state, ctrl.all_on_range) == (ArenaState.ALL_ON, 1)
-    reply = link.request(b"\x03\xff\x01\x01", expect=0xFF)
+    reply = raw(link, b"\xff\x01\x01")
     assert (reply.status, reply.text) == (1, "Expected [01 FF] or [02 FF range]")
     assert ctrl.state is ArenaState.ALL_ON
 
@@ -263,8 +305,8 @@ def test_trial_range(link: Transport, ctrl: FakeController) -> None:
 def test_trial_range_parameter_above_seven(
     link: Transport, ctrl: FakeController
 ) -> None:
-    frame = bytes([0x0D, 0x08, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8])
-    reply = link.request(frame, expect=0x08)
+    frame = bytes([0x08, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8])
+    reply = raw(link, frame)
     assert reply.status == 1
     assert reply.text == "TRIAL_PARAMS: range must be 0 (stored) or 1-7 (range 0-6)"
     assert ctrl.state is ArenaState.ERROR_DISPLAY
@@ -329,7 +371,7 @@ def test_firmware_without_the_range_reads_a_duty() -> None:
         frame = bytearray(stream_frame_size(20, GrayLevel.GS2))
         frame[-1] = 200
         ok(link, m.stream_frame(bytes(frame)))
-        assert link.request(b"\x03\x3a\x04\x00", expect=0x3A).ok
+        assert raw(link, b"\x3a\x04\x00").ok
 
 
 def test_retired_psram_play_is_an_unknown_command(
@@ -338,7 +380,7 @@ def test_retired_psram_play_is_an_unknown_command(
     # 0x3B: the firmware no longer has it; an old host that sends it gets the
     # unknown-command glyph, which ends the display.
     ok(link, m.all_on())
-    reply = link.request(bytes([0x07, 0x3B, 0, 0, 5, 0, 30, 0]), expect=0x3B)
+    reply = raw(link, bytes([0x3B, 0, 0, 5, 0, 30, 0]))
     assert (reply.status, reply.text) == (1, "Unknown command")
     assert ctrl.last_error is ErrorCode.UNKNOWN_CMD
     assert ctrl.state is ArenaState.ERROR_DISPLAY
@@ -352,10 +394,10 @@ def test_panel_memory_frame_takes_a_range(
     ok(link, m.display_psram_index(4, 6))
     assert ctrl.state is ArenaState.PSRAM_PLAY
     ok(link, m.all_off())
-    reply = link.request(b"\x03\x3a\x04\x00", expect=0x3A)  # the retired form
+    reply = raw(link, b"\x3a\x04\x00")  # the retired form
     assert reply.text == "DISPLAY_PSRAM needs index(2) range(1)"
     assert ctrl.last_error is ErrorCode.BAD_PAYLOAD_LEN
-    reply = link.request(b"\x04\x3a\x04\x00\x07", expect=0x3A)
+    reply = raw(link, b"\x3a\x04\x00\x07")
     assert reply.text == RANGE_REFUSED
     assert ctrl.last_error is ErrorCode.BAD_PARAM
 
@@ -404,7 +446,7 @@ def test_refresh_rate_the_send_clock_cannot_make_is_refused(
     link: Transport, ctrl: FakeController, hz: int, text: str
 ) -> None:
     ok(link, m.all_on())
-    reply = raw(link, bytes([3, Opcode.SET_REFRESH_RATE, hz & 0xFF, hz >> 8]))
+    reply = raw(link, bytes([Opcode.SET_REFRESH_RATE, hz & 0xFF, hz >> 8]))
     assert reply.status == 1 and text in reply.text
     # Refused before anything changes: the display runs on, at the old rate.
     assert ctrl.state is ArenaState.ALL_ON and ctrl.last_error is None
@@ -464,7 +506,7 @@ def test_operating_mode_only_while_stopped(
     ok(link, m.set_operating_mode(1))
 
 
-@pytest.mark.parametrize("frame", [b"\x02\x1d\x02", b"\x01\x1d", b"\x03\x1d\x00\x00"])
+@pytest.mark.parametrize("frame", [b"\x1d\x02", b"\x1d", b"\x1d\x00\x00"])
 def test_operating_mode_bad_request(
     link: Transport, ctrl: FakeController, frame: bytes
 ) -> None:
@@ -488,11 +530,11 @@ def test_refresh_rate_makes_the_mode_custom(link: Transport) -> None:
 
 def test_low_level_panel_display_mode_makes_the_mode_custom(link: Transport) -> None:
     # The library does not offer 0x1B, but the controller still has it.
-    assert raw(link, b"\x02\x1b\x01").status == 0
+    assert raw(link, b"\x1b\x01").status == 0
     mode = _mode(link)
     assert mode.mode is None
     assert mode.panel_display_mode is PanelDisplayMode.PERSIST
-    assert raw(link, b"\x01\x1c").payload == b"\x01"
+    assert raw(link, b"\x1c").payload == b"\x01"
 
 
 def test_two_photon_mode_goes_dark_on_an_error(
@@ -522,7 +564,7 @@ def test_standard_mode_shows_the_error_glyph(
 def test_operating_mode_needs_the_feature_bit() -> None:
     ctrl = FakeController(features=Feature.RANGE)
     with Transport(FakePort(ctrl)) as t:
-        for frame in (b"\x01\x1e", b"\x02\x1d\x00"):
+        for frame in (b"\x1e", b"\x1d\x00"):
             reply = raw(t, frame)
             assert reply.status == 1
         assert ctrl.last_error is ErrorCode.UNKNOWN_CMD  # the glyph: never send it
@@ -650,22 +692,17 @@ def test_list_and_info(link: Transport) -> None:
 
 def test_download_requires_all_off(link: Transport) -> None:
     ok(link, m.all_on())
-    req = m.get_pattern_file(1)
-    header, data = link.request_bulk_read(req.frame, expect=req.opcode)
-    assert header.status == ErrorCode.DISPLAY_ACTIVE
-    assert data == b""
+    assert send(link, m.get_pattern_block(1, 0)).status == ErrorCode.DISPLAY_ACTIVE
 
 
 def test_upload_rename_download_delete(link: Transport, ctrl: FakeController) -> None:
     pattern = make_test_pattern(2, 10, 3)
-    ok(link, m.set_pattern_file(0, pattern))  # to pattern.temp
+    stored = upload(link, 0, pattern)  # to the staging file
+    assert m.decode_u32(m.check(stored).payload) == crc32(pattern)
     new_idx = m.decode_u16(ok(link, m.set_pattern_filename(0, "aaa.pat")))
     assert new_idx == 1  # sorts before demo_*
     assert ctrl.pattern_names == ["aaa.pat", "demo_gs16.pat", "demo_gs2.pat"]
-    req = m.get_pattern_file(1)
-    header, data = link.request_bulk_read(req.frame, expect=req.opcode)
-    assert m.decode_bulk_size(header.payload) == len(pattern)
-    assert data == pattern
+    assert download(link, 1) == pattern
     ok(link, m.delete_pattern_file(1))
     assert (
         m.decode_pattern_filename(ok(link, m.get_pattern_filename(1)))
@@ -674,17 +711,147 @@ def test_upload_rename_download_delete(link: Transport, ctrl: FakeController) ->
 
 
 def test_rename_conflict_gets_prefix(link: Transport, ctrl: FakeController) -> None:
-    ok(link, m.set_pattern_file(0, make_test_pattern()))
+    m.check(upload(link, 0, make_test_pattern()))
     ok(link, m.set_pattern_filename(0, "demo_gs2.pat"))
     assert "X001_demo_gs2.pat" in ctrl.pattern_names
 
 
-def test_upload_while_displaying_is_drained_and_refused(link: Transport) -> None:
+def test_upload_while_displaying_is_refused(
+    link: Transport, ctrl: FakeController
+) -> None:
     ok(link, m.all_on())
-    reply = send(link, m.set_pattern_file(1, bytes(5000)))
-    assert reply.status == ErrorCode.DISPLAY_ACTIVE
-    # The link is still in sync afterwards.
-    assert send(link, m.get_file_count()).ok
+    assert upload(link, 1, bytes(5000)).status == ErrorCode.DISPLAY_ACTIVE
+    for request in (m.upload_chunk(0, bytes(4)), m.upload_commit()):
+        # The display is asked about first, then whether an upload is open.
+        assert send(link, request).status == ErrorCode.DISPLAY_ACTIVE
+    # A display that starts during an upload: the chunk is refused, the
+    # upload stays open, and the chunk is taken after a Stop.
+    ok(link, m.stop_display())
+    assert send(link, m.upload_commit()).status == ErrorCode.NO_UPLOAD  # none began
+    data = make_test_pattern(2, 10, 1)
+    before = ctrl.files["demo_gs16.pat"]
+    ok(link, m.upload_begin(1, len(data), crc32(data)))
+    ok(link, m.all_on())
+    assert send(link, m.upload_chunk(0, data)).status == ErrorCode.DISPLAY_ACTIVE
+    assert send(link, m.upload_commit()).status == ErrorCode.DISPLAY_ACTIVE
+    ok(link, m.stop_display())
+    assert m.decode_u32(ok(link, m.upload_chunk(0, data))) == len(data)
+    assert ctrl.files["demo_gs16.pat"] == before  # the target changes at the commit
+    assert m.decode_u32(ok(link, m.upload_commit())) == crc32(data)
+    assert ctrl.files["demo_gs16.pat"] == data
+
+
+def test_upload_begin(link: Transport, ctrl: FakeController) -> None:
+    assert m.decode_u16(ok(link, m.upload_begin(0, 5, 0))) == UPLOAD_CHUNK_MAX
+    # A begin that is refused for its length or for a display leaves the
+    # open upload as it is; every other begin ends it.
+    assert raw(link, bytes([0x87, 0, 0, 5, 0, 0, 0])).status == 1  # no CRC-32
+    ok(link, m.all_on())
+    assert send(link, m.upload_begin(0, 5, 0)).status == ErrorCode.DISPLAY_ACTIVE
+    ok(link, m.stop_display())
+    assert m.decode_u32(ok(link, m.upload_chunk(0, b"hello"))) == 5
+    empty = raw(link, bytes([0x87, 0, 0]) + bytes(8))
+    assert (empty.status, empty.text) == (1, "Empty upload not supported")
+    assert (
+        send(link, m.upload_begin(3, 5, 0)).text == "Index out of range"
+    )  # two patterns
+    ctrl.sd_card = False
+    assert send(link, m.upload_begin(0, 5, 0)).status == ErrorCode.SD_NOT_PRESENT
+
+
+def test_upload_chunks_come_in_order(link: Transport, ctrl: FakeController) -> None:
+    data = bytes(range(256)) * 40  # 10240 bytes: three chunks
+    ok(link, m.upload_begin(0, len(data), crc32(data)))
+    assert m.decode_u32(ok(link, m.upload_chunk(0, data[:4096]))) == 4096
+    # Not the next place: status 2, and the offset the controller is at.
+    ahead = send(link, m.upload_chunk(8192, data[8192:]))
+    assert (ahead.status, m.decode_u32(ahead.payload)) == (2, 4096)
+    assert m.decode_u32(ok(link, m.upload_chunk(4096, data[4096:8192]))) == 8192
+    # The last chunk again (its reply was lost): taken, and not written twice.
+    assert m.decode_u32(ok(link, m.upload_chunk(4096, data[4096:8192]))) == 8192
+    # An earlier one is not the last one.
+    again = send(link, m.upload_chunk(0, data[:4096]))
+    assert (again.status, m.decode_u32(again.payload)) == (2, 8192)
+    # Every other command works between chunks.
+    assert m.decode_u16(ok(link, m.get_file_count())) == 2
+    # More bytes than the upload began with, a chunk without bytes, one too large.
+    assert send(link, m.upload_chunk(8192, bytes(4096))).status == 1
+    assert raw(link, bytes([0x89]) + (8192).to_bytes(4, "little")).status == 1
+    assert (
+        raw(link, bytes([0x89]) + (8192).to_bytes(4, "little") + bytes(4097)).status
+        == 1
+    )
+    assert m.decode_u32(ok(link, m.upload_chunk(8192, data[8192:]))) == len(data)
+    assert m.decode_u32(ok(link, m.upload_commit())) == crc32(data)
+    assert ctrl.pattern_temp == data
+    assert (
+        send(link, m.upload_commit()).status == ErrorCode.NO_UPLOAD
+    )  # as after a lost reply
+
+
+def test_upload_commit_checks_the_bytes(link: Transport, ctrl: FakeController) -> None:
+    data = make_test_pattern(2, 10, 1)
+    before = dict(ctrl.files)
+    ok(link, m.upload_begin(1, len(data), crc32(data) ^ 1))
+    ok(link, m.upload_chunk(0, data))
+    assert send(link, m.upload_commit()).status == 7  # the CRC-32 does not match
+    ok(link, m.upload_begin(1, len(data), crc32(data)))
+    ok(link, m.upload_chunk(0, data[:-1]))
+    assert send(link, m.upload_commit()).status == 7  # a byte is missing
+    assert send(link, m.upload_chunk(0, data)).status == ErrorCode.NO_UPLOAD
+    assert ctrl.files == before and ctrl.pattern_temp is None
+
+
+def test_upload_to_a_pattern_whose_list_changed(
+    link: Transport, ctrl: FakeController
+) -> None:
+    data = make_test_pattern(2, 10, 1)
+    ok(link, m.upload_begin(1, len(data), crc32(data)))
+    ok(link, m.upload_chunk(0, data))
+    ok(link, m.delete_pattern_file(2))  # the ids may name other files now
+    assert send(link, m.upload_commit()).status == ErrorCode.LIST_CHANGED
+    assert ctrl.files["demo_gs16.pat"] != data
+
+
+def test_upload_ends_by_itself(link: Transport, ctrl: FakeController) -> None:
+    wait = _own_clock(ctrl)
+    ok(link, m.upload_begin(0, 8, crc32(bytes(8))))
+    wait(29.0)
+    ok(link, m.upload_chunk(0, bytes(4)))
+    wait(29.0)  # counted from the last chunk
+    ok(link, m.upload_chunk(4, bytes(4)))
+    wait(31.0)
+    assert send(link, m.upload_commit()).status == ErrorCode.NO_UPLOAD
+    # A cancel, a new begin and a restart end it too; a cancel is always fine.
+    ok(link, m.upload_begin(0, 8, 0))
+    ok(link, m.upload_cancel())
+    ok(link, m.upload_cancel())
+    assert send(link, m.upload_chunk(0, bytes(4))).status == ErrorCode.NO_UPLOAD
+    ok(link, m.upload_begin(0, 8, 0))
+    ok(link, m.upload_chunk(0, bytes(4)))
+    ok(link, m.upload_begin(0, 8, 0))
+    mid = send(link, m.upload_chunk(4, bytes(4)))
+    assert (mid.status, m.decode_u32(mid.payload)) == (2, 0)
+    ctrl.power_cycle()
+    with Transport(FakePort(ctrl)) as again:
+        assert send(again, m.upload_chunk(0, bytes(4))).status == ErrorCode.NO_UPLOAD
+
+
+def test_upload_needs_the_command_frame_feature() -> None:
+    old = FakeController(features=Feature.RANGE)
+    with Transport(FakePort(old)) as t:
+        assert raw(t, bytes([0x8D])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(t, bytes([0x9C])).status == ErrorCode.UNKNOWN_CMD
+
+
+@pytest.mark.parametrize("opcode", [0x84, 0x85, 0x8A, 0xE0])
+def test_the_raw_transfers_are_retired(
+    link: Transport, ctrl: FakeController, opcode: int
+) -> None:
+    reply = raw(link, bytes([opcode, 1, 0]))
+    assert (reply.status, reply.text) == (1, "Unknown command")
+    assert ctrl.last_error is ErrorCode.UNKNOWN_CMD
+    assert opcode not in {int(op) for op in Opcode}
 
 
 def test_delete_errors(link: Transport) -> None:
@@ -701,11 +868,7 @@ def test_no_sd_card() -> None:
         assert send(t, m.purge_memory()).status == ErrorCode.SD_NOT_PRESENT
 
 
-def test_purge_and_archive(link: Transport, ctrl: FakeController) -> None:
-    req = m.get_sd_archive()
-    header, data = link.request_bulk_read(req.frame, expect=req.opcode)
-    names = zipfile.ZipFile(io.BytesIO(data)).namelist()
-    assert names == ["patterns/demo_gs16.pat", "patterns/demo_gs2.pat"]
+def test_purge(link: Transport, ctrl: FakeController) -> None:
     ok(link, m.purge_memory())
     assert ctrl.pattern_names == []
 
@@ -844,14 +1007,14 @@ def test_set_active_rows() -> None:
         kept = m.decode_panel_inventory(ok(link, m.get_panel_inventory()))
         assert kept.flags & PanelInventoryFlag.PRESENCE_VALID
         # Refused: more rows than the build has, a wrong length, a display.
-        refused = raw(link, bytes([0x02, 0xD3, 5]))
+        refused = raw(link, bytes([0xD3, 5]))
         assert (refused.status, refused.payload) == (
             1,
             b"rows out of range for this build",
         )
-        assert raw(link, bytes([0x01, 0xD3])).status == 1
+        assert raw(link, bytes([0xD3])).status == 1
         ok(link, m.all_on())
-        assert raw(link, m.set_active_rows(4).frame).status == ErrorCode.DISPLAY_ACTIVE
+        assert send(link, m.set_active_rows(4)).status == ErrorCode.DISPLAY_ACTIVE
         ok(link, m.all_off())
         assert m.decode_active_rows(ok(link, m.get_active_rows())).rows == 2
         # 0 erases the setting: every row of the build.
@@ -869,7 +1032,7 @@ def test_set_active_rows() -> None:
 def test_set_active_rows_needs_the_newer_version_record() -> None:
     ctrl = FakeController(firmware_record=1)
     with Transport(FakePort(ctrl)) as link:
-        assert raw(link, bytes([0x02, 0xD3, 2])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([0xD3, 2])).status == ErrorCode.UNKNOWN_CMD
 
 
 def test_set_power_input() -> None:
@@ -882,8 +1045,8 @@ def test_set_power_input() -> None:
             return reply.payload
 
         # A session runs after a start: no new start, no stop without force.
-        assert b"PD session" in refused(m.start_power_delivery().frame)
-        assert b"add A5 to force" in refused(m.stop_power_delivery().frame)
+        assert b"PD session" in refused(m.start_power_delivery().command)
+        assert b"add A5 to force" in refused(m.stop_power_delivery().command)
 
         def status() -> m.PowerInputStatus:
             return m.decode_power_input(ok(link, m.get_power_input()))
@@ -894,7 +1057,7 @@ def test_set_power_input() -> None:
         power = m.decode_power_input(ok(link, m.request_power_source(1, 1505)))
         assert power.pd_state is PdState.REQUESTED and not power.contract
         assert (power.contract_mv, power.contract_ma) == (5000, 3000)
-        assert refused(m.request_power_source(1, 500).frame) == (
+        assert refused(m.request_power_source(1, 500).command) == (
             b"negotiation in progress"
         )
         power = status()
@@ -903,13 +1066,13 @@ def test_set_power_input() -> None:
         ok(link, m.request_power_source(1, 5000))
         power = status()
         assert power.contract_ma == 3000 and power.requested_position == 1
-        assert refused(m.request_power_source(2, 3000).frame) == (
+        assert refused(m.request_power_source(2, 3000).command) == (
             b"object is not a fixed supply of 4.75 to 5.25 V"
         )
         assert (
-            refused(m.request_power_source(5, 3000).frame) == b"no such source object"
+            refused(m.request_power_source(5, 3000).command) == b"no such source object"
         )
-        assert refused(bytes([0x05, 0x9A, 2, 1, 50, 0])) == (
+        assert refused(bytes([0x9A, 2, 1, 50, 0])) == (
             b"current must be 100 to 5000 mA"
         )
         # Forced off: the source's default power, no contract.
@@ -917,13 +1080,13 @@ def test_set_power_input() -> None:
         assert not off.pd_on and not off.contract
         assert off.pd_state is PdState.DEFAULT_POWER
         assert off.contract_mv == 0 and off.power_good
-        assert refused(m.request_power_source(1, 500).frame) == b"PD is off"
-        assert refused(m.power_hard_reset().frame) == b"PD is off"
+        assert refused(m.request_power_source(1, 500).command) == b"PD is off"
+        assert refused(m.power_hard_reset().command) == b"PD is off"
         ok(link, m.stop_power_delivery())  # off already: nothing to refuse
         on = m.decode_power_input(ok(link, m.start_power_delivery(2000)))
         assert on.pd_on and not on.contract
         assert on.pd_state is PdState.WAITING_FOR_SOURCE and not on.sources
-        assert refused(m.request_power_source(1, 500).frame) == (
+        assert refused(m.request_power_source(1, 500).command) == (
             b"negotiation in progress"
         )
         on = status()
@@ -935,11 +1098,11 @@ def test_set_power_input() -> None:
         assert again.contract and again.contract_ma == 2000
         # Wrong requests: no action, an unknown one, a missing confirmation.
         for frame in (
-            bytes([0x01, 0x9A]),
-            bytes([0x02, 0x9A, 4]),
-            bytes([0x03, 0x9A, 0, 0x00]),
-            bytes([0x02, 0x9A, 3]),
-            bytes([0x03, 0x9A, 1, 0]),
+            bytes([0x9A]),
+            bytes([0x9A, 4]),
+            bytes([0x9A, 0, 0x00]),
+            bytes([0x9A, 3]),
+            bytes([0x9A, 1, 0]),
         ):
             assert refused(frame).startswith(b"Expected [02 9A 00]")
         assert status().contract
@@ -948,7 +1111,7 @@ def test_set_power_input() -> None:
         ctrl.pd_source = "silent"
         ok(link, m.start_power_delivery())
         assert status().pd_state is PdState.NO_ANSWER
-        assert refused(m.request_power_source(1, 500).frame) == (
+        assert refused(m.request_power_source(1, 500).command) == (
             b"no Source_Capabilities received yet"
         )
 
@@ -958,14 +1121,14 @@ def test_set_power_input_on_a_board_without_one() -> None:
         features=Feature.RANGE | Feature.MODES | Feature.LARGER_PATTERN
     )
     with Transport(FakePort(plain)) as link:
-        reply = raw(link, bytes([0x02, 0x9A, 0]))
+        reply = raw(link, bytes([0x9A, 0]))
         assert (reply.status, reply.payload) == (
             1,
             b"No power-input hardware on this variant",
         )
     older = FakeController(features=Feature.RANGE | Feature.MODES)
     with Transport(FakePort(older)) as link:
-        assert raw(link, bytes([0x02, 0x9A, 0])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([0x9A, 0])).status == ErrorCode.UNKNOWN_CMD
 
 
 def test_metronome_counts_frames(link: Transport, ctrl: FakeController) -> None:
@@ -995,16 +1158,16 @@ def test_power_input() -> None:
         assert [s.millivolts for s in power.sources] == [5000, 9000, 15000, 20000]
         assert power.requested_source is power.sources[0]
         assert m.decode_metronome(ok(link, m.get_metronome())).supply_sampled
-        assert raw(link, bytes([0x02, 0x9B, 0x01])).status == 1
+        assert raw(link, bytes([0x9B, 0x01])).status == 1
 
 
 @pytest.mark.parametrize(
     ("frame", "kwargs"),
     [
-        (bytes([0x01, 0xD2]), {"firmware_record": 1}),
-        (bytes([0x01, 0xD2]), {"capabilities": Capability.G6_MODE}),
-        (bytes([0x01, 0x95]), {"features": Feature.RANGE}),
-        (bytes([0x01, 0x9B]), {"features": Feature.RANGE | Feature.MODES}),
+        (bytes([0xD2]), {"firmware_record": 1}),
+        (bytes([0xD2]), {"capabilities": Capability.G6_MODE}),
+        (bytes([0x95]), {"features": Feature.RANGE}),
+        (bytes([0x9B]), {"features": Feature.RANGE | Feature.MODES}),
     ],
 )
 def test_commands_a_build_lacks_show_the_glyph(
@@ -1025,7 +1188,7 @@ def test_power_input_on_a_board_without_one_is_refused_in_the_reply() -> None:
     )
     with Transport(FakePort(ctrl)) as link:
         ok(link, m.all_on())
-        reply = raw(link, bytes([0x01, 0x9B]))
+        reply = raw(link, bytes([0x9B]))
         assert reply.status == 1
         assert reply.text == "No power-input hardware on this variant"
         assert ctrl.state is ArenaState.ALL_ON
@@ -1069,6 +1232,18 @@ def test_telemetry_drain_and_ack(link: Transport) -> None:
     assert all(r.seq > (ack or 0) for r in block.records)
 
 
+def test_an_upload_chunk_writes_no_command_record(link: Transport) -> None:
+    """As the firmware: the begin and the commit are logged, the chunks not."""
+    data = make_test_pattern(2, 10, 30)
+    assert len(data) > 4096
+    assert upload(link, 0, data).ok
+    block = decode_telemetry_block(ok(link, m.get_telemetry_block()))
+    assert not block.more
+    cmds = [r.opcode for r in block.records if isinstance(r, CommandRecord)]
+    assert Opcode.UPLOAD_CHUNK not in cmds
+    assert cmds[-2:] == [Opcode.UPLOAD_BEGIN, Opcode.UPLOAD_COMMIT]
+
+
 def test_telemetry_block_respects_budget(link: Transport) -> None:
     for _ in range(20):
         ok(link, m.get_refresh_rate())
@@ -1094,7 +1269,8 @@ def test_diag_output_lines_on_debug_build(caplog: pytest.LogCaptureFixture) -> N
 
 def test_firmware_upload_and_isp(link: Transport) -> None:
     image = bytes(range(256)) * 10 + b"G6PANEL\0" + b"v9".ljust(16, b"\0") + bytes(8)
-    assert m.decode_u32(ok(link, m.set_firmware_file(image))) == crc32(image)
+    stored = m.check(upload(link, UPLOAD_TARGET_FIRMWARE, image, chunk=1000))
+    assert m.decode_u32(stored.payload) == crc32(image)
     info = m.decode_firmware_info(ok(link, m.get_firmware_info()))
     assert (info.magic, info.version) == ("G6PANEL", "v9")
     assert ok(link, m.program_panel(3))
@@ -1142,31 +1318,36 @@ def test_system_reset_drops_link_and_resets_state(ctrl: FakeController) -> None:
 def test_muted_controller_times_out(link: Transport, ctrl: FakeController) -> None:
     ctrl.muted = True
     with pytest.raises(DeviceTimeout):
-        link.request(m.all_off().frame, expect=0x00, timeout=0.05)
+        link.request(Opcode.ALL_OFF, timeout=0.05)
 
 
 def test_response_delay(link: Transport, ctrl: FakeController) -> None:
     ctrl.response_delay = 0.1
     with pytest.raises(DeviceTimeout):
-        link.request(m.all_off().frame, expect=0x00, timeout=0.03)
+        link.request(Opcode.ALL_OFF, timeout=0.03)
     ctrl.response_delay = 0.02
     assert send(link, m.get_file_count()).ok
 
 
 def test_injected_noise_is_skipped(link: Transport, ctrl: FakeController) -> None:
-    ctrl.inject(bytes([0xC8]))  # an impossible length byte
+    ctrl.inject(bytes([0xC8]))  # no frame starts with this byte
     assert send(link, m.get_file_count()).ok
+    assert link.discarded == 1
 
 
-def test_garbage_from_host_resyncs(link: Transport, ctrl: FakeController) -> None:
-    with pytest.raises(DeviceTimeout):
-        link.request(bytes([0x55, 0x01, 0x02]), expect=0x55, timeout=0.05)
+def test_bytes_that_are_no_frame_are_dropped(
+    link: Transport, ctrl: FakeController
+) -> None:
+    assert ctrl.feed(bytes([0x55, 0x01, 0x02])) == b""
     assert send(link, m.get_file_count()).ok
+    assert m.decode_link_counters(ok(link, m.get_link_counters())).bytes_dropped == 3
 
 
 def test_received_log(link: Transport, ctrl: FakeController) -> None:
     send(link, m.all_off())
-    assert ctrl.received[-1] == bytes([0x01, 0x00])
+    assert ctrl.received[-1] == bytes([0x00]) == m.all_off().command
+    send(link, m.set_refresh_rate(400))
+    assert ctrl.received[-1] == bytes([0x16, 0x90, 0x01])
 
 
 def test_make_test_pattern_layout() -> None:
@@ -1226,7 +1407,7 @@ def test_fingerprints_compare_with_the_stored_panel_image(
 ) -> None:
     app = bytes(range(256)) * 8
     image = _panel_image(app)
-    ok(link, m.set_firmware_file(image))
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, image))
     info = m.decode_firmware_info(ok(link, m.get_firmware_info()))
     before = inventory(link)
     ok(link, m.program_panel(3))
@@ -1247,7 +1428,7 @@ def test_fingerprints_compare_with_the_stored_panel_image(
 
 
 def test_an_image_without_a_valid_footer_is_no_reference(link: Transport) -> None:
-    ok(link, m.set_firmware_file(bytes(range(256)) * 8))
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, bytes(range(256)) * 8))
     inv = m.decode_panel_inventory(
         ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
     )
@@ -1287,7 +1468,7 @@ def test_an_identity_sweep_takes_a_while(link: Transport, ctrl: FakeController) 
 
 
 def test_programming_a_panel_voids_its_identity_record(link: Transport) -> None:
-    ok(link, m.set_firmware_file(_panel_image(bytes(100))))
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, _panel_image(bytes(100))))
     ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
     ok(link, m.program_panel(3))
     stale = m.decode_panel_identity(ok(link, m.get_panel_identity(3)))
@@ -1295,36 +1476,128 @@ def test_programming_a_panel_voids_its_identity_record(link: Transport) -> None:
     assert m.decode_panel_identity(ok(link, m.get_panel_identity(4))).read
 
 
-def test_a_command_that_stays_incomplete_is_dropped(ctrl: FakeController) -> None:
-    """As the controller: 250 ms after its last byte, and without a reply."""
-    whole = m.get_controller_info().frame
-    cut_off = m.set_refresh_rate(400).frame[:-1]
+VECTORS = json.loads(
+    (Path(__file__).parent / "data" / "command_frame_vectors.json").read_text()
+)
+
+
+@pytest.mark.parametrize("sequence", VECTORS["sequences"], ids=lambda s: s["name"][:60])
+def test_the_parser_runs_the_sequences_of_the_wire_format(sequence: dict) -> None:
+    """What the host writes and when; which commands run, and the last one by when.
+
+    A look at the input every millisecond, as the firmware session's model
+    of the parser has it. The rule that one late pass of the main loop
+    counts 20 ms at most has nothing to act on here.
+    """
+    ctrl = FakeController()
+    start = time.monotonic()
+    now = [start]
+    ctrl._clock = lambda: now[0]
+    writes = [(at, bytes.fromhex(data)) for at, data in sequence["writes"]]
+    ran: list[tuple[int, int, str]] = []
+    last_at = None
+    for ms in range(writes[-1][0] + 600):
+        now[0] = start + ms / 1000
+        out = b"".join(ctrl.feed(data) for at, data in writes if at == ms)
+        out += ctrl.feed(b"")
+        for reply in frames(out):
+            ran.append((reply.request, reply.opcode, ctrl.received[len(ran)][1:].hex()))
+            last_at = ms
+    assert ran == [tuple(entry) for entry in sequence["expect"]]
+    assert last_at is not None and last_at <= sequence["last_by_ms"]
+
+
+def test_a_frame_that_stays_incomplete_is_given_up(ctrl: FakeController) -> None:
+    """250 ms after its marker was read, without a reply, and counted."""
+    whole = encode_frame(7, Opcode.GET_CONTROLLER_INFO)
+    payload = bytes(stream_frame_size(20, GrayLevel.GS2))
+    cut_off = encode_frame(6, Opcode.STREAM_FRAME, payload)[:500]
     wait = _own_clock(ctrl)
     assert ctrl.feed(cut_off) == b""
+    wait(0.1)
+    # A whole command behind it waits: its bytes could be the frame's rest.
+    assert ctrl.feed(whole) == b""
+    wait(0.1)
+    assert ctrl.feed(b"") == b""
+    wait(0.1)
+    (reply,) = frames(ctrl.feed(b""))
+    assert (reply.request, reply.opcode) == (7, Opcode.GET_CONTROLLER_INFO)
+    assert ctrl.received == [bytes([Opcode.GET_CONTROLLER_INFO])]
+    counters = m.decode_link_counters(ctrl._link_counters(b"").payload)
+    assert (counters.given_up, counters.frames_run, counters.replies_sent) == (1, 1, 1)
+    assert counters.bytes_dropped == len(cut_off)
+    # Two starts that are given up in one look count as one.
+    two = FakeController()
+    wait = _own_clock(two)
+    assert two.feed(cut_off[:20] + cut_off[:20]) == b""
     wait(0.3)
-    assert ctrl.feed(whole)[2] == Opcode.GET_CONTROLLER_INFO  # a new command
-    assert ctrl.received[-1] == whole
-    # In time, the next bytes are taken for the rest of it.
-    hasty = FakeController()
-    wait = _own_clock(hasty)
-    assert hasty.feed(cut_off) == b""
-    wait(0.25)
-    assert hasty.feed(whole[:1])[2] == Opcode.SET_REFRESH_RATE
-    assert hasty.received[-1] == cut_off + whole[:1]
-    # Each byte starts the time anew: bytes that trickle in keep it alive.
+    assert two.feed(b"") == b""
+    counters = m.decode_link_counters(two._link_counters(b"").payload)
+    assert (counters.given_up, counters.bytes_dropped) == (1, 40)
+    # A frame that comes in pieces is whole as long as each start has its time.
     slow = FakeController()
     wait = _own_clock(slow)
-    for byte in cut_off:
+    for byte in whole[:-1]:
         assert slow.feed(bytes([byte])) == b""
-        wait(0.2)
-    assert slow.feed(whole[:1])[2] == Opcode.SET_REFRESH_RATE
-    # A stream frame that was cut off goes the same way.
-    frame = m.stream_frame(bytes(stream_frame_size(20, GrayLevel.GS2))).frame
-    cut = FakeController()
-    wait = _own_clock(cut)
-    assert cut.feed(frame[:-5]) == b""
-    wait(0.3)
-    assert cut.feed(whole)[2] == Opcode.GET_CONTROLLER_INFO
+        wait(0.03)
+    assert frames(slow.feed(whole[-1:]))[0].opcode == Opcode.GET_CONTROLLER_INFO
+
+
+def test_a_damaged_frame_is_not_run(ctrl: FakeController) -> None:
+    damaged = bytearray(encode_frame(5, Opcode.ALL_ON, bytes([3])))
+    damaged[5] ^= 0x01  # the range
+    assert ctrl.feed(bytes(damaged)) == b""
+    assert ctrl.state is ArenaState.ALL_OFF and ctrl.received == []
+    (reply,) = frames(ctrl.feed(encode_frame(6, Opcode.GET_LINK_COUNTERS)))
+    counters = m.decode_link_counters(reply.body[1:])
+    assert (counters.bad_checksums, counters.frames_run) == (1, 1)
+    assert counters.bytes_dropped == len(damaged)
+
+
+def test_a_command_with_request_number_0_is_not_run(ctrl: FakeController) -> None:
+    assert ctrl.feed(encode_frame(UNASKED, Opcode.ALL_ON)) == b""
+    assert ctrl.state is ArenaState.ALL_OFF and ctrl.received == []
+    counters = m.decode_link_counters(ctrl._link_counters(b"").payload)
+    assert (counters.refused, counters.frames_run, counters.replies_sent) == (1, 0, 0)
+
+
+def test_a_plain_command_that_is_too_long_is_refused(
+    link: Transport, ctrl: FakeController
+) -> None:
+    longest = raw(link, bytes([Opcode.ALL_ON]) + bytes(MAX_PLAIN_LENGTH - 1))
+    assert longest.text != "Command too long"  # run, and refused by its own check
+    refused = raw(link, bytes([Opcode.ALL_ON]) + bytes(MAX_PLAIN_LENGTH))
+    assert (refused.status, refused.text) == (1, "Command too long")
+    assert ctrl.state is ArenaState.ALL_OFF and ctrl.last_error is None
+    counters = m.decode_link_counters(ok(link, m.get_link_counters()))
+    assert counters.refused == 1
+    assert counters.version == 1 and len(counters.raw) == 25
+
+
+def test_replies_carry_the_request_number_and_the_opcode(ctrl: FakeController) -> None:
+    out = ctrl.feed(
+        encode_frame(200, Opcode.GET_REFRESH_RATE) + encode_frame(201, 0x71)
+    )
+    first, second = frames(out)
+    assert (first.request, first.opcode, first.body[0]) == (
+        200,
+        Opcode.GET_REFRESH_RATE,
+        0,
+    )
+    assert (second.request, second.opcode, second.body[0]) == (201, 0x71, 1)
+    # The same number twice runs twice.
+    assert len(frames(ctrl.feed(encode_frame(201, 0x17) * 2))) == 2
+
+
+def test_debug_text_comes_in_frames_sent_unasked(ctrl: FakeController) -> None:
+    ctrl.firmware_flags |= FirmwareFlag.DEBUG_BUILD
+    ctrl.feed(encode_frame(1, Opcode.SET_DIAG_OUTPUT, bytes([1])))
+    text, reply = frames(ctrl.feed(encode_frame(2, Opcode.GET_FILE_COUNT)))
+    assert (text.request, text.opcode) == (UNASKED, UNASKED_TEXT)
+    assert (
+        text.body.decode().endswith("[cmd] reply status=0") and b"\n" not in text.body
+    )
+    assert (reply.request, reply.opcode) == (2, Opcode.GET_FILE_COUNT)
 
 
 def _own_clock(ctrl: FakeController) -> Callable[[float], None]:
@@ -1338,41 +1611,9 @@ def _own_clock(ctrl: FakeController) -> Callable[[float], None]:
     return wait
 
 
-def test_input_is_ignored_for_a_moment_after_a_drop(ctrl: FakeController) -> None:
-    """The rest of a broken command must not be read as commands."""
-    whole = m.get_controller_info().frame
-    wait = _own_clock(ctrl)
-    assert ctrl.feed(b"\xf0") == b""  # no command starts with this byte
-    wait(0.015)
-    assert ctrl.feed(whole) == b""  # ignored: too soon after it
-    wait(0.015)
-    assert ctrl.feed(whole) == b""  # and each byte starts the quiet time anew
-    assert ctrl.received == []
-    wait(0.025)
-    assert ctrl.feed(whole)[2] == Opcode.GET_CONTROLLER_INFO
-    # The same after a command that stayed incomplete: dropped at 250 ms,
-    # so input 10 ms after that is still ignored.
-    late = FakeController()
-    wait = _own_clock(late)
-    late.feed(m.set_refresh_rate(400).frame[:-1])
-    wait(0.26)
-    assert late.feed(whole) == b""
-    wait(0.025)
-    assert late.feed(whole)[2] == Opcode.GET_CONTROLLER_INFO
-
-
-def test_an_upload_is_not_dropped_as_a_command_is(ctrl: FakeController) -> None:
-    """The bytes of a file are not held by the command parser."""
-    data = make_test_pattern(2, 10, 1)
-    wait = _own_clock(ctrl)
-    assert ctrl.feed(m.set_pattern_file(0, data).frame + data[:-4]) == b""
-    wait(0.3)
-    assert ctrl.feed(data[-4:])[2] == Opcode.SET_PATTERN_FILE  # the file is whole
-
-
 def test_programming_a_panel_restarts_it(link: Transport) -> None:
     """The panel starts its new firmware: what was not stored is gone."""
-    ok(link, m.set_firmware_file(_panel_image(bytes(100))))
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, _panel_image(bytes(100))))
     ok(link, m.set_panel_bank_windows(3, 4, 0, _OTHER))
     stored = m.set_panel_trig_windows(3, 4, _OTHER, rising_edge=True, store=True)
     ok(link, stored)
@@ -1405,7 +1646,7 @@ def test_panel_scan_is_refused_during_a_display(
     assert reply.text == "Stop display before rescanning panels"
     assert ctrl.state is ArenaState.ALL_ON  # refused in the reply: no glyph
     assert inventory(link).complete  # reading is always allowed
-    assert raw(link, bytes([0x02, 0xD0, 0x03])).status == 1
+    assert raw(link, bytes([0xD0, 0x03])).status == 1
 
 
 def test_identity_sweep(link: Transport, ctrl: FakeController) -> None:
@@ -1429,16 +1670,16 @@ def test_identity_sweep(link: Transport, ctrl: FakeController) -> None:
     # A panel that did not answer the scan is not asked.
     missing = m.decode_panel_identity(ok(link, m.get_panel_identity(8)))
     assert not missing.asked and not missing.read
-    assert raw(link, bytes([0x02, 0xDE, 21])).status == 1
-    assert raw(link, bytes([0x03, 0xD1, 0, 0])).status == 1
+    assert raw(link, bytes([0xDE, 21])).status == 1
+    assert raw(link, bytes([0xD1, 0, 0])).status == 1
 
 
 def test_identity_sweep_needs_its_feature() -> None:
     ctrl = FakeController(features=Feature.PANEL_INVENTORY | Feature.RANGE)
     with Transport(FakePort(ctrl)) as link:
-        assert raw(link, bytes([0x02, 0xD0, 0x02])).status == 1  # an action it lacks
+        assert raw(link, bytes([0xD0, 0x02])).status == 1  # an action it lacks
         assert ctrl.state is ArenaState.ALL_OFF
-        assert raw(link, bytes([0x01, 0xDE])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([0xDE])).status == ErrorCode.UNKNOWN_CMD
         assert ctrl.state is ArenaState.ERROR_DISPLAY
 
 
@@ -1478,7 +1719,7 @@ def test_reply_check_counts_frames(link: Transport, ctrl: FakeController) -> Non
     )
     assert cleared.check_on and cleared.checked < off.checked
     assert ctrl.state is ArenaState.ALL_ON  # allowed while the display runs
-    assert raw(link, bytes([0x02, 0xD5, 0x04])).status == 1
+    assert raw(link, bytes([0xD5, 0x04])).status == 1
 
 
 def test_panel_tail(link: Transport, ctrl: FakeController) -> None:
@@ -1501,20 +1742,20 @@ def test_panel_diagnostics(link: Transport, ctrl: FakeController) -> None:
     assert diag.panel_status == 0 and diag.temperature_c == 30.0
     assert diag.messages == 0 and diag.scan_faults == 0
     # A place with no panel: the reason, and the bytes that were read.
-    silent = raw(link, m.get_panel_diag(2).frame)
+    silent = send(link, m.get_panel_diag(2))
     assert silent.status == 1
     assert silent.payload == b"no valid reply:" + b"00" * 24
     # Refused before any panel is asked: a wrong request, a panel outside the
     # active rows, a display that runs.
     asked = list(ctrl.panel_queries)
     assert asked == [1, 2]
-    assert raw(link, bytes([0x01, 0xD6])).status == 1
-    assert raw(link, bytes([0x03, 0xD6, 1, 0])).status == 1
+    assert raw(link, bytes([0xD6])).status == 1
+    assert raw(link, bytes([0xD6, 1, 0])).status == 1
     for number in (0, 21):
-        refused = raw(link, bytes([0x02, 0xD6, number]))
+        refused = raw(link, bytes([0xD6, number]))
         assert (refused.status, refused.payload) == (1, b"Panel number out of range")
     ok(link, m.all_on())
-    busy = raw(link, m.get_panel_diag(1).frame)
+    busy = send(link, m.get_panel_diag(1))
     assert busy.status == ErrorCode.DISPLAY_ACTIVE
     time.sleep(0.03)
     ok(link, m.all_off())
@@ -1528,7 +1769,7 @@ def test_panel_diagnostics(link: Transport, ctrl: FakeController) -> None:
     # A panel pulled since the scan does not answer, whatever the inventory
     # still says of it; one put back answers again.
     ctrl.absent_panels = {2, 3}
-    assert raw(link, m.get_panel_diag(3).frame).payload.startswith(b"no valid reply")
+    assert send(link, m.get_panel_diag(3)).payload.startswith(b"no valid reply")
     ctrl.absent_panels = set()
     assert m.decode_panel_diag(ok(link, m.get_panel_diag(2))).panel_status == 0
 
@@ -1538,7 +1779,7 @@ def test_panel_diagnostics_wait_for_a_sweep() -> None:
     ctrl.sweep_reads = 2
     with Transport(FakePort(ctrl)) as link:
         ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
-        refused = raw(link, m.get_panel_diag(1).frame)
+        refused = send(link, m.get_panel_diag(1))
         assert refused.status == 1 and b"sweep in progress" in refused.payload
         assert ctrl.panel_queries == []
         while not m.decode_panel_inventory(ok(link, m.get_panel_inventory())).settled:
@@ -1553,7 +1794,7 @@ def test_panel_diagnostics_wait_for_an_identity_sweep() -> None:
         ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
         # The inventory is settled; the identity sweep still runs.
         assert m.decode_panel_inventory(ok(link, m.get_panel_inventory())).settled
-        refused = raw(link, m.get_panel_diag(1).frame)
+        refused = send(link, m.get_panel_diag(1))
         assert refused.status == 1 and b"sweep in progress" in refused.payload
         assert ctrl.panel_queries == []
         while m.decode_panel_identity_summary(ok(link, m.get_panel_identity())).running:
@@ -1564,7 +1805,7 @@ def test_panel_diagnostics_wait_for_an_identity_sweep() -> None:
 def test_panel_diagnostics_need_the_feature() -> None:
     ctrl = FakeController(features=Feature.RANGE | Feature.PANEL_INVENTORY)
     with Transport(FakePort(ctrl)) as link:
-        assert raw(link, bytes([0x02, 0xD6, 1])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([0xD6, 1])).status == ErrorCode.UNKNOWN_CMD
         assert ctrl.panel_queries == []
 
 
@@ -1610,9 +1851,9 @@ def test_one_panel_of_the_reply_check_and_the_tail(
     assert not on.reply_known
     # Refused: a panel the build does not have, and a request that is too long.
     for opcode in (0xD4, 0xD8):
-        assert raw(link, bytes([0x02, opcode, 0])).status == 1
-        assert raw(link, bytes([0x02, opcode, 21])).status == 1
-        assert raw(link, bytes([0x03, opcode, 1, 0])).status == 1
+        assert raw(link, bytes([opcode, 0])).status == 1
+        assert raw(link, bytes([opcode, 21])).status == 1
+        assert raw(link, bytes([opcode, 1, 0])).status == 1
 
 
 def test_a_build_set_to_fewer_rows_reports_every_panel_of_the_build() -> None:
@@ -1628,17 +1869,17 @@ def test_a_build_set_to_fewer_rows_reports_every_panel_of_the_build() -> None:
         idle = m.decode_panel_reply_counts(ok(link, m.get_panel_reply_stats(40)))
         assert not idle.addressed and idle.match == 0
         assert not m.decode_panel_tail_record(ok(link, m.get_panel_tail(21))).addressed
-        assert raw(link, bytes([0x02, 0xD4, 41])).status == 1
+        assert raw(link, bytes([0xD4, 41])).status == 1
         # The identity record of a panel in a row that is not driven: refused.
-        assert raw(link, bytes([0x02, 0xDE, 20])).ok
-        assert raw(link, bytes([0x02, 0xDE, 21])).status == 1
+        assert raw(link, bytes([0xDE, 20])).ok
+        assert raw(link, bytes([0xDE, 21])).status == 1
 
 
 @pytest.mark.parametrize("opcode", [0xD0, 0xD1, 0xD4, 0xD5, 0xD8, 0xDE])
 def test_panel_commands_are_unknown_to_older_firmware(opcode: int) -> None:
     ctrl = FakeController(features=Feature.RANGE | Feature.MODES)
     with Transport(FakePort(ctrl)) as link:
-        assert raw(link, bytes([0x02, opcode, 0x00])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([opcode, 0x00])).status == ErrorCode.UNKNOWN_CMD
         assert ctrl.state is ArenaState.ERROR_DISPLAY
 
 
@@ -1668,6 +1909,10 @@ def test_a_pattern_read_in_blocks_is_the_file(
     assert bytes(got) == data
     assert block(link, 1, 16, 100).data == data[16:116]
     assert block(link, 1, 0, 0).data == b""  # the header alone
+    assert block(link, 1, 8, PATTERN_BLOCK_MAX).data == data[8 : 8 + 4096]
+    # A longer one is cut to the largest block.
+    most = raw(link, bytes([0x8C]) + struct.pack("<HIH", 1, 0, 0xFFFF))
+    assert m.decode_pattern_block(most.payload).data == data[:4096]
     assert block(link, 1, len(data)).data == b""
 
 
@@ -1678,7 +1923,7 @@ def test_pattern_block_refusals(link: Transport, ctrl: FakeController) -> None:
     count = len(ctrl.pattern_names)
     assert send(link, m.get_pattern_block(count + 1, 0)).text == "Index out of range"
     assert send(link, m.get_pattern_block(0xFF02, 0)).text == "Index out of range"
-    assert raw(link, bytes([0x03, 0x8C, 1, 0])).status == 1
+    assert raw(link, bytes([0x8C, 1, 0])).status == 1
     ok(link, m.all_on())
     busy = send(link, m.get_pattern_block(1, 0))
     assert (busy.status, busy.text) == (ErrorCode.DISPLAY_ACTIVE, "Stop display first")
@@ -1723,7 +1968,7 @@ def test_the_file_list_number_changes_with_the_files(
 def test_pattern_block_is_unknown_to_older_firmware() -> None:
     ctrl = FakeController(features=Feature.RANGE | Feature.MODES)
     with Transport(FakePort(ctrl)) as link:
-        reply = raw(link, m.get_pattern_block(1, 0).frame)
+        reply = send(link, m.get_pattern_block(1, 0))
         assert reply.status == ErrorCode.UNKNOWN_CMD
         assert ctrl.state is ArenaState.ERROR_DISPLAY
 
@@ -1821,17 +2066,6 @@ def test_every_change_of_the_card_moves_the_file_list_number(
     assert not moved()  # a read changes nothing
 
 
-def test_the_archive_holds_the_manifests(link: Transport, ctrl: FakeController) -> None:
-    ctrl.files["MANIFEST.bin"] = b"\x01\x02\x03"
-    ctrl.files["MANIFEST.txt"] = b"two patterns\n"
-    req = m.get_sd_archive()
-    _header, data = link.request_bulk_read(req.frame, expect=req.opcode)
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        assert zf.namelist()[:2] == ["MANIFEST.bin", "MANIFEST.txt"]
-        assert zf.read("MANIFEST.bin") == b"\x01\x02\x03"
-        assert zf.read("MANIFEST.txt") == b"two patterns\n"
-
-
 # -- analog samples, calibration, Digital IO 3 and 4, I2C ----------------------
 
 
@@ -1862,7 +2096,7 @@ def test_analog_samples(link: Transport, ctrl: FakeController) -> None:
     # A sample not yet taken: none, and the reply says where the controller is.
     ahead = m.decode_analog_samples(ok(link, m.get_analog_samples(old.next + 5000)))
     assert ahead.samples == () and ahead.first == ahead.next
-    assert raw(link, bytes([2, 0x97, 0])).text == "Expected [06 97 first u32 max u8]"
+    assert raw(link, bytes([0x97, 0])).text == "Expected [06 97 first u32 max u8]"
 
 
 def test_a_stored_sample_keeps_its_value(link: Transport, ctrl: FakeController) -> None:
@@ -1896,7 +2130,7 @@ def test_analog_samples_are_read_page_after_page(
 
 def test_a_read_of_the_samples_is_not_in_the_telemetry(link: Transport) -> None:
     ok(link, m.get_analog_samples())
-    raw(link, bytes([2, 0x97, 0]))  # refused: that one is recorded
+    raw(link, bytes([0x97, 0]))  # refused: that one is recorded
     block = decode_telemetry_block(ok(link, m.get_telemetry_block()))
     seen = [(r.opcode, r.status) for r in block.records if isinstance(r, CommandRecord)]
     assert (0x97, 0) not in seen and (0x97, 1) in seen
@@ -1922,7 +2156,7 @@ def test_analog_samples_with_a_supply_current_input() -> None:
 def test_analog_calibration_record() -> None:
     plain = FakeController()
     with Transport(FakePort(plain)) as link:  # a build without the commands
-        assert raw(link, bytes([1, 0xA7])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([0xA7])).status == ErrorCode.UNKNOWN_CMD
     ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
     ctrl.analog_calibrated = (True, False)
     with Transport(FakePort(ctrl)) as link:
@@ -1968,7 +2202,7 @@ def test_set_analog_calibration() -> None:
         first = record.channels[0]
         assert first.held_a and not first.held_b and not first.valid
         assert not m.decode_analog_in(ok(link, m.get_analog_in())).calibrated1
-        refused = raw(link, m.commit_analog_cal(1).frame)
+        refused = send(link, m.commit_analog_cal(1))
         assert (refused.status, refused.payload) == (
             1,
             b"commit needs both points sampled (A and B)",
@@ -2035,7 +2269,7 @@ def test_analog_calibration_pair_checks() -> None:
         stored = ok(link, m.get_analog_cal())
 
         def refused(request: m.Request) -> bytes:
-            reply = raw(link, request.frame)
+            reply = send(link, request)
             assert reply.status == 1
             return reply.payload
 
@@ -2117,26 +2351,26 @@ def test_analog_calibration_refusals() -> None:
     with Transport(FakePort(ctrl)) as link:
         stored = ok(link, m.get_analog_cal())
         for frame, text in (
-            (bytes([0x02, 0xA6, 1]), b"Expected [len A6 ch action args]"),
-            (bytes([0x03, 0xA6, 3, 4]), b"ch must be 1 or 2"),
-            (bytes([0x03, 0xA6, 0, 4]), b"ch must be 1 or 2"),
+            (bytes([0xA6, 1]), b"Expected [len A6 ch action args]"),
+            (bytes([0xA6, 3, 4]), b"ch must be 1 or 2"),
+            (bytes([0xA6, 0, 4]), b"ch must be 1 or 2"),
             (
-                bytes([0x03, 0xA6, 1, 0]),
+                bytes([0xA6, 1, 0]),
                 b"sample needs the applied voltage [mv_lo mv_hi]",
             ),
-            (bytes([0x04, 0xA6, 1, 2, 20]), b"deadband needs [mv_lo mv_hi]"),
-            (bytes([0x05, 0xA6, 1, 2, 0xD1, 0x07]), b"deadband must be 0..2000 mV"),
+            (bytes([0xA6, 1, 2, 20]), b"deadband needs [mv_lo mv_hi]"),
+            (bytes([0xA6, 1, 2, 0xD1, 0x07]), b"deadband must be 0..2000 mV"),
             (
-                bytes([0x05, 0xA6, 1, 3, 0, 0]),
+                bytes([0xA6, 1, 3, 0, 0]),
                 b"commit takes nothing, [time u32] or [time u32, method]",
             ),
             (
-                bytes([0x08, 0xA6, 1, 3, 0, 0, 0, 0, 4]),
+                bytes([0xA6, 1, 3, 0, 0, 0, 0, 4]),
                 b"method must be 1 (driven), 2 (Analog Out, meter) "
                 b"or 3 (Analog Out, commanded)",
             ),
             (
-                bytes([0x03, 0xA6, 1, 9]),
+                bytes([0xA6, 1, 9]),
                 b"action: 0/1 sample A/B, 2 deadband, 3 commit, 4 discard, 0xFF clear",
             ),
         ):
@@ -2145,7 +2379,7 @@ def test_analog_calibration_refusals() -> None:
         # A commit without a time is taken (the library always sends one).
         _sample(link, ctrl, AnalogCalPoint.A, -4500)
         _sample(link, ctrl, AnalogCalPoint.B, 4500)
-        undated = m.decode_analog_cal(raw(link, bytes([0x03, 0xA6, 1, 3])).payload)
+        undated = m.decode_analog_cal(raw(link, bytes([0xA6, 1, 3])).payload)
         assert undated.channels[0].method == 1 and undated.channels[0].unix_time == 0
         ctrl.analog_calibrated = (True, True)
         # Not while a display runs: the calibration reads the loop's input.
@@ -2157,7 +2391,7 @@ def test_analog_calibration_refusals() -> None:
             m.discard_analog_cal(1),
             m.clear_analog_cal(1),
         ):
-            reply = raw(link, request.frame)
+            reply = send(link, request)
             assert reply.status == ErrorCode.DISPLAY_ACTIVE
             assert reply.payload == b"Stop display before analog calibration"
         ok(link, m.all_off())
@@ -2168,16 +2402,16 @@ def test_analog_calibration_refusals() -> None:
     with Transport(FakePort(old)) as link:
         _sample(link, old, AnalogCalPoint.A, 500)
         _sample(link, old, AnalogCalPoint.B, 4500)
-        reply = raw(link, bytes([0x08, 0xA6, 1, 3, 0, 0, 0, 0, 3]))
+        reply = raw(link, bytes([0xA6, 1, 3, 0, 0, 0, 0, 3]))
         assert reply.payload == b"points too close: need at least 8 V between them"
     with Transport(FakePort(plain)) as link:  # a build without the commands
-        assert raw(link, bytes([0x03, 0xA6, 1, 4])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([0xA6, 1, 4])).status == ErrorCode.UNKNOWN_CMD
 
 
 def test_analog_counts() -> None:
     plain = FakeController()
     with Transport(FakePort(plain)) as link:  # a build without the commands
-        assert raw(link, bytes([1, 0xA5])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([0xA5])).status == ErrorCode.UNKNOWN_CMD
     ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
     with Transport(FakePort(ctrl)) as link:
         # The counts fit the calibration record: its points are 0 V and 5 V.
@@ -2218,15 +2452,13 @@ def test_dio34_direction_and_levels(link: Transport, ctrl: FakeController) -> No
 
 
 def test_dio34_refusals(link: Transport, ctrl: FakeController) -> None:
-    assert raw(link, bytes([2, 0xAE, 0])).text == "Expected [03 AE mode edges]"
-    assert raw(link, bytes([3, 0xAE, 2, 0])).text == "mode must be 0=inputs 1=outputs"
-    assert "reserved" in raw(link, bytes([3, 0xAE, 0, 0x10])).text
-    assert (
-        raw(link, bytes([3, 0xAE, 1, 1])).text == "edge logging needs mode 0 (inputs)"
-    )
-    assert raw(link, bytes([3, 0xAA, 5, 1])).text == "channel must be 1 to 4"
+    assert raw(link, bytes([0xAE, 0])).text == "Expected [03 AE mode edges]"
+    assert raw(link, bytes([0xAE, 2, 0])).text == "mode must be 0=inputs 1=outputs"
+    assert "reserved" in raw(link, bytes([0xAE, 0, 0x10])).text
+    assert raw(link, bytes([0xAE, 1, 1])).text == "edge logging needs mode 0 (inputs)"
+    assert raw(link, bytes([0xAA, 5, 1])).text == "channel must be 1 to 4"
     ctrl.dio34_present = False  # a board without the two ports
-    for frame in ([3, 0xAE, 1, 0], [3, 0xAA, 3, 1], [4, 0x92, 3, 0, 0]):
+    for frame in ([0xAE, 1, 0], [0xAA, 3, 1], [0x92, 3, 0, 0]):
         refused = raw(link, bytes(frame))
         assert refused.status == 1
         assert refused.text == "this board has no Digital IO 3/4"
@@ -2238,8 +2470,8 @@ def test_dio34_is_unknown_to_older_firmware() -> None:
     flags = FakeController().firmware_flags & ~FirmwareFlag.DIO34
     ctrl = FakeController(firmware_flags=flags)
     with Transport(FakePort(ctrl)) as link:
-        assert raw(link, bytes([3, 0xAA, 3, 1])).text == "channel must be 1 or 2"
-        assert raw(link, bytes([1, 0xAF])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([0xAA, 3, 1])).text == "channel must be 1 or 2"
+        assert raw(link, bytes([0xAF])).status == ErrorCode.UNKNOWN_CMD
         assert ctrl.state is ArenaState.ERROR_DISPLAY
 
 
@@ -2270,13 +2502,13 @@ def test_pwm(link: Transport, ctrl: FakeController) -> None:
 
 def test_pwm_refusals(link: Transport) -> None:
     ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
-    assert raw(link, bytes([4, 0x92, 2, 0, 0])).text == "channel must be 3 or 4"
-    assert raw(link, bytes([4, 0x92, 3, 0xE9, 3])).text == "duty must be 0 to 1000"
-    period = raw(link, bytes([5, 0x92]) + struct.pack("<I", 99))
+    assert raw(link, bytes([0x92, 2, 0, 0])).text == "channel must be 3 or 4"
+    assert raw(link, bytes([0x92, 3, 0xE9, 3])).text == "duty must be 0 to 1000"
+    period = raw(link, bytes([0x92]) + struct.pack("<I", 99))
     assert period.text == "period must be 100 to 1000000 us"
-    assert raw(link, bytes([3, 0x92, 3, 0])).text.startswith("Expected [02 92 timeout]")
+    assert raw(link, bytes([0x92, 3, 0])).text.startswith("Expected [02 92 timeout]")
     # Nothing of a refused command is applied: not the duty of a bad period.
-    both = bytes([8, 0x92, 3]) + struct.pack("<HI", 500, 50)
+    both = bytes([0x92, 3]) + struct.pack("<HI", 500, 50)
     assert raw(link, both).status == 1
     assert m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).duty3 == 0
 
@@ -2343,10 +2575,10 @@ def test_analog_in_config(link: Transport, ctrl: FakeController) -> None:
     assert not off.ain1 and off.log_hz == 0 and not off.recording
     # Refused: a wrong length, a wrong mask or rate, logging with no input.
     for frame in (
-        bytes([3, 0x90, 1, 0]),
-        bytes([4, 0x90, 4, 0, 0]),
-        bytes([4, 0x90, 1, 20, 0]),
-        bytes([4, 0x90, 0, 10, 0]),
+        bytes([0x90, 1, 0]),
+        bytes([0x90, 4, 0, 0]),
+        bytes([0x90, 1, 20, 0]),
+        bytes([0x90, 0, 10, 0]),
     ):
         assert raw(link, frame).status == 1
     kept = m.decode_analog_in_config(ok(link, m.get_analog_in_config()))
@@ -2434,7 +2666,7 @@ def test_analog_in_config_is_refused_in_a_closed_loop_trial(
 ) -> None:
     ok(link, m.trial_params(TrialMode.CLOSED_LOOP, 1, gain=10))
     assert ctrl.state is ArenaState.CLOSED_LOOP
-    refused = raw(link, m.set_analog_in_config(True, True).frame)
+    refused = send(link, m.set_analog_in_config(True, True))
     assert refused.status == 1 and refused.text == "stop the closed-loop trial first"
     ok(link, m.get_analog_in_config())  # reading is allowed
     ok(link, m.all_off())
@@ -2455,13 +2687,13 @@ def test_analog_sampler_without_the_operating_modes() -> None:
         assert again.samples == off.samples
     plain = FakeController(features=Feature.RANGE)
     with Transport(FakePort(plain)) as link:  # a build without the sampler
-        assert raw(link, bytes([1, 0x91])).status == ErrorCode.UNKNOWN_CMD
+        assert raw(link, bytes([0x91])).status == ErrorCode.UNKNOWN_CMD
 
 
 def test_i2c_transfer() -> None:
     plain = FakeController()  # a board without the jack
     with Transport(FakePort(plain)) as link:
-        refused = raw(link, bytes([4, 0xB1, 0x44, 0, 0]))
+        refused = raw(link, bytes([0xB1, 0x44, 0, 0]))
         assert refused.status == 1
         assert refused.text == "No Qwiic jack on this hardware variant"
         assert plain.state is not ArenaState.ERROR_DISPLAY  # the command is known
@@ -2480,10 +2712,10 @@ def test_i2c_transfer() -> None:
         assert nack.status == 2 and nack.text == "I2C NACK"
         # Refused before the bus is used.
         for frame, reason in (
-            (bytes([3, 0xB1, 0x44, 0]), "Expected"),
-            (bytes([4, 0xB1, 0x44, 1, 0]), "wlen does not match"),
-            (bytes([4, 0xB1, 0x80, 0, 0]), "7-bit"),
-            (bytes([4, 0xB1, 0x44, 0, 65]), "rlen exceeds 64"),
+            (bytes([0xB1, 0x44, 0]), "Expected"),
+            (bytes([0xB1, 0x44, 1, 0]), "wlen does not match"),
+            (bytes([0xB1, 0x80, 0, 0]), "7-bit"),
+            (bytes([0xB1, 0x44, 0, 65]), "rlen exceeds 64"),
         ):
             refused = raw(link, frame)
             assert refused.status == 1 and reason in refused.text
@@ -2495,7 +2727,7 @@ def test_i2c_transfer() -> None:
 def test_i2c_scan() -> None:
     plain = FakeController()  # a board without the jack
     with Transport(FakePort(plain)) as link:
-        refused = raw(link, bytes([1, 0xB0]))
+        refused = raw(link, bytes([0xB0]))
         assert refused.status == 1
         assert refused.text == "No Qwiic jack on this hardware variant"
         assert plain.state is not ArenaState.ERROR_DISPLAY  # the command is known
@@ -2522,7 +2754,7 @@ def test_metronome_counters_are_cleared(link: Transport, ctrl: FakeController) -
     # The tick count and the sample count are not counters that clear.
     assert cleared.ticks >= before.ticks and cleared.samples >= before.samples
     assert m.decode_analog_samples(ok(link, m.get_analog_samples())).next >= 5000
-    refused = raw(link, bytes([2, 0x94, 2]))
+    refused = raw(link, bytes([0x94, 2]))
     assert refused.text == "Expected [02 94 flags], flags bit0 = clear the counters"
 
 
@@ -2534,6 +2766,26 @@ def test_anything_from_the_host_renews_the_pwm_timeout(
     for _ in range(3):  # 27 s in all, never 10 s without a frame
         ctrl._host_heard -= 9.0
         ok(link, m.stream_frame(bytes(stream_frame_size(20, GrayLevel.GS2))))
+    assert m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).duty3 == 500
+
+
+def test_bytes_that_are_no_command_do_not_renew_the_pwm_timeout(
+    link: Transport, ctrl: FakeController
+) -> None:
+    """As the firmware: the timeout is renewed where a command is dispatched."""
+    ok(link, m.set_dio34(Dio34Mode.OUTPUTS))
+    ok(link, m.set_dio34_pwm(3, 500))
+    ctrl._host_heard -= 9.0
+    assert ctrl.feed(b"\x00noise") == b""
+    assert ctrl.feed(encode_frame(0, Opcode.STOP_DISPLAY)) == b""  # number 0: not run
+    ctrl._host_heard -= 2.0  # 11 s since the last command
+    pwm = m.decode_dio34_pwm(ok(link, m.get_dio34_pwm()))
+    assert pwm.duty3 == 0 and pwm.timed_out
+    # A command the controller refuses is one all the same.
+    ok(link, m.set_dio34_pwm(3, 500))
+    ctrl._host_heard -= 9.0
+    assert raw(link, bytes([Opcode.ALL_ON]) + bytes(67)).text == "Command too long"
+    ctrl._host_heard -= 2.0
     assert m.decode_dio34_pwm(ok(link, m.get_dio34_pwm())).duty3 == 500
 
 
@@ -2601,9 +2853,9 @@ def test_panel_settings_pages(link: Transport, ctrl: FakeController) -> None:
     assert ctrl.panel_queries == [1, 1, 1, 2]
     # Refused before a panel is asked.
     for frame in (
-        bytes([0x01, 0xDC]),
-        bytes([0x03, 0xDC, 1, 3]),
-        bytes([0x04, 0xDC, 1, 0, 0]),
+        bytes([0xDC]),
+        bytes([0xDC, 1, 3]),
+        bytes([0xDC, 1, 0, 0]),
     ):
         refused = raw(link, frame)
         assert (refused.status, refused.payload) == (
@@ -2611,10 +2863,10 @@ def test_panel_settings_pages(link: Transport, ctrl: FakeController) -> None:
             b"Expected [02 DC panel] or [03 DC panel page], page 0..2",
         )
     for number in (0, 21):
-        refused = raw(link, bytes([0x02, 0xDC, number]))
+        refused = raw(link, bytes([0xDC, number]))
         assert (refused.status, refused.payload) == (1, b"Panel number out of range")
     ok(link, m.all_on())
-    busy = raw(link, m.get_panel_bank_windows(1).frame)
+    busy = send(link, m.get_panel_bank_windows(1))
     assert busy.status == ErrorCode.DISPLAY_ACTIVE
     assert busy.payload == b"Stop display before addressing a panel"
     ok(link, m.all_off())
@@ -2632,7 +2884,7 @@ def test_panel_settings_wait_for_a_sweep() -> None:
             m.set_panel_trig_windows(1, 2, _OTHER, rising_edge=False),
             m.erase_panel_info(1, 2),
         ):
-            refused = raw(link, request.frame)
+            refused = send(link, request)
             assert refused.status == 1
             assert refused.payload == b"Panel identity sweep in progress"
         assert ctrl.panel_queries == []
@@ -2646,7 +2898,7 @@ def test_panel_firmware_without_the_settings(
 ) -> None:
     ctrl.panels_without_settings = {2}
     ctrl.panels_without_pages = {3}
-    silent = raw(link, m.get_panel_bank_windows(2).frame)
+    silent = send(link, m.get_panel_bank_windows(2))
     assert (silent.status, silent.payload) == (1, b"no valid reply:" + b"00" * 24)
     # Panel firmware with the scan table only answers every page with page 0.
     assert _scan_of(link, 3).active_windows == _TABLE
@@ -2684,7 +2936,7 @@ def test_set_panel_scan_table(link: Transport, ctrl: FakeController) -> None:
     ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
     request = m.set_panel_bank_windows(1, 3, 1, _OTHER)
     packed = struct.pack("<4H", *_OTHER)
-    assert request.frame == bytes([0x0D, 0xDD, 1, 3, 0, 1]) + packed
+    assert request.command == bytes([0xDD, 1, 3, 0, 1]) + packed
     written = m.decode_panel_write(ok(link, request))
     assert written.ok and written.failed == {}
     assert (written.first, written.last, len(written.results)) == (1, 3, 3)
@@ -2699,7 +2951,7 @@ def test_set_panel_scan_table(link: Transport, ctrl: FakeController) -> None:
     # A stored table survives a restart of the panels; one that was only set
     # does not.
     stored = m.set_panel_bank_windows(1, 1, 0, _OTHER, store=True)
-    assert stored.frame[2:6] == bytes([1, 1, 1, 0])
+    assert stored.command[1:5] == bytes([1, 1, 1, 0])
     assert m.decode_panel_write(ok(link, stored)).ok
     ctrl.restart_panels()
     one = _scan_of(link, 1)
@@ -2709,7 +2961,7 @@ def test_set_panel_scan_table(link: Transport, ctrl: FakeController) -> None:
     assert _scan_of(link, 2).active_is_build_default
     # Erased: the default of the panel's firmware again.
     erase = m.erase_panel_bank_windows(1, 1)
-    assert erase.frame == bytes([0x0D, 0xDD, 1, 1, 2]) + bytes(9)
+    assert erase.command == bytes([0xDD, 1, 1, 2]) + bytes(9)
     assert m.decode_panel_write(ok(link, erase)).ok
     one = _scan_of(link, 1)
     assert one.active_is_build_default and one.stored_mode is None
@@ -2718,11 +2970,11 @@ def test_set_panel_scan_table(link: Transport, ctrl: FakeController) -> None:
 def test_set_panel_trigger_table(link: Transport, ctrl: FakeController) -> None:
     windows = (1000, 2000, 0, 0)
     request = m.set_panel_trig_windows(1, 2, windows, rising_edge=False)
-    assert request.frame == bytes([0x0C, 0xDF, 1, 2, 0]) + struct.pack("<4H", *windows)
+    assert request.command == bytes([0xDF, 1, 2, 0]) + struct.pack("<4H", *windows)
     assert request.requires == Feature.PANEL_IDENTITY
     rising = m.set_panel_trig_windows(1, 2, windows, rising_edge=True, store=True)
-    assert rising.frame == (
-        bytes([0x0D, 0xDF, 1, 2, 1]) + struct.pack("<4H", *windows) + b"\x01"
+    assert rising.command == (
+        bytes([0xDF, 1, 2, 1]) + struct.pack("<4H", *windows) + b"\x01"
     )
     assert rising.requires == Feature.PANEL_IDENTITY | Feature.RANGE
     assert m.decode_panel_write(ok(link, rising)).ok
@@ -2737,7 +2989,7 @@ def test_set_panel_trigger_table(link: Transport, ctrl: FakeController) -> None:
     ctrl.restart_panels()
     assert _trigger_of(link, 1).rising_edge  # the stored one
     erase = m.erase_panel_trig_windows(1, 2)
-    assert erase.frame == bytes([0x0C, 0xDF, 1, 2, 2]) + bytes(8)
+    assert erase.command == bytes([0xDF, 1, 2, 2]) + bytes(8)
     assert m.decode_panel_write(ok(link, erase)).ok
     trigger = _trigger_of(link, 1)
     assert not trigger.table_set and not trigger.rising_edge
@@ -2749,8 +3001,8 @@ def test_set_panel_label(link: Transport, ctrl: FakeController) -> None:
     date = datetime.date(2027, 1, 5)
     request = m.set_panel_info(7, 6, 123456, date)
     days = (date - datetime.date(2000, 1, 1)).days
-    assert request.frame == (
-        bytes([0x0C, 0xD9, 7, 7, 1]) + struct.pack("<HIH", 6, 123456, days)
+    assert request.command == (
+        bytes([0xD9, 7, 7, 1]) + struct.pack("<HIH", 6, 123456, days)
     )
     written = m.decode_panel_write(ok(link, request))
     assert written.ok and (written.first, written.last) == (7, 7)
@@ -2760,18 +3012,18 @@ def test_set_panel_label(link: Transport, ctrl: FakeController) -> None:
     ok(link, m.set_panel_info(7, 6, 5))  # without a date
     assert _label_of(link, 7).date is None
     erase = m.erase_panel_info(7, 8)
-    assert erase.frame == bytes([0x0C, 0xD9, 7, 8, 2]) + bytes(8)
+    assert erase.command == bytes([0xD9, 7, 8, 2]) + bytes(8)
     assert m.decode_panel_write(ok(link, erase)).ok
     for panel in (7, 8):
         label = _label_of(link, panel)
         assert not label.has_label and label.serial is None
     assert _label_of(link, 9).has_label
     # A label is for one panel; there is no label that is only set.
-    refused = raw(link, bytes([0x0C, 0xD9, 7, 8, 1]) + bytes(8))
+    refused = raw(link, bytes([0xD9, 7, 8, 1]) + bytes(8))
     assert refused.payload == b"A label is stored on one panel: first must equal last"
-    refused = raw(link, bytes([0x0C, 0xD9, 7, 7, 0]) + bytes(8))
+    refused = raw(link, bytes([0xD9, 7, 7, 0]) + bytes(8))
     assert refused.payload == b"Action must be 1 (store) or 2 (erase)"
-    refused = raw(link, bytes([0x0B, 0xD9, 7, 7, 1]) + bytes(7))
+    refused = raw(link, bytes([0xD9, 7, 7, 1]) + bytes(7))
     assert refused.payload == (
         b"Expected [0C D9 first last action type u16 serial u32 date u16]"
     )
@@ -2933,8 +3185,8 @@ def test_panel_write_refusals(link: Transport, ctrl: FakeController) -> None:
     table = struct.pack("<4H", *_OTHER)
     long_one = struct.pack("<4H", 45001, 0, 0, 0)
     long_sum = struct.pack("<4H", 20000, 20000, 8000, 1)
-    scan = bytes([0x0D, 0xDD])
-    assert refused(bytes([0x0C, 0xDD, 1, 2, 0, 1]) + table[:7]) == (
+    scan = bytes([0xDD])
+    assert refused(bytes([0xDD, 1, 2, 0, 1]) + table[:7]) == (
         b"Expected [0D DD first last action mode 4 x u16 ns]"
     )
     for first, last in ((0, 2), (3, 2), (1, 21)):
@@ -2953,11 +3205,11 @@ def test_panel_write_refusals(link: Transport, ctrl: FakeController) -> None:
     assert refused(scan + bytes([1, 2, 1, 1]) + long_sum) == (
         b"The four windows total more than 48000 ns"
     )
-    trig = bytes([0x0C, 0xDF])
-    assert refused(bytes([0x0B, 0xDF, 1, 2, 0]) + table[:7]) == (
+    trig = bytes([0xDF])
+    assert refused(bytes([0xDF, 1, 2, 0]) + table[:7]) == (
         b"Expected [0C DF first last action 4 x u16 ns] or [0D DF ... flags]"
     )
-    assert refused(bytes([0x0D, 0xDF, 1, 2, 0]) + table + b"\x02") == (
+    assert refused(bytes([0xDF, 1, 2, 0]) + table + b"\x02") == (
         b"Trigger flags: bit0 = rising edge, every other bit must be 0"
     )
     assert refused(trig + bytes([1, 21, 0]) + table) == b"Panel range out of range"
@@ -2974,7 +3226,7 @@ def test_panel_write_refusals(link: Transport, ctrl: FakeController) -> None:
         m.set_panel_trig_windows(1, 2, _OTHER, rising_edge=False),
         m.set_panel_info(1, 5, 1),
     ):
-        busy = raw(link, request.frame)
+        busy = send(link, request)
         assert busy.status == ErrorCode.DISPLAY_ACTIVE
         assert busy.payload == b"Stop display before addressing a panel"
     ok(link, m.all_off())
@@ -2986,10 +3238,10 @@ def test_panel_settings_need_their_features() -> None:
     base = Feature.RANGE | Feature.PANEL_INVENTORY
     with Transport(FakePort(FakeController(features=base))) as link:
         for frame in (
-            m.get_panel_bank_windows(1).frame,
-            m.set_panel_bank_windows(1, 1, 1, _OTHER).frame,
-            m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=False).frame,
-            m.erase_panel_info(1, 1).frame,
+            m.get_panel_bank_windows(1).command,
+            m.set_panel_bank_windows(1, 1, 1, _OTHER).command,
+            m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=False).command,
+            m.erase_panel_info(1, 1).command,
         ):
             assert raw(link, frame).status == ErrorCode.UNKNOWN_CMD
     # The scan table without the identity pages.
@@ -2998,11 +3250,11 @@ def test_panel_settings_need_their_features() -> None:
         assert _scan_of(link, 1).applied
         request = m.set_panel_bank_windows(1, 1, 1, _OTHER)
         assert m.decode_panel_write(ok(link, request)).ok
-        paged = raw(link, m.get_panel_bank_windows(1, 1).frame)
+        paged = send(link, m.get_panel_bank_windows(1, 1))
         assert (paged.status, paged.payload) == (1, b"Expected [02 DC panel]")
         for frame in (
-            m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=False).frame,
-            m.erase_panel_info(1, 1).frame,
+            m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=False).command,
+            m.erase_panel_info(1, 1).command,
         ):
             assert raw(link, frame).status == ErrorCode.UNKNOWN_CMD
     # The Triggered table without the trigger edge.
@@ -3012,7 +3264,7 @@ def test_panel_settings_need_their_features() -> None:
             ok(link, m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=False))
         ).ok
         rising = m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=True)
-        flags = raw(link, rising.frame)
+        flags = send(link, rising)
         assert (flags.status, flags.payload) == (
             1,
             b"Expected [0C DF first last action 4 x u16 ns]",

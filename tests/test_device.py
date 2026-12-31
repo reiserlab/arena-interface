@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime
+import io
 import struct
 import threading
 import time
+import zipfile
 from collections.abc import Iterator
 from typing import Any
 
@@ -52,6 +54,7 @@ from arena_interface import device as device_module
 from arena_interface import messages as m
 from arena_interface._crc import crc16_ccitt_false
 from arena_interface.device import IO
+from arena_interface.frame import Response, encode_frame
 from arena_interface.protocol import (
     GrayLevel,
     Opcode,
@@ -76,6 +79,33 @@ def dev(ctrl: FakeController) -> Iterator[Device]:
     dev.close()
 
 
+def raw(dev: Device, request: m.Request, **kwargs: Any) -> Response:
+    """Send a request past the library's own checks and state."""
+    return dev.send_raw(request.opcode, request.body, **kwargs)
+
+
+@contextlib.contextmanager
+def asked_instead(dev: Device, request: m.Request) -> Iterator[None]:
+    """Every command with this opcode is sent as ``request``.
+
+    The controller then answers another question than the one the library
+    asked: what a reply that is not this request's own looks like. (The
+    link cannot deliver one: a reply carries the number of its request.)
+    """
+    real = dev._transport.request
+
+    def other(opcode: int, body: bytes = b"", **kwargs: Any) -> Response:
+        return real(
+            opcode, request.body if opcode == request.opcode else body, **kwargs
+        )
+
+    dev._transport.request = other  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        dev._transport.request = real  # type: ignore[method-assign]
+
+
 # -- connecting -------------------------------------------------------------
 
 
@@ -95,7 +125,7 @@ def test_context_manager_sends_all_off(ctrl: FakeController) -> None:
     with Device.open(simulate=ctrl) as dev:
         dev.all_on()
     assert ctrl.state is ArenaState.ALL_OFF
-    assert ctrl.received[-1] == bytes([0x01, 0x00])
+    assert ctrl.received[-1] == bytes([0x00])
     assert not dev.is_open
 
 
@@ -147,7 +177,7 @@ class _OwnPort:
 
 def _sent(events: list[tuple[str, bytes]]) -> list[int]:
     """Opcodes of the requests in a trace."""
-    return [data[1] for kind, data in events if kind == "tx"]
+    return [data[4] for kind, data in events if kind == "tx"]
 
 
 def test_device_on_a_port_object_of_the_caller(ctrl: FakeController) -> None:
@@ -166,7 +196,10 @@ def test_device_on_a_port_object_of_the_caller(ctrl: FakeController) -> None:
     assert port.closed
     # Every request and every reply, in order, as whole frames.
     assert [kind for kind, _ in events] == ["tx", "rx"] * 5
-    assert all(d[0] == len(d) - 1 for _, d in events)
+    assert all(
+        d[0] == 0xF5 and int.from_bytes(d[1:3], "little") == len(d) - 6
+        for _, d in events
+    )
 
 
 def test_open_with_trace_and_default_close(ctrl: FakeController) -> None:
@@ -188,13 +221,30 @@ def test_trace_is_kept_over_a_reconnect(ctrl: FakeController) -> None:
 
 
 def test_send_raw_returns_a_refusal_as_it_is(dev: Device, ctrl: FakeController) -> None:
-    reply = dev.send_raw(bytes([0x02, 0x16, 0x00]))  # SET_REFRESH_RATE, one byte short
+    reply = dev.send_raw(0x16, bytes([0x00]))  # SET_REFRESH_RATE, one byte short
     assert (reply.status, reply.opcode) == (1, 0x16)
     assert reply.text == "Expected [03 16 hz_lo hz_hi]"
-    assert reply.frame == bytes([2 + len(reply.payload), 1, 0x16]) + reply.payload
-    assert ctrl.received[-1] == bytes([0x02, 0x16, 0x00])
-    ok = dev.send_raw(m.get_refresh_rate().frame)
+    assert reply.frame == encode_frame(reply.request, 0x16, b"\x01" + reply.payload)
+    assert ctrl.received[-1] == bytes([0x16, 0x00])
+    ok = raw(dev, m.get_refresh_rate())
     assert ok.ok and int.from_bytes(ok.payload, "little") == dev.refresh_rate
+
+
+@pytest.mark.parametrize(
+    "args",
+    [(True,), (1.0,), ("1",), (256,), (0x16, 2), (0x16, "ab"), (0x32, bytes(8125))],
+)
+def test_send_raw_sends_nothing_it_would_have_to_guess(
+    dev: Device, ctrl: FakeController, args: tuple[Any, ...]
+) -> None:
+    """``True`` is not opcode 1 (the restart), and ``2`` is not two zero bytes."""
+    dev.show_pattern(1)
+    dev.all_off()
+    sent, frames = len(ctrl.received), dev._frame_count
+    with pytest.raises((TypeError, ValueError)):
+        dev.send_raw(*args)
+    assert len(ctrl.received) == sent and dev._frame_count == frames
+    assert dev.is_open and dev.refresh_rate == 400
 
 
 def test_send_raw_is_not_gated(ctrl: FakeController) -> None:
@@ -202,59 +252,39 @@ def test_send_raw_is_not_gated(ctrl: FakeController) -> None:
     with Device.open(simulate=ctrl) as dev:
         with pytest.raises(UnsupportedCommand):
             _ = dev.operating_mode
-        reply = dev.send_raw(m.get_operating_mode().frame)
+        reply = raw(dev, m.get_operating_mode())
         assert reply.status == ErrorCode.UNKNOWN_CMD
         assert ctrl.state is ArenaState.ERROR_DISPLAY  # the price of not checking
 
 
 def test_send_raw_takes_a_stream_frame(dev: Device, ctrl: FakeController) -> None:
-    frame = m.stream_frame(bytes(stream_frame_size(20, GrayLevel.GS2))).frame
-    assert dev.send_raw(frame).opcode == 0x32
-    # The size is right for the frame, wrong for the arena: the controller's call.
-    reply = dev.send_raw(bytes([0x32, 0x04, 0x00, 1, 2, 3, 4]))
-    assert (reply.status, reply.opcode) == (1, 0x32)
-
-
-@pytest.mark.parametrize(
-    ("frame", "why"),
-    [
-        (b"", "at least two bytes"),
-        (b"\x01", "at least two bytes"),
-        (bytes([0x03, 0xAA, 0x01]), "length byte says 3 bytes follow, 2 do"),
-        (bytes([0x01, 0x30, 0x00]), "length byte says 1 bytes follow, 2 do"),
-        (bytes([0x32, 0x04, 0x00, 1, 2]), "stream frame says 4 payload bytes, has 2"),
-        (bytes([0x85, 0x01, 0x00]) + bytes(8), "not a length"),
-        (bytes([0x83, 0x01, 0x00, 0x01, 0x41]), "not a length"),
-        (bytes([0x03, 0x84, 0x01, 0x00]), "raw bytes after the reply"),
-        (bytes([0x01, 0x8A]), "raw bytes after the reply"),
-    ],
-)
-def test_send_raw_refuses_what_would_put_the_link_out_of_step(
-    dev: Device, ctrl: FakeController, frame: bytes, why: str
-) -> None:
-    """One whole command with one reply, or nothing is sent."""
-    before = len(ctrl.received)
-    with pytest.raises(ValueError, match=why):
-        dev.send_raw(frame)
-    assert len(ctrl.received) == before
+    size = stream_frame_size(20, GrayLevel.GS2)
+    assert raw(dev, m.stream_frame(bytes(size))).ok
+    # The size is wrong for the arena: the controller's call, in its reply.
+    for body in (bytes([1, 2, 3, 4]), bytes([0xFF]) * 4096, bytes(size - 1)):
+        reply = dev.send_raw(0x32, body)
+        assert (reply.status, reply.opcode) == (1, 0x32)
+    assert ctrl.state is not ArenaState.ALL_ON
     assert dev.refresh_rate == 400  # still in step
 
 
-def test_send_raw_refuses_a_stream_frame_the_buffer_may_not_hold(
+def test_send_raw_sends_what_the_library_would_not_build(
     dev: Device, ctrl: FakeController
 ) -> None:
-    """The controller throws such a frame away and reads its payload as commands."""
-    largest = stream_frame_size(20, GrayLevel.GS16)
-    payload = bytes([0x01, 0xFF]) * 2048  # 4096 bytes of ALL_ON
-    assert len(payload) > largest
+    """Whatever the bytes are, they go in one frame: the link stays in step."""
+    with pytest.raises(ValueError, match="arguments"):
+        m.Request(Opcode.ALL_ON, body=bytes(67))  # the library's own check
+    reply = dev.send_raw(Opcode.ALL_ON, bytes(67))
+    assert (reply.status, reply.text) == (1, "Command too long")
+    assert ctrl.state is ArenaState.ALL_OFF
+    # A command that was retired: the controller's answer to an unknown one.
+    assert dev.send_raw(0x84, bytes([1, 0])).status == ErrorCode.UNKNOWN_CMD
+    assert dev.refresh_rate == 400
+    # More than a frame carries is not sent.
     before = len(ctrl.received)
-    with pytest.raises(ValueError, match="larger than a frame of this arena"):
-        dev.send_raw(bytes([0x32]) + len(payload).to_bytes(2, "little") + payload)
+    with pytest.raises(ValueError, match="8125"):
+        dev.send_raw(0x32, bytes(8125))
     assert len(ctrl.received) == before
-    assert ctrl.state is not ArenaState.ALL_ON
-    # The largest real frame goes through.
-    frame = bytes([0x32]) + largest.to_bytes(2, "little") + bytes(largest)
-    assert dev.send_raw(frame).opcode == 0x32
 
 
 def test_close_says_when_all_off_was_not_confirmed(
@@ -270,25 +300,22 @@ def test_close_says_when_all_off_was_not_confirmed(
 
 
 def test_close_sends_all_off_to_a_controller_that_does_not_answer(
-    ctrl: FakeController,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
+    ctrl: FakeController, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Replies do not arrive, commands do: the display is not left on."""
-    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
+    """Replies do not arrive, commands do: nothing is held back."""
     dev = Device.open(simulate=ctrl)
     dev.all_on()
     ctrl.muted = True
     with pytest.raises(DeviceTimeout):
-        dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
-    # The marker request that follows the timeout is not answered either.
-    with pytest.raises(DeviceTimeout, match="does not answer"):
-        dev.all_on(1)
-    assert ctrl.received[-1] == m.get_firmware_version().frame  # held back
+        raw(dev, m.get_refresh_rate(), timeout=0.05)
+    request = dataclasses.replace(m.all_on(1), timeout=0.05)
+    with pytest.raises(DeviceTimeout, match="no response"):
+        dev._send(request)
+    assert ctrl.received[-1] == m.all_on(1).command  # sent all the same
     with caplog.at_level("WARNING", logger="arena_interface.device"):
         dev.close()
     assert "display may still be on" in caplog.text
-    assert ctrl.received[-1] == m.all_off().frame
+    assert ctrl.received[-1] == m.all_off().command
     assert ctrl.state is ArenaState.ALL_OFF
     assert not dev.is_open
 
@@ -296,124 +323,45 @@ def test_close_sends_all_off_to_a_controller_that_does_not_answer(
 def test_stop_is_sent_to_a_controller_that_does_not_answer(
     ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A stop is not held back for good: the outputs must not stay on."""
-    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
+    """A stop goes out at once after a timeout: the outputs must not stay on."""
     monkeypatch.setattr("arena_interface.device.CLOSE_TIMEOUT", 0.1)
     with Device.open(simulate=ctrl) as dev:
         dev.all_on()
         ctrl.muted = True
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
-        with pytest.raises(DeviceTimeout, match="sent all the same"):
-            dev.stop()
-        assert ctrl.received[-2:] == [
-            m.get_firmware_version().frame,
-            m.stop_display().frame,
-        ]
-        assert ctrl.state is ArenaState.ALL_OFF
-        # A timeout of the stop itself is not one of these: nothing twice.
-        ctrl.muted = False
-        assert dev.refresh_rate == 400
-        dev.all_on()
-        ctrl.muted = True
+            raw(dev, m.get_refresh_rate(), timeout=0.05)
         sent = len(ctrl.received)
         with pytest.raises(DeviceTimeout, match="no response"):
-            dev.send_raw(m.stop_display().frame, timeout=0.05)
-        assert len(ctrl.received) == sent + 1
-        # The device goes on once the replies arrive again, and the reply
-        # to the next stop is its own.
+            raw(dev, m.stop_display(), timeout=0.05)
+        assert ctrl.received[sent:] == [m.stop_display().command]  # and nothing else
+        assert ctrl.state is ArenaState.ALL_OFF
+        # The device goes on once the replies arrive again, without a
+        # reconnect and without a wait.
         ctrl.muted = False
+        start = time.monotonic()
         dev.all_on()
         dev.stop()
+        assert time.monotonic() - start < 0.3
         assert ctrl.state is ArenaState.ALL_OFF
-        assert not dev._transport.marker_unanswered
+        assert dev.stale_replies == 0
 
 
-def test_stop_is_not_confirmed_by_the_reply_to_an_earlier_stop(
-    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Replies carry no request number: this one may be the earlier stop's."""
-    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
-    with Device.open(simulate=ctrl) as dev:
+def test_stop_is_confirmed_by_its_own_reply_only(ctrl: FakeController) -> None:
+    """The reply to an earlier stop carries that stop's request number."""
+    events: list[tuple[str, bytes]] = []
+    with Device.open(simulate=ctrl, trace=lambda k, d: events.append((k, d))) as dev:
         dev.all_on()
-        ctrl.response_delay = 1.0  # every reply comes a second late
+        ctrl.response_delay = 0.3  # every reply comes late
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.stop_display().frame, timeout=0.05)
-        sent = len(ctrl.received)
-        # The marker is not answered in time; the stop goes out all the
-        # same, and the reply that comes within its time is the first one's.
-        with pytest.raises(DeviceTimeout, match="may be the one to an earlier stop"):
-            dev.stop()
-        assert ctrl.received[sent:] == [
-            m.get_firmware_version().frame,
-            m.stop_display().frame,
-        ]
-        # Asked again while the marker is still without its answer: sent at
-        # once, with no further wait for that answer.
-        start = time.monotonic()
-        with pytest.raises(DeviceTimeout, match="sent all the same"):
-            dev.stop()
-        assert time.monotonic() - start < 0.9
-        assert ctrl.received[sent + 2 :] == [m.stop_display().frame]
+            raw(dev, m.stop_display(), timeout=0.05)
+        events.clear()
+        dev.stop()  # the first one's reply comes within this one's time
+        assert [kind for kind, _ in events] == ["tx", "drop", "rx"]
+        (_, sent), (_, late), (_, own) = events
+        assert late[3] != sent[3] and own[3] == sent[3]  # the request numbers
+        assert dev.stale_replies == 1
         ctrl.response_delay = 0.0
-        time.sleep(1.1)  # the late replies come in, in their order
         assert dev.refresh_rate == 400
-        dev.stop()  # confirmed again
-        assert not dev._transport.marker_unanswered
-
-
-def test_device_goes_on_after_a_controller_that_was_away(
-    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The first marker went unanswered; the second one is the proof."""
-    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
-    with Device.open(simulate=ctrl) as dev:
-        dev.all_on()
-        ctrl.muted = True
-        with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
-        with pytest.raises(DeviceTimeout, match="does not answer"):
-            dev.all_on(1)
-        assert ctrl.state is ArenaState.ALL_ON
-        ctrl.muted = False
-        sent = len(ctrl.received)
-        dev.all_off()  # without a reconnect
-        assert ctrl.received[sent] == m.get_health().frame  # the second marker
-        assert ctrl.state is ArenaState.ALL_OFF
-        assert not dev._transport.marker_unanswered
-
-
-def test_marker_requests_of_a_device(ctrl: FakeController) -> None:
-    """The requests that prove the line clear after a timeout."""
-    with Device.open(simulate=ctrl) as dev:
-        # Two of the reads that leave an LED scan running.
-        assert dev._transport.marker == m.get_firmware_version().frame
-        assert dev._transport.marker_alt == m.get_health().frame
-    old = FakeController(capabilities=ctrl.capabilities & ~Capability.HEALTH)
-    with Device.open(simulate=old) as dev:
-        # The one read that every build has.
-        assert dev._transport.marker == m.get_controller_info().frame
-        assert dev._transport.marker_alt is None
-    # A transport built by hand gets them too.
-    with Device(Transport(FakePort(ctrl))) as dev:
-        assert dev._transport.marker == m.get_firmware_version().frame
-        assert dev._transport.marker_alt == m.get_health().frame
-
-
-def test_failed_download_closes_and_close_sends_nothing(ctrl: FakeController) -> None:
-    """After a download that stalls, file bytes may follow: nothing more is sent."""
-    dev = Device.open(simulate=ctrl)
-    dev.all_on()
-    ctrl.muted = True  # the header never comes
-    with pytest.raises(DeviceTimeout, match="closed"):
-        dev._bulk_read(dataclasses.replace(m.get_sd_archive(), timeout=0.05))
-    ctrl.muted = False
-    assert not dev.is_open
-    before = len(ctrl.received)
-    dev.close()
-    assert len(ctrl.received) == before
-    dev.reconnect()
-    assert dev.refresh_rate == 400
 
 
 def test_failed_open_does_not_blank_the_display(
@@ -429,13 +377,13 @@ def test_failed_open_does_not_blank_the_display(
     with pytest.raises(CommandError):
         Device.open(simulate=ctrl, cache_patterns=True)
     assert ctrl.state is ArenaState.ALL_ON
-    assert ctrl.received[-1] != bytes([0x01, 0x00])
+    assert ctrl.received[-1] != bytes([0x00])
 
 
 def test_send_raw_on_a_closed_device(dev: Device) -> None:
     dev.close()
     with pytest.raises(DeviceDisconnected):
-        dev.send_raw(bytes([0x01, 0x30]))
+        dev.send_raw(0x30)
 
 
 def test_frame_index_is_still_checked_after_a_raw_command(
@@ -443,13 +391,13 @@ def test_frame_index_is_still_checked_after_a_raw_command(
 ) -> None:
     dev.show_pattern(1)
     count = dev.frame_position.frame_count
-    assert dev.send_raw(m.get_refresh_rate().frame).ok
+    assert raw(dev, m.get_refresh_rate()).ok
     with pytest.raises(ValueError, match="frame index"):
         dev.show_frame(count)  # would end the display on the controller
     assert ctrl.state is not ArenaState.ERROR_DISPLAY
     dev.show_frame(count - 1)
     # A pattern loaded by a raw command is the one the check uses.
-    assert dev.send_raw(m.set_pattern_id(2).frame).ok
+    assert raw(dev, m.set_pattern_id(2)).ok
     other = dev.frame_position.frame_count
     with pytest.raises(ValueError, match="frame index"):
         dev.show_frame(other)
@@ -463,23 +411,24 @@ def test_lost_reply_does_not_shift_later_replies(ctrl: FakeController) -> None:
         assert before != 250
         ctrl.response_delay = 0.15
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+            raw(dev, m.get_refresh_rate(), timeout=0.05)
         ctrl.response_delay = 0.0
         dev.refresh_rate = 250  # set while the old reply is still on its way
         assert dev.refresh_rate == 250
-        late = bytes([0x04, 0x00, 0x17]) + before.to_bytes(2, "little")
-        assert b"".join(data for kind, data in events if kind == "drop") == late
+        (late,) = [data for kind, data in events if kind == "drop"]
+        assert late[4:8] == b"\x17\x00" + before.to_bytes(2, "little")
+        assert dev.stale_replies == 1 and dev.discarded_bytes == 0
 
 
-def test_reply_later_than_the_quiet_time_keeps_its_place_in_line(
+def test_reply_that_comes_much_later_keeps_its_place_in_line(
     ctrl: FakeController,
 ) -> None:
     """The simulated port hands out bytes in the order they were sent."""
     with Device.open(simulate=ctrl) as dev:
         before = dev.refresh_rate
-        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
+            raw(dev, m.get_refresh_rate(), timeout=0.05)
         ctrl.response_delay = 0.0
         # Another command: its reply comes after the late one, which is skipped.
         assert dev.frame_position.frame_count == 0
@@ -498,9 +447,9 @@ def test_late_reply_to_a_write_is_not_taken_for_the_next_one() -> None:
 
     def lost(dev: Device, request: m.Request) -> None:
         """The controller carries the request out; its reply comes 0.6 s late."""
-        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(request.frame, timeout=0.05)
+            raw(dev, request, timeout=0.05)
         ctrl.response_delay = 0.0
 
     with Device.open(simulate=ctrl) as dev:
@@ -513,7 +462,7 @@ def test_late_reply_to_a_write_is_not_taken_for_the_next_one() -> None:
         lost(dev, m.discard_analog_cal(2))
         stored = dev.io.commit_analog_calibration(1, unix_time=1).channels[0]
         assert (stored.mv_a, stored.mv_b, stored.unix_time) == (-4500, 4500, 1)
-        assert ctrl.received[-2] == m.get_firmware_version().frame  # the marker
+        assert ctrl.received[-1] == m.commit_analog_cal(1, unix_time=1).command
         # Two rows stored; the reply to the erase says four.
         lost(dev, m.set_active_rows(2))
         assert dev.clear_active_rows().rows == 4
@@ -526,33 +475,24 @@ def test_late_reply_to_a_write_is_not_taken_for_the_next_one() -> None:
 
 @pytest.mark.parametrize("read", ["reply_counts", "tail_record"])
 def test_one_panel_reply_for_another_panel_is_refused(read: str) -> None:
-    """A late reply of the same kind names another panel: not taken for this one.
-
-    The check of the reply by itself, without the transport's marker request.
-    """
+    """A late reply of the same kind is dropped; a wrong one is refused."""
     ctrl = FakeController()
     build = {"reply_counts": m.get_panel_reply_stats, "tail_record": m.get_panel_tail}
     with Device.open(simulate=ctrl) as dev:
-        dev._transport.marker = dev._transport.marker_alt = None
-        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(build[read](1).frame, timeout=0.05)
+            raw(dev, build[read](1), timeout=0.05)
         ctrl.response_delay = 0.0
-        with pytest.raises(ProtocolError, match="asked for panel 2, got panel 1"):
+        assert getattr(dev.panels, read)(2).panel == 2
+        assert dev.stale_replies == 1
+        # The check of the reply by itself: a controller that answers for
+        # another panel than the one asked for.
+        with (
+            asked_instead(dev, build[read](1)),
+            pytest.raises(ProtocolError, match="asked for panel 2, got panel 1"),
+        ):
             getattr(dev.panels, read)(2)
-        # The reply for panel 2 was dropped: the next request gets its own.
         assert getattr(dev.panels, read)(3).panel == 3
-
-
-def test_resync_waits_for_a_slow_reply(ctrl: FakeController) -> None:
-    with Device.open(simulate=ctrl) as dev:
-        ctrl.response_delay = 0.5
-        with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
-        ctrl.response_delay = 0.0
-        assert dev.resync(quiet=0.7) is True
-        dev.refresh_rate = 250
-        assert dev.refresh_rate == 250
 
 
 def test_old_firmware_without_build_info() -> None:
@@ -733,36 +673,37 @@ def test_set_active_rows() -> None:
     with Device.open(simulate=ctrl) as dev:
         ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.set_active_rows(2).frame, timeout=0.05)
+            raw(dev, m.set_active_rows(2), timeout=0.05)
         ctrl.response_delay = 0.0
         # The shape is read from the controller before it is used again.
         sent = len(ctrl.received)
         assert dev.arena_shape == (2, 10) and dev.panel_count == 20
-        assert ctrl.received[sent:] == [
-            m.get_firmware_version().frame,  # the marker after the timeout
-            m.get_active_rows().frame,
-        ]
+        assert ctrl.received[sent:] == [m.get_active_rows().command]
         assert dev.active_rows().rows == 2
-        # The reply of an earlier request is not taken for this one's. Here
-        # without what keeps it out: the transport's marker request, and
-        # the read of the rows that follows a change with no reply.
-        dev._transport.marker = dev._transport.marker_alt = None
+        # The reply of an earlier request is not taken for this one's: it
+        # carries another request number.
         ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.set_active_rows(4).frame, timeout=0.05)
+            raw(dev, m.set_active_rows(4), timeout=0.05)
         ctrl.response_delay = 0.0
-        dev._rows_stale = False
-        with pytest.raises(ProtocolError, match="asked for 3, the reply says 4"):
+        assert dev.set_active_rows(3).rows == 3
+        assert dev.stale_replies == 2
+        assert dev.arena_shape == (3, 10)
+        # The check of the reply by itself: a controller that stores other
+        # rows than it was asked to.
+        with (
+            asked_instead(dev, m.set_active_rows(4)),
+            pytest.raises(ProtocolError, match="asked for 3, the reply says 4"),
+        ):
             dev.set_active_rows(3)
-        assert dev.arena_shape == (3, 10)  # read again after the mismatch
-        assert dev.active_rows().rows == 3
+        assert dev.arena_shape == (4, 10)  # read again after the mismatch
         dev.clear_active_rows()
     # A reply that did not come, then a change that is refused: the shape is
     # the one the controller drives, not the one of before.
     with Device.open(simulate=ctrl) as dev:
         ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.set_active_rows(2).frame, timeout=0.05)
+            raw(dev, m.set_active_rows(2), timeout=0.05)
         ctrl.response_delay = 0.0
         with pytest.raises(CommandError, match="out of range for this build"):
             dev.set_active_rows(5)
@@ -814,11 +755,11 @@ def test_changing_the_rows_closes_the_pattern() -> None:
         with pytest.raises(ValueError, match="no pattern is loaded"):
             dev.show_frame(0)
         assert len(ctrl.received) == sent
-        dev.send_raw(m.get_refresh_rate().frame)
+        raw(dev, m.get_refresh_rate())
         sent = len(ctrl.received)
         with pytest.raises(ValueError, match="no pattern is loaded"):
             dev.show_frame(0)
-        assert ctrl.received[sent:] == [m.get_health().frame]
+        assert ctrl.received[sent:] == [m.get_health().command]
         with pytest.raises(ValueError, match="no pattern is loaded"):
             dev.play_frames([0, 1], fps=100)
     # A pattern opened after a row change whose reply did not come stays
@@ -829,7 +770,7 @@ def test_changing_the_rows_closes_the_pattern() -> None:
         dev.patterns.refresh()
         ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.set_active_rows(2).frame, timeout=0.05)
+            raw(dev, m.set_active_rows(2), timeout=0.05)
         ctrl.response_delay = 0.0
         dev.show_pattern("two")
         dev.all_off()
@@ -846,22 +787,22 @@ def test_raw_row_change_that_changes_nothing() -> None:
         dev.patterns.refresh()
         dev.show_pattern("four")
         dev.all_off()
-        reply = dev.send_raw(bytes([0x02, Opcode.SET_ACTIVE_ROWS, 9]))
+        reply = dev.send_raw(Opcode.SET_ACTIVE_ROWS, bytes([9]))
         assert not reply.ok and "out of range" in reply.text
         sent = len(ctrl.received)
         dev.show_frame(1)  # the pattern is still open, and counted as open
-        assert ctrl.received[sent:] == [m.set_frame_position(1).frame]
+        assert ctrl.received[sent:] == [m.set_frame_position(1).command]
         assert dev.arena_shape == (4, 10)
         assert len(ctrl.received) == sent + 1
     old = FakeController(firmware_record=1)
     with Device.open(simulate=old) as dev:
-        dev.send_raw(m.set_active_rows(2).frame)
+        raw(dev, m.set_active_rows(2))
         sent = len(old.received)
         dev.all_off()
         assert dev.refresh_rate == 400
         assert old.received[sent:] == [
-            m.all_off().frame,
-            m.get_refresh_rate().frame,
+            m.all_off().command,
+            m.get_refresh_rate().command,
         ]
         # However the question came up: such firmware has one answer only.
         dev._rows_stale = True
@@ -876,15 +817,15 @@ def test_stop_does_not_wait_for_the_rows() -> None:
     with Device.open(simulate=ctrl) as dev:
         ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.set_active_rows(2).frame, timeout=0.05)
+            raw(dev, m.set_active_rows(2), timeout=0.05)
         ctrl.response_delay = 0.0
         sent = len(ctrl.received)
         dev.stop()
         dev.all_off()
-        assert m.get_active_rows().frame not in ctrl.received[sent:]
-        assert ctrl.received[-2:] == [m.stop_display().frame, m.all_off().frame]
+        assert m.get_active_rows().command not in ctrl.received[sent:]
+        assert ctrl.received[-2:] == [m.stop_display().command, m.all_off().command]
         assert dev.arena_shape == (2, 10)  # read now
-        assert ctrl.received[-1] == m.get_active_rows().frame
+        assert ctrl.received[-1] == m.get_active_rows().command
 
 
 def test_power_delivery() -> None:
@@ -982,8 +923,8 @@ def test_metronome_and_power_input() -> None:
 def _info_reply(ctrl: FakeController) -> bytes:
     """The payload of the controller's GET_CONTROLLER_INFO reply."""
     reply = ctrl._binary(0xC2, b"")
-    assert reply[0] == len(reply) - 1 and reply[1] == 0 and reply[2] == 0xC2
-    return reply[3:]
+    assert (reply.opcode, reply.status) == (0xC2, 0)
+    return reply.payload
 
 
 def test_firmware_without_feature_list_supports_no_feature() -> None:
@@ -1186,7 +1127,7 @@ def test_trial_with_a_range(dev: Device, ctrl: FakeController) -> None:
 def test_stream_image_range(dev: Device, ctrl: FakeController) -> None:
     image = np.full((40, 200), 15, dtype=np.uint8)
     dev.stream_image(image)
-    block = ctrl.received[-1][3 + 4 :][:203]
+    block = ctrl.received[-1][1 + 4 :][:203]
     assert block[-1] == 2  # the default range
     dev.stream_image(image, brightness_range=6)
     assert ctrl.received[-1][-1] == 6
@@ -1310,9 +1251,9 @@ def test_display_commands_are_not_sent_to_firmware_without_the_range() -> None:
 def test_panel_memory_frame(dev: Device, ctrl: FakeController) -> None:
     dev.show_panel_frame(3)
     assert ctrl.state is ArenaState.PSRAM_PLAY
-    assert ctrl.received[-1] == bytes([0x04, 0x3A, 3, 0, 2])  # the default range
+    assert ctrl.received[-1] == bytes([0x3A, 3, 0, 2])  # the default range
     dev.show_panel_frame(3, brightness_range=6)
-    assert ctrl.received[-1] == bytes([0x04, 0x3A, 3, 0, 6])
+    assert ctrl.received[-1] == bytes([0x3A, 3, 0, 6])
     assert not hasattr(dev, "play_panel_frames")  # 0x3B is retired
 
 
@@ -1446,8 +1387,9 @@ class _ImagesThenReconnect(list):  # type: ignore[type-arg]
         self._dev.reconnect(timeout=0.5)
 
 
-def _refresh_rate(ctrl: FakeController) -> bytes:
-    return ctrl.feed(m.get_refresh_rate().frame)
+def _refresh_rate(ctrl: FakeController) -> tuple[int, list[bytes]]:
+    """The rate the simulated controller has, and the commands that set one."""
+    return ctrl._refresh_hz, [f for f in ctrl.received if f[0] == 0x16]
 
 
 def test_images_prepared_for_other_firmware_are_not_sent(
@@ -1459,9 +1401,9 @@ def test_images_prepared_for_other_firmware_are_not_sent(
     reflashed = FakeController(mac=ctrl.mac, features=Feature(0))
     before = _refresh_rate(reflashed)
     with pytest.raises(UnsupportedCommand):
-        dev.play_images(_ImagesThenReconnect(dev, reflashed), fps=10, refresh_rate=400)
+        dev.play_images(_ImagesThenReconnect(dev, reflashed), fps=10, refresh_rate=500)
     assert dev.info.features == Feature(0)  # the reconnect did come in between
-    assert _refresh_rate(reflashed) == before
+    assert _refresh_rate(reflashed) == before == (300, [])  # its own rate
     assert reflashed.state is ArenaState.ALL_OFF
 
 
@@ -1485,11 +1427,11 @@ def test_images_prepared_for_another_arena_are_not_sent(
     with pytest.raises(DeviceError, match="arena changed"):
         dev.play_images(images, fps=10, refresh_rate=400)
     assert dev.arena_shape == (4, 10)  # the reconnect did come in between
-    assert _refresh_rate(taller) == before
+    assert _refresh_rate(taller) == before == (400, [])
     assert taller.state is ArenaState.ALL_OFF
 
 
-@pytest.mark.usefixtures("quick_resync")
+@pytest.mark.usefixtures("quick_timeout")
 @pytest.mark.parametrize(
     ("fault", "error"), [("not_g6", ProtocolError), ("silent", DeviceTimeout)]
 )
@@ -1719,38 +1661,31 @@ def test_analog_calibration_from_analog_out() -> None:
         assert len(ctrl.received) == sent
 
 
-def test_analog_calibration_reply_of_an_earlier_action() -> None:
-    """A late reply of another calibration action is not taken for this one.
-
-    The check of the reply by itself, without the transport's marker request.
-    """
+def test_analog_calibration_reply_of_another_action() -> None:
+    """A late reply of another calibration action is dropped; a wrong one is refused."""
     plain = FakeController()
     ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
     with Device.open(simulate=ctrl) as dev:
-        dev._transport.marker = dev._transport.marker_alt = None
         dev.io.discard_analog_calibration(1)  # the record was read before it
-        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.sample_analog_cal(2, 0, 0).frame, timeout=0.05)
+            raw(dev, m.sample_analog_cal(2, 0, 0), timeout=0.05)
         ctrl.response_delay = 0.0
-        with pytest.raises(ProtocolError, match="asked for channel 1 point A"):
-            dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 0)
-        # The reply to that sample was dropped: the next action gets its own.
+        dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 0)
+        assert dev.stale_replies == 1
         cal = dev.io.discard_analog_calibration(1)
         assert not cal.channels[0].held_a and cal.channels[1].held_a
-        # A sample's reply where the record is expected, and the reverse.
-        ctrl.response_delay = 0.6
-        with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.sample_analog_cal(1, 1, 0).frame, timeout=0.05)
-        ctrl.response_delay = 0.0
-        with pytest.raises(ProtocolError, match="analog calibration"):
-            dev.io.discard_analog_calibration(2)
-        assert dev.io.analog_calibration().channels[1].held_a is False
-        ctrl.response_delay = 0.6
-        with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.discard_analog_cal(1).frame, timeout=0.05)
-        ctrl.response_delay = 0.0
-        with pytest.raises(ProtocolError, match="expected 12"):
+        # The checks of the reply by themselves: a sample of another input,
+        # a sample's reply where the record is expected, and the reverse.
+        with asked_instead(dev, m.sample_analog_cal(2, 0, 0)):
+            with pytest.raises(ProtocolError, match="asked for channel 1 point A"):
+                dev.io.sample_analog_calibration(1, AnalogCalPoint.A, 0)
+            with pytest.raises(ProtocolError, match="analog calibration"):
+                dev.io.discard_analog_calibration(2)
+        with (
+            asked_instead(dev, m.discard_analog_cal(1)),
+            pytest.raises(ProtocolError, match="expected 12"),
+        ):
             dev.io.sample_analog_calibration(1, AnalogCalPoint.B, 0)
         assert dev.io.discard_analog_calibration(1).channels[0].held_b is False
 
@@ -1811,7 +1746,7 @@ def test_loopback_calibration_does_not_replace_a_driven_one() -> None:
             dev.io.commit_analog_calibration(1, method=AnalogCalMethod.AO_METER)
         assert type(kept.value) is DeviceError
         # Only the record was read; the points are held and nothing changed.
-        assert ctrl.received[sent:] == [m.get_analog_cal().frame]
+        assert ctrl.received[sent:] == [m.get_analog_cal().command]
         now = dev.io.analog_calibration().channels[0]
         assert now.held_a and now.held_b
         assert (
@@ -1881,7 +1816,7 @@ def test_raw_calibration_command_voids_the_points_sampled() -> None:
         dev.io.sample_analog_calibration(2, AnalogCalPoint.B, 4500)
         # Another point A of Analog In 1, taken past this object's methods.
         ctrl.analog_in = (-4200, 0)
-        assert dev.send_raw(m.sample_analog_cal(1, 0, -4200).frame).ok
+        assert raw(dev, m.sample_analog_cal(1, 0, -4200)).ok
         sent = len(ctrl.received)
         with pytest.raises(DeviceError, match="sample point A and point B"):
             dev.io.commit_analog_calibration(1)
@@ -1907,7 +1842,7 @@ def test_calibration_points_belong_to_the_device() -> None:
         other.sample_analog_calibration(1, AnalogCalPoint.A, -4500)
         ctrl.analog_in = (4500, 0)
         other.sample_analog_calibration(1, AnalogCalPoint.B, 4500)
-        dev.send_raw(m.discard_analog_cal(1).frame)
+        raw(dev, m.discard_analog_cal(1))
         sent = len(ctrl.received)
         with pytest.raises(DeviceError, match="sample"):
             other.commit_analog_calibration(1)
@@ -1931,27 +1866,20 @@ def test_calibration_of_an_older_record_version_is_left_alone(
         ):
             with pytest.raises(ProtocolError, match="record version 1"):
                 call()
-        assert not any(frame[1] == 0xA6 for frame in ctrl.received)
+        assert not any(frame[0] == 0xA6 for frame in ctrl.received)
 
 
-def test_analog_calibration_record_of_an_earlier_action() -> None:
-    """A record that does not show what was asked for is not returned.
-
-    The check of the reply by itself, without the transport's marker request.
-    """
+def test_analog_calibration_record_of_another_action() -> None:
+    """A record that does not show what was asked for is not returned."""
     plain = FakeController()
     ctrl = FakeController(capabilities=plain.capabilities | Capability.AI_CAL)
     with Device.open(simulate=ctrl) as dev:
-        dev._transport.marker = dev._transport.marker_alt = None
         dev.io.discard_analog_calibration(2)  # the record was read before it
-        ctrl.response_delay = 0.6
-        with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.discard_analog_cal(1).frame, timeout=0.05)
-        ctrl.response_delay = 0.0
-        with pytest.raises(ProtocolError, match="does not show what was asked"):
+        with (
+            asked_instead(dev, m.discard_analog_cal(1)),
+            pytest.raises(ProtocolError, match="does not show what was asked"),
+        ):
             dev.io.set_analog_deadband(1, 77)
-        # The controller did store it; the late reply was dropped.
-        assert dev.io.analog_calibration().channels[0].deadband_mv == 77
         assert dev.io.set_analog_deadband(1, 78).channels[0].deadband_mv == 78
 
 
@@ -2139,26 +2067,24 @@ def _i2c_controller() -> FakeController:
     return ctrl
 
 
-def test_i2c_reply_of_an_earlier_transfer_is_refused() -> None:
-    """A late reply of another length is not taken for this transfer.
-
-    The check of the reply by itself, without the transport's marker request.
-    """
+def test_i2c_reply_of_another_transfer_is_refused() -> None:
+    """A late reply is dropped; a reply of another length is refused."""
     ctrl = _i2c_controller()
     with Device.open(simulate=ctrl) as dev:
-        dev._transport.marker = dev._transport.marker_alt = None
-        ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+        ctrl.response_delay = 0.6
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.i2c_transfer(0x6A, b"\x10", 2).frame, timeout=0.05)
+            raw(dev, m.i2c_transfer(0x6A, b"\x10", 2), timeout=0.05)
         ctrl.response_delay = 0.0
-        with pytest.raises(ProtocolError, match="asked for 6 bytes, got 2"):
+        sent = len(ctrl.received)
+        assert dev.io.i2c_transfer(0x6A, b"\x40", 6) == bytes(range(0x40, 0x46))
+        assert [f[0] for f in ctrl.received[sent:]] == [0xB1]  # nothing before it
+        assert dev.stale_replies == 1
+        with (
+            asked_instead(dev, m.i2c_transfer(0x6A, b"\x10", 2)),
+            pytest.raises(ProtocolError, match="asked for 6 bytes, got 2"),
+        ):
             dev.io.i2c_transfer(0x6A, b"\x40", 6)
-        # The reply to that transfer is dropped before the next one is sent
-        # (a bus scan comes first), also one of the same length.
         assert dev.io.i2c_transfer(0x6A, b"\x80", 6) == bytes(range(0x80, 0x86))
-        assert [f[1] for f in ctrl.received[-2:]] == [0xB0, 0xB1]
-        assert dev.io.i2c_transfer(0x6A, b"\x90", 6) == bytes(range(0x90, 0x96))
-        assert ctrl.received[-2][1] == 0xB1  # no scan before a normal transfer
 
 
 def test_i2c_transfer_after_one_that_timed_out(
@@ -2166,42 +2092,29 @@ def test_i2c_transfer_after_one_that_timed_out(
 ) -> None:
     """A late reply of the same length is not taken for the next transfer."""
     ctrl = _i2c_controller()
-    with Device.open(simulate=ctrl) as dev:
-        monkeypatch.setattr(m, "I2C_TRANSFER_TIMEOUT", 0.05)
+
+    def lost(dev: Device, write: bytes, read: int = 0) -> None:
+        """The transfer is done; its reply comes 0.6 s late."""
         ctrl.response_delay = 0.6
-        with pytest.raises(DeviceTimeout):
-            dev.io.i2c_transfer(0x6A, b"\x10", 2)
+        with monkeypatch.context() as patch:
+            patch.setattr(m, "I2C_TRANSFER_TIMEOUT", 0.05)
+            with pytest.raises(DeviceTimeout):
+                dev.io.i2c_transfer(0x6A, write, read)
         ctrl.response_delay = 0.0
+
+    with Device.open(simulate=ctrl) as dev:
+        lost(dev, b"\x10", 2)
         # Same length as the late reply: the bytes are those asked for.
         assert dev.io.i2c_transfer(0x6A, b"\x40", 2) == b"\x40\x41"
         assert dev.io.i2c_transfer(0x6A, b"\x50", 2) == b"\x50\x51"
         # A write that got no reply, then a write to a device that is not
         # there: not taken for done.
-        ctrl.response_delay = 0.6
-        with pytest.raises(DeviceTimeout):
-            dev.io.i2c_transfer(0x6A, b"\x20\x99")
+        lost(dev, b"\x20\x99")
         assert ctrl.i2c_memory[0x6A][0x20] == 0x99  # it was written all the same
-        ctrl.response_delay = 0.0
         with pytest.raises(CommandError, match="NACK"):
             dev.io.i2c_transfer(0x6B, b"\x20\x77")
         assert dev.io.i2c_transfer(0x6A, b"\x20\x55") == b""
         assert ctrl.i2c_memory[0x6A][0x20] == 0x55
-
-
-def test_i2c_bus_that_stays_busy_after_a_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ctrl = _i2c_controller()
-    monkeypatch.setattr(device_module, "_I2C_SETTLE_WAIT", 0.0)
-    with Device.open(simulate=ctrl) as dev:
-        dev.io._i2c_unsettled = True
-        ctrl.i2c_busy = True
-        sent = len(ctrl.received)
-        with pytest.raises(DeviceTimeout, match="stays busy"):
-            dev.io.i2c_transfer(0x6A, b"\x10", 2)
-        assert {f[1] for f in ctrl.received[sent:]} == {0xB0}  # scans only
-        ctrl.i2c_busy = False
-        assert dev.io.i2c_transfer(0x6A, b"\x10", 2) == b"\x10\x11"
 
 
 def test_i2c_scan() -> None:
@@ -2390,83 +2303,70 @@ def test_cache_from_open_and_after_reconnect(ctrl: FakeController) -> None:
 
 
 @pytest.fixture
-def quick_resync(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Shorter waits: the simulator answers at once."""
+def quick_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A shorter wait for a reply: the simulator answers at once."""
     from arena_interface import messages
 
     monkeypatch.setattr(messages, "DEFAULT_TIMEOUT", 0.1)
-    # Longer than the 20 ms for which a controller ignores input after a
-    # byte it cannot read: tries that follow faster would all be ignored.
-    monkeypatch.setattr(device_module, "RESYNC_TIMEOUT", 0.03)
 
 
 @pytest.mark.parametrize(
     "junk",
     [
         b" G6 arena controller fw 1",  # echoed start-up text (seen on hardware)
-        b"\x31x",  # the longest binary command: 48 more bytes needed
-        b"2\x10\x00",  # a stream-frame header waiting for 16 bytes
+        b"\x01\xc2",  # the first command of a program that speaks the earlier form
+        b"\xf5",  # a marker and nothing more
+        encode_frame(7, Opcode.ALL_ON, b"\x03")[:-2],  # a command that was cut
         b"+GCAP\r",  # a modem probe
     ],
 )
-@pytest.mark.usefixtures("quick_resync")
-def test_open_clears_stray_input_held_by_the_controller(
-    ctrl: FakeController, junk: bytes, caplog: pytest.LogCaptureFixture
+def test_open_finds_the_controller_behind_stray_input(
+    ctrl: FakeController, junk: bytes
 ) -> None:
     ctrl.feed(junk)  # received before we connect; the controller waits for more
-    caplog.set_level("INFO", logger="arena_interface.device")
     with Device.open(simulate=ctrl) as dev:
         assert Capability.G6_MODE in dev.capabilities
         assert dev.patterns.find("demo_gs2") == 2  # later exchanges are in step
-    assert "extra request" in caplog.text
+        counters = dev.diagnostics.link_counters()
+        assert counters.bytes_dropped == len(junk)
+    # One request did it, and nothing of the stray bytes was carried out.
+    assert ctrl.received[0] == m.get_controller_info().command
+    assert ctrl.state is ArenaState.ALL_OFF
 
 
-def test_open_without_stray_input_needs_no_retries(
-    ctrl: FakeController, caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level("INFO", logger="arena_interface.device")
-    with Device.open(simulate=ctrl):
-        pass
-    assert "extra request" not in caplog.text
-
-
-@pytest.mark.connect_wait  # the wait as the library has it
-@pytest.mark.usefixtures("quick_resync")
 def test_open_does_not_complete_a_command_that_was_cut_off(
     ctrl: FakeController,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The first request must not become the last bytes of a stored write."""
+    """The first request does not become the last bytes of a stored write."""
     day = datetime.date(2027, 1, 5)
-    cut_off = m.set_panel_info(1, 6, 123456, day).frame[:-2]
+    request = m.set_panel_info(1, 6, 123456, day)
+    cut_off = encode_frame(200, request.opcode, request.body)[:-2]
     ctrl.feed(cut_off)
-    caplog.set_level("INFO", logger="arena_interface")
     with Device.open(simulate=ctrl) as dev:
-        # The controller dropped the command during the wait.
-        assert dev.panels.label(1).serial == 1001
-    assert "extra request" not in caplog.text and "stale" not in caplog.text
-    assert not any(frame[1] == Opcode.SET_PANEL_INFO for frame in ctrl.received)
-    # What the wait prevents: without it the request, 01 C2, is taken for
-    # the date, and the label is stored. The log shows a reply nobody asked
-    # for.
-    monkeypatch.setattr(device_module, "CONNECT_QUIET", 0.0)
-    hasty = FakeController()
+        assert dev.panels.label(1).serial == 1001  # as it was
+        assert dev.stale_replies == 0 and dev.discarded_bytes == 0
+    assert not any(frame[0] == Opcode.SET_PANEL_INFO for frame in ctrl.received)
+
+
+def test_open_waits_for_a_long_command_that_was_cut_off(ctrl: FakeController) -> None:
+    """The controller gives the start up after 250 ms; the request is found then."""
+    size = stream_frame_size(20, GrayLevel.GS16)
+    ctrl.feed(encode_frame(200, Opcode.STREAM_FRAME, bytes(size))[:1000])
     started = time.monotonic()
-    hasty._clock = lambda: started  # however long this test is held up
-    hasty.feed(cut_off)
-    caplog.clear()
-    with Device.open(simulate=hasty) as dev:
-        label = dev.panels.label(1)
-        assert label.serial == 123456 and label.date not in (None, day)
-    assert "skipping stale response for 0xd9" in caplog.text
+    with Device.open(simulate=ctrl) as dev:
+        assert 0.2 < time.monotonic() - started < 0.9
+        assert dev.diagnostics.link_counters().given_up == 1
+    assert ctrl.received[0] == m.get_controller_info().command
 
 
-@pytest.mark.usefixtures("quick_resync")
+@pytest.mark.usefixtures("quick_timeout")
 def test_open_gives_up_on_a_silent_controller(ctrl: FakeController) -> None:
     ctrl.muted = True
-    with pytest.raises(DeviceTimeout, match="27 tries"):
+    with pytest.raises(
+        DeviceTimeout, match="does not answer. Its firmware may be older"
+    ):
         Device.open(simulate=ctrl)
+    assert ctrl.received == [m.get_controller_info().command]  # asked once
 
 
 # -- the panels as a fleet ---------------------------------------------------
@@ -2605,7 +2505,7 @@ def test_panel_identity_reply_check_and_tail(dev: Device, ctrl: FakeController) 
     diag = dev.panels.diagnostics(3)  # asks the panel: the display is stopped
     assert diag.temperature_c == 31.2 and diag.messages > 0
     assert (diag.panel_status, diag.errors_shown, diag.scan_faults) == (0, 0, 0)
-    assert ctrl.received[-1] == m.get_panel_diag(3).frame  # nothing after it
+    assert ctrl.received[-1] == m.get_panel_diag(3).command  # nothing after it
 
 
 def test_panel_without_a_reply_gets_dark_frames(
@@ -2616,11 +2516,11 @@ def test_panel_without_a_reply_gets_dark_frames(
     with pytest.raises(CommandError, match="no valid reply") as silent:
         dev.panels.diagnostics(4)
     assert silent.value.status == 1 and silent.value.message.endswith("00" * 24)
-    assert ctrl.received[-2:] == [m.get_panel_diag(4).frame, m.all_off().frame]
+    assert ctrl.received[-2:] == [m.get_panel_diag(4).command, m.all_off().command]
     # Another refusal sends nothing more.
     with pytest.raises(CommandError, match="out of range"):
         dev.panels.diagnostics(21)
-    assert ctrl.received[-1] == m.get_panel_diag(21).frame
+    assert ctrl.received[-1] == m.get_panel_diag(21).command
 
 
 def test_panel_query_without_a_reply_gets_dark_frames(
@@ -2631,14 +2531,11 @@ def test_panel_query_without_a_reply_gets_dark_frames(
     ctrl.response_delay = 0.6
     with pytest.raises(DeviceTimeout) as lost:
         dev.panels.diagnostics(4)
-    # The dark frames were sent (after the marker request that follows a
-    # timeout), and their reply came after the late one.
-    assert ctrl.received[-3:] == [
-        m.get_panel_diag(4).frame,
-        m.get_firmware_version().frame,
-        m.all_off().frame,
-    ]
+    # The dark frames were sent at once, and their reply came after the
+    # late one.
+    assert ctrl.received[-2:] == [m.get_panel_diag(4).command, m.all_off().command]
     assert not getattr(lost.value, "__notes__", [])
+    assert dev.stale_replies == 1  # the query's reply, dropped
     ctrl.response_delay = 0.0
     assert dev.panels.diagnostics(5).temperature_c == 32.4
 
@@ -2670,15 +2567,14 @@ def test_panel_commands_are_not_sent_to_firmware_without_them() -> None:
 
 
 def test_download_in_blocks_is_the_same_file(dev: Device, ctrl: FakeController) -> None:
-    data = make_test_pattern(2, 10, 3)
+    data = make_test_pattern(2, 10, 30)
     new_id = dev.patterns.upload("b_stripes.pat", data)
     sent = len(ctrl.received)
-    assert dev.patterns.download(new_id, blocks=True) == data
-    blocks = [f for f in ctrl.received[sent:] if f[1] == 0x8C]
-    assert len(blocks) == -(-len(data) // 184)  # the last block ends the file
-    assert dev.patterns.download("b_stripes", blocks=True) == dev.patterns.download(
-        new_id
-    )
+    assert dev.patterns.download(new_id) == data
+    blocks = [f for f in ctrl.received[sent:] if f[0] == 0x8C]
+    assert len(blocks) == -(-len(data) // 4096) > 1  # the last block ends the file
+    assert all(f[-2:] == (4096).to_bytes(2, "little") for f in blocks)
+    assert dev.patterns.download("b_stripes") == dev.patterns.download(new_id)
 
 
 def test_manifest(dev: Device, ctrl: FakeController) -> None:
@@ -2694,14 +2590,19 @@ def test_manifest(dev: Device, ctrl: FakeController) -> None:
 
 
 @contextlib.contextmanager
-def _patched_block(handler: Any) -> Iterator[None]:
-    """The simulated controller answers 0x8C with ``handler(self, p, old)``."""
-    old = testing._HANDLERS[0x8C]
-    testing._HANDLERS[0x8C] = lambda self, p: handler(self, p, old)
+def _patched(opcode: int, handler: Any) -> Iterator[None]:
+    """The simulated controller answers ``opcode`` with ``handler(self, p, old)``."""
+    old = testing._HANDLERS[opcode]
+    testing._HANDLERS[opcode] = lambda self, p: handler(self, p, old)
     try:
         yield
     finally:
-        testing._HANDLERS[0x8C] = old
+        testing._HANDLERS[opcode] = old
+
+
+def _patched_block(handler: Any) -> contextlib.AbstractContextManager[None]:
+    """The simulated controller answers 0x8C with ``handler(self, p, old)``."""
+    return _patched(0x8C, handler)
 
 
 def test_block_read_by_name_follows_the_file_when_the_list_changes(
@@ -2709,18 +2610,19 @@ def test_block_read_by_name_follows_the_file_when_the_list_changes(
 ) -> None:
     # A file sorted before it is added between two blocks: the id of
     # demo_gs2.pat moves from 2 to 3, and id 2 now names another file.
-    data = ctrl.files["demo_gs2.pat"]
+    data = ctrl.files["demo_gs2.pat"] = make_test_pattern(2, 10, 20)
+    dev.patterns.refresh()
     assert dev.patterns.find("demo_gs2") == 2
     calls: list[bytes] = []
 
-    def add_once(self: FakeController, p: bytes, old: Any) -> bytes:
+    def add_once(self: FakeController, p: bytes, old: Any) -> Any:
         calls.append(p)
         if len(calls) == 2:
             self.files["demo_gs1.pat"] = make_test_pattern(2, 10, 5)
         return old(self, p)
 
     with _patched_block(add_once):
-        assert dev.patterns.download("demo_gs2", blocks=True) == data
+        assert dev.patterns.download("demo_gs2") == data
     assert ctrl.pattern_names.index("demo_gs2.pat") == 2  # id 3 now
     assert struct.unpack("<H", calls[-1][:2])[0] == 3  # read under its new id
 
@@ -2731,7 +2633,7 @@ def test_block_read_by_name_does_not_trust_names_read_earlier(
     assert dev.patterns.find("demo_gs2") == 2  # the names are now cached
     ctrl.files["demo_gs1.pat"] = make_test_pattern(2, 10, 5)  # card changed
     data = ctrl.files["demo_gs2.pat"]
-    assert dev.patterns.download("demo_gs2.pat", blocks=True) == data
+    assert dev.patterns.download("demo_gs2.pat") == data
 
 
 def test_block_read_by_id_fails_when_the_files_change(
@@ -2739,7 +2641,7 @@ def test_block_read_by_id_fails_when_the_files_change(
 ) -> None:
     calls: list[bytes] = []
 
-    def change_once(self: FakeController, p: bytes, old: Any) -> bytes:
+    def change_once(self: FakeController, p: bytes, old: Any) -> Any:
         calls.append(p)
         if len(calls) == 2:
             self.files["demo_gs1.pat"] = make_test_pattern(2, 10, 5)
@@ -2749,24 +2651,24 @@ def test_block_read_by_id_fails_when_the_files_change(
         _patched_block(change_once),
         pytest.raises(ProtocolError, match="may name another file"),
     ):
-        dev.patterns.download(2, blocks=True)
+        dev.patterns.download(1)
     assert len(calls) == 2  # not read again: the id may be of another file
 
 
 def test_block_read_gives_up_when_the_files_keep_changing(
     dev: Device, ctrl: FakeController
 ) -> None:
-    ctrl.files["MANIFEST.bin"] = bytes(400)
+    ctrl.files["MANIFEST.bin"] = bytes(5000)
     calls: list[bytes] = []
 
-    def always_change(self: FakeController, p: bytes, old: Any) -> bytes:
+    def always_change(self: FakeController, p: bytes, old: Any) -> Any:
         calls.append(p)
         self._files_changed()
         return old(self, p)
 
     with _patched_block(always_change):
         with pytest.raises(ProtocolError, match="changed while"):
-            dev.patterns.download("demo_gs2", blocks=True)
+            dev.patterns.download("demo_gs16")
         assert len(calls) == 2 * 3  # three tries of two blocks each
         with pytest.raises(ProtocolError, match="changed while"):
             dev.patterns.manifest()
@@ -2777,45 +2679,46 @@ def test_block_read_refuses_a_file_that_changes_size(
 ) -> None:
     calls: list[bytes] = []
 
-    def grows(self: FakeController, p: bytes, old: Any) -> bytes:
+    def grows(self: FakeController, p: bytes, old: Any) -> Any:
         calls.append(p)
-        reply = bytearray(old(self, p))
+        reply = old(self, p)
         if len(calls) == 2:  # same file list number, another size
-            reply[3:7] = struct.pack("<I", struct.unpack("<I", reply[3:7])[0] + 184)
-        return bytes(reply)
+            size = struct.unpack("<I", reply.payload[:4])[0] + 184
+            reply = reply._replace(payload=struct.pack("<I", size) + reply.payload[4:])
+        return reply
 
     with _patched_block(grows), pytest.raises(ProtocolError, match="may name another"):
-        dev.patterns.download(1, blocks=True)
+        dev.patterns.download(1)
 
 
 def test_block_read_refuses_a_short_block_and_another_offset(
     dev: Device, ctrl: FakeController
 ) -> None:
-    def short(self: FakeController, p: bytes, old: Any) -> bytes:
-        return old(self, p[:6] + bytes([100]))  # 100 bytes where 184 are due
+    def short(self: FakeController, p: bytes, old: Any) -> Any:
+        return old(self, p[:6] + bytes([100, 0]))  # 100 bytes where 4096 are due
 
     with _patched_block(short), pytest.raises(ProtocolError, match="100 bytes at"):
-        dev.patterns.download(1, blocks=True)
+        dev.patterns.download(1)
 
-    def empty(self: FakeController, p: bytes, old: Any) -> bytes:
-        return old(self, p[:6] + bytes([0]))  # no progress: must not loop
+    def empty(self: FakeController, p: bytes, old: Any) -> Any:
+        return old(self, p[:6] + bytes(2))  # no progress: must not loop
 
     with _patched_block(empty), pytest.raises(ProtocolError, match="0 bytes at"):
-        dev.patterns.download(1, blocks=True)
+        dev.patterns.download(1)
 
-    def shifted(self: FakeController, p: bytes, old: Any) -> bytes:
-        idx, offset, want = struct.unpack("<HIB", p)
-        return old(self, struct.pack("<HIB", idx, offset + 4, want))
+    def shifted(self: FakeController, p: bytes, old: Any) -> Any:
+        idx, offset, want = struct.unpack("<HIH", p)
+        return old(self, struct.pack("<HIH", idx, offset + 4, want))
 
     with _patched_block(shifted), pytest.raises(ProtocolError, match="got file 1 at"):
-        dev.patterns.download(1, blocks=True)
+        dev.patterns.download(1)
 
 
 def test_block_read_takes_pattern_ids_only(dev: Device, ctrl: FakeController) -> None:
     sent = len(ctrl.received)
     for bad in (0, 0xFF00, 0xFF01):
         with pytest.raises(ValueError, match="pattern ids"):
-            dev.patterns.download(bad, blocks=True)
+            dev.patterns.download(bad)
     assert len(ctrl.received) == sent
 
 
@@ -2824,31 +2727,437 @@ def test_block_read_refuses_a_reply_of_another_request(
 ) -> None:
     old = testing._HANDLERS[0x8C]
 
-    def other_file(self: FakeController, p: bytes) -> bytes:
+    def other_file(self: FakeController, p: bytes) -> Any:
         return old(self, bytes([2, 0]) + p[2:])  # answers for pattern 2
 
     testing._HANDLERS[0x8C] = other_file
     try:
         with pytest.raises(ProtocolError, match="got file 2"):
-            dev.patterns.download(1, blocks=True)
+            dev.patterns.download(1)
     finally:
         testing._HANDLERS[0x8C] = old
 
 
 def test_block_read_is_not_sent_to_firmware_without_it() -> None:
-    ctrl = FakeController(features=Feature.RANGE | Feature.MODES)
+    ctrl = FakeController(features=Feature.RANGE | Feature.MODES | Feature.FRAMED_LINK)
     with Device.open(simulate=ctrl) as dev:
         sent = len(ctrl.received)
         with pytest.raises(UnsupportedCommand, match="PATTERN_BLOCK_READ"):
-            dev.patterns.download(1, blocks=True)
+            dev.patterns.download(1)
         with pytest.raises(UnsupportedCommand, match="PATTERN_BLOCK_READ"):
             dev.patterns.manifest()
         with pytest.raises(UnsupportedCommand, match="PATTERN_BLOCK_READ"):
-            dev.patterns.download("demo_gs2", blocks=True)  # no name lookup
+            dev.patterns.download("demo_gs2")  # no name lookup
         with pytest.raises(UnsupportedCommand, match="PATTERN_BLOCK_READ"):
-            dev.patterns.download("no_such_file", blocks=True)
+            dev.patterns.download("no_such_file")
         assert len(ctrl.received) == sent
-        assert dev.patterns.download(1) == ctrl.files[ctrl.pattern_names[0]]
+
+
+# -- files in frames: an upload in chunks, the archive from blocks -------------
+
+_FILE_OPS = (0x87, 0x89, 0x8B, 0x8D, 0x83)
+
+
+def _file_ops(ctrl: FakeController, since: int) -> list[int]:
+    """The opcodes of the upload commands the controller received."""
+    return [f[0] for f in ctrl.received[since:] if f[0] in _FILE_OPS]
+
+
+def test_upload_goes_in_chunks(dev: Device, ctrl: FakeController) -> None:
+    data = make_test_pattern(2, 10, 30)
+    chunks = -(-len(data) // 4096)
+    assert chunks > 1 and len(data) % 4096
+    sent = len(ctrl.received)
+    new_id = dev.patterns.upload("b_stripes.pat", data)
+    # To the staging file, which is then named.
+    assert _file_ops(ctrl, sent) == [0x87, *[0x89] * chunks, 0x8B, 0x83]
+    assert ctrl.files["b_stripes.pat"] == data and ctrl._upload is None
+    # Over a pattern that is there: to its id, and no name is given.
+    other = make_test_pattern(2, 10, 3)
+    sent = len(ctrl.received)
+    assert dev.patterns.upload("b_stripes.pat", other, overwrite=True) == new_id
+    assert _file_ops(ctrl, sent) == [0x87, *[0x89] * -(-len(other) // 4096), 0x8B]
+    begin = next(f for f in ctrl.received[sent:] if f[0] == 0x87)
+    assert begin[1:3] == new_id.to_bytes(2, "little")
+    assert ctrl.files["b_stripes.pat"] == other
+
+
+def test_upload_sends_a_chunk_again_when_its_reply_is_lost(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The controller takes the last chunk a second time and writes it once."""
+    monkeypatch.setattr(m, "UPLOAD_CHUNK_TIMEOUT", 0.1)
+    data = make_test_pattern(2, 10, 30)
+    calls: list[bytes] = []
+
+    def lose_the_second(self: FakeController, p: bytes, old: Any) -> Any:
+        calls.append(p)
+        self.muted = len(calls) == 2  # its reply does not come
+        return old(self, p)
+
+    with _patched(0x89, lose_the_second):
+        dev.patterns.upload("b_stripes.pat", data)
+    assert ctrl.files["b_stripes.pat"] == data
+    assert calls[1] == calls[2] and len(calls) == -(-len(data) // 4096) + 1
+    # Twice without a reply: the upload fails, and is canceled.
+    calls.clear()
+    before = dict(ctrl.files)
+
+    def lose_every(self: FakeController, p: bytes, old: Any) -> Any:
+        calls.append(p)
+        self.muted = True
+        return old(self, p)
+
+    def unmute(self: FakeController, p: bytes, old: Any) -> Any:
+        self.muted = False
+        return old(self, p)
+
+    sent = len(ctrl.received)
+    with (
+        _patched(0x89, lose_every),
+        _patched(0x8D, unmute),
+        pytest.raises(DeviceTimeout, match="0x89"),
+    ):
+        dev.patterns.upload("c_other.pat", data)
+    assert len(calls) == 2
+    assert _file_ops(ctrl, sent) == [0x87, 0x89, 0x89, 0x8D]
+    assert ctrl.files == before and ctrl._upload is None
+
+
+def test_upload_goes_on_from_the_offset_the_controller_names(
+    dev: Device, ctrl: FakeController
+) -> None:
+    data = make_test_pattern(2, 10, 30)
+    calls: list[int] = []
+
+    def drop_the_first(self: FakeController, p: bytes, old: Any) -> Any:
+        offset = struct.unpack_from("<I", p)[0]
+        calls.append(offset)
+        if len(calls) == 1:  # answered, and not written
+            return testing._resp(0x89, 0, struct.pack("<I", len(p) - 4))
+        return old(self, p)
+
+    with _patched(0x89, drop_the_first):
+        dev.patterns.upload("b_stripes.pat", data)
+    assert ctrl.files["b_stripes.pat"] == data
+    assert calls[:3] == [0, 4096, 0]  # status 2 said: from 0
+    # A controller that never agrees with the offset it is sent.
+
+    def elsewhere(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x89, 2, struct.pack("<I", 1))
+
+    sent = len(ctrl.received)
+    with (
+        _patched(0x89, elsewhere),
+        pytest.raises(ProtocolError, match="sent offset 1 .* expects 1"),
+    ):
+        dev.patterns.upload("c_other.pat", data)
+    assert _file_ops(ctrl, sent)[-1] == 0x8D and "c_other.pat" not in ctrl.files
+
+
+def test_upload_over_a_pattern_whose_id_names_another_file_by_then(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The id is looked up before the begin: it is checked again behind it."""
+    data = make_test_pattern(2, 10, 3)
+    dev.patterns.upload("m_one.pat", data)
+    before = dict(ctrl.files)
+
+    def another_file_first(self: FakeController, p: bytes, old: Any) -> Any:
+        # Something else writes the card between the look-up and the begin.
+        self.files["a_first.pat"] = make_test_pattern(2, 10, 2)
+        self._files_changed()
+        return old(self, p)
+
+    sent = len(ctrl.received)
+    with (
+        _patched(0x87, another_file_first),
+        pytest.raises(ProtocolError, match="is not 'm_one.pat' any more"),
+    ):
+        dev.patterns.upload("m_one.pat", make_test_pattern(2, 10, 4), overwrite=True)
+    assert _file_ops(ctrl, sent) == [0x87, 0x8D]  # no chunk was sent
+    added = ctrl.files.pop("a_first.pat")
+    assert ctrl.files == before and added == make_test_pattern(2, 10, 2)
+    assert ctrl._upload is None
+
+
+def test_a_name_the_controller_would_refuse_is_refused_before_the_upload(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """Else the bytes would be on the card as the staging file, with no name."""
+    data = make_test_pattern(2, 10, 3)
+    sent = len(ctrl.received)
+    for name in ("a/b.pat", "x" * 60 + ".pat", "caf\u00e9.pat"):
+        with pytest.raises(ValueError, match="pattern names"):
+            dev.patterns.upload(name, data)
+    assert len(ctrl.received) == sent and ctrl.pattern_temp is None
+
+
+@pytest.mark.parametrize("data", [5, "G6PT", [1, 2, 3], None])
+def test_upload_takes_bytes_and_nothing_like_them(
+    dev: Device, ctrl: FakeController, data: Any
+) -> None:
+    """A number would be that many zero bytes, over a pattern that is there."""
+    before = dict(ctrl.files)
+    sent = len(ctrl.received)
+    for upload in (
+        lambda: dev.patterns.upload("demo_gs2.pat", data, overwrite=True),
+        lambda: dev.patterns.upload("new.pat", data),
+        lambda: dev.panel_firmware.upload(data),
+    ):
+        with pytest.raises(TypeError, match="data must be bytes"):
+            upload()
+    assert _file_ops(ctrl, sent) == [] and ctrl.files == before
+    assert ctrl.firmware_image is None
+
+
+def test_upload_to_a_full_list_says_that_the_file_has_no_id(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The controller names the file and answers id 0 when its list is full."""
+
+    def no_id(self: FakeController, p: bytes, old: Any) -> Any:
+        reply = old(self, p)
+        return testing._resp(0x83, 0, bytes(2)) if reply.status == 0 else reply
+
+    with _patched(0x83, no_id), pytest.raises(ProtocolError, match="list .* is full"):
+        dev.patterns.upload("zz_last.pat", make_test_pattern(2, 10, 3))
+
+
+def test_a_commit_without_a_reply_says_what_is_not_known(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(m, "SD_TIMEOUT", 0.1)
+    data = make_test_pattern(2, 10, 3)
+
+    def silent(self: FakeController, p: bytes, old: Any) -> Any:
+        self.muted = True
+        return old(self, p)
+
+    def unmute(self: FakeController, p: bytes, old: Any) -> Any:
+        self.muted = False
+        return old(self, p)
+
+    sent = len(ctrl.received)
+    with (
+        _patched(0x8B, silent),
+        _patched(0x8D, unmute),
+        pytest.raises(DeviceTimeout, match="0x8b.*in place is not known"),
+    ):
+        dev.patterns.upload("demo_gs2.pat", data, overwrite=True)
+    assert _file_ops(ctrl, sent)[-2:] == [0x8B, 0x8D]
+    assert ctrl.files["demo_gs2.pat"] == data  # it was in place all the same
+
+
+def test_download_by_name_goes_on_when_the_id_moves(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """A pattern in front of it is deleted between two blocks: its id goes down."""
+    data = make_test_pattern(2, 10, 30)
+    assert len(data) > 4096
+    dev.patterns.upload("zz_long.pat", data)
+    first = ctrl.pattern_names[0]
+    calls: list[int] = []
+
+    def delete_the_first(self: FakeController, p: bytes, old: Any) -> Any:
+        calls.append(struct.unpack_from("<H", p)[0])
+        if len(calls) == 2:
+            del self.files[first]
+            self._files_changed()
+        return old(self, p)
+
+    with _patched(0x8C, delete_the_first):
+        assert dev.patterns.download("zz_long.pat") == data
+    assert calls[0] == calls[1] == len(ctrl.pattern_names) + 1  # then the new id
+    assert set(calls[2:]) == {len(ctrl.pattern_names)}
+    # The id has the name and the controller refuses all the same: its error.
+
+    def refuse(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x8C, 1, "File open failed")
+
+    with _patched(0x8C, refuse), pytest.raises(CommandError, match="File open failed"):
+        dev.patterns.download("zz_long.pat")
+
+
+def test_upload_that_the_commit_refuses_is_canceled(
+    dev: Device, ctrl: FakeController
+) -> None:
+    data = make_test_pattern(2, 10, 3)
+    before = dict(ctrl.files)
+
+    def other_bytes(self: FakeController, p: bytes, old: Any) -> Any:
+        assert self._upload is not None
+        self._upload.data[-1] ^= 1  # a byte the card did not take as sent
+        return old(self, p)
+
+    sent = len(ctrl.received)
+    with _patched(0x8B, other_bytes), pytest.raises(CommandError) as refused:
+        dev.patterns.upload("demo_gs16.pat", data, overwrite=True)
+    assert refused.value.status == 7
+    assert _file_ops(ctrl, sent) == [0x87, *[0x89] * -(-len(data) // 4096), 0x8B, 0x8D]
+    assert ctrl.files == before  # the target is as it was
+
+    # A commit whose CRC-32 is not the one of the bytes sent.
+    def other_crc(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x8B, 0, bytes(4))
+
+    with _patched(0x8B, other_crc), pytest.raises(ProtocolError, match="CRC"):
+        dev.patterns.upload("demo_gs16.pat", data, overwrite=True)
+
+    # The pattern list changed between the begin and the commit.
+    def list_changes(self: FakeController, p: bytes, old: Any) -> Any:
+        self.files["a_first.pat"] = make_test_pattern(2, 10, 1)
+        return old(self, p)
+
+    with _patched(0x8B, list_changes), pytest.raises(CommandError) as changed:
+        dev.patterns.upload("demo_gs16.pat", data, overwrite=True)
+    assert changed.value.status == ErrorCode.LIST_CHANGED
+    assert ctrl.files["demo_gs16.pat"] == before["demo_gs16.pat"]
+
+
+def test_upload_while_a_display_runs_is_refused(
+    dev: Device, ctrl: FakeController
+) -> None:
+    dev.all_on()
+    before = dict(ctrl.files)
+    with pytest.raises(CommandError) as running:
+        dev.patterns.upload("b_stripes.pat", make_test_pattern(2, 10, 3))
+    assert running.value.status == ErrorCode.DISPLAY_ACTIVE
+    with pytest.raises(CommandError):
+        dev.panel_firmware.upload(bytes(100))
+    assert ctrl.state is ArenaState.ALL_ON and ctrl.files == before
+
+
+def test_files_in_frames_are_not_sent_to_firmware_without_them() -> None:
+    ctrl = FakeController(features=FakeController().features & ~Feature.FRAMED_LINK)
+    with Device.open(simulate=ctrl) as dev:
+        sent = len(ctrl.received)
+        for call in (
+            lambda: dev.patterns.upload("b.pat", make_test_pattern(2, 10, 3)),
+            lambda: dev.panel_firmware.upload(bytes(100)),
+            lambda: dev.diagnostics.link_counters(),
+        ):
+            with pytest.raises(UnsupportedCommand, match="FRAMED_LINK"):
+                call()
+        assert len(ctrl.received) == sent
+
+
+def test_archive_is_built_from_block_reads(dev: Device, ctrl: FakeController) -> None:
+    sent = len(ctrl.received)
+    archive = dev.patterns.archive()
+    assert {f[0] for f in ctrl.received[sent:]} <= {0x8C, 0x80, 0x82}
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        assert zf.testzip() is None
+        assert zf.namelist() == ["patterns/demo_gs16.pat", "patterns/demo_gs2.pat"]
+        for name in ctrl.pattern_names:
+            assert zf.read(f"patterns/{name}") == ctrl.files[name]
+    assert dev.patterns.archive() == archive  # the same card, the same bytes
+    ctrl.files["MANIFEST.bin"] = bytes(range(256)) * 20
+    ctrl.files["MANIFEST.txt"] = b"two patterns\n"
+    with zipfile.ZipFile(io.BytesIO(dev.patterns.archive())) as zf:
+        assert zf.namelist()[:2] == ["MANIFEST.bin", "MANIFEST.txt"]
+        assert zf.read("MANIFEST.bin") == bytes(range(256)) * 20
+        assert zf.read("MANIFEST.txt") == b"two patterns\n"
+        assert len(zf.namelist()) == 4
+    dev.all_on()
+    with pytest.raises(CommandError) as running:
+        dev.patterns.archive()
+    assert running.value.status == ErrorCode.DISPLAY_ACTIVE
+
+
+def test_archive_is_read_again_when_the_card_changes(
+    dev: Device, ctrl: FakeController
+) -> None:
+    calls: list[bytes] = []
+
+    def add_once(self: FakeController, p: bytes, old: Any) -> Any:
+        calls.append(p)
+        if len(calls) == 3:
+            self.files["demo_gs1.pat"] = make_test_pattern(2, 10, 5)
+        return old(self, p)
+
+    with _patched(0x8C, add_once):
+        archive = dev.patterns.archive()
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        assert zf.namelist() == [f"patterns/{name}" for name in ctrl.pattern_names]
+        assert zf.read("patterns/demo_gs2.pat") == ctrl.files["demo_gs2.pat"]
+
+    def always_change(self: FakeController, p: bytes, old: Any) -> Any:
+        self._files_changed()
+        return old(self, p)
+
+    with (
+        _patched(0x8C, always_change),
+        pytest.raises(ProtocolError, match="changed while the card was read"),
+    ):
+        dev.patterns.archive()
+
+
+def test_archive_is_read_again_when_a_pattern_went(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """A pattern deleted after the names were read is no error of the card."""
+    last = len(ctrl.pattern_names)
+    gone = ctrl.pattern_names[-1]
+    calls: list[int] = []
+
+    def delete_the_last(self: FakeController, p: bytes, old: Any) -> Any:
+        index = struct.unpack_from("<H", p)[0]
+        if index == last and not calls:
+            calls.append(index)
+            del self.files[gone]
+            self._files_changed()
+        return old(self, p)
+
+    with _patched(0x8C, delete_the_last):
+        archive = dev.patterns.archive()
+    assert calls == [last]
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        assert zf.namelist() == [f"patterns/{name}" for name in ctrl.pattern_names]
+        assert f"patterns/{gone}" not in zf.namelist()
+
+    # An index the controller refuses with the names as they were: its error.
+    def refuse(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x8C, 1, "File open failed")
+
+    with _patched(0x8C, refuse), pytest.raises(CommandError, match="File open failed"):
+        dev.patterns.archive()
+
+
+def test_archive_is_read_again_when_a_manifest_came(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """Both manifests are written between the two looks for them."""
+    calls: list[int] = []
+
+    def write_both(self: FakeController, p: bytes, old: Any) -> Any:
+        calls.append(struct.unpack_from("<H", p)[0])
+        reply = old(self, p)
+        if len(calls) == 1:  # after the first was found missing
+            self.files["MANIFEST.bin"] = b"bin"
+            self.files["MANIFEST.txt"] = b"txt"
+        return reply
+
+    with _patched(0x8C, write_both):
+        archive = dev.patterns.archive()
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        assert zf.namelist()[:2] == ["MANIFEST.bin", "MANIFEST.txt"]
+        assert zf.read("MANIFEST.bin") == b"bin"
+
+
+def test_archive_refuses_two_files_that_read_as_one_name(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """Names that are not ASCII are read with a replacement character."""
+
+    def one_name(self: FakeController, p: bytes, old: Any) -> Any:
+        return testing._resp(0x82, 0, bytes([5]) + b"\xe9.pat")
+
+    with (
+        _patched(0x82, one_name),
+        pytest.raises(ProtocolError, match="two files of the card read as"),
+    ):
+        dev.patterns.archive()
 
 
 # -- a pattern with more rows than the controller drives ----------------------
@@ -2869,7 +3178,10 @@ def test_upload_accepts_a_pattern_with_more_rows() -> None:
 
 def test_upload_refuses_a_pattern_with_more_rows_without_the_feature() -> None:
     ctrl = FakeController(
-        rows=2, cols=10, build_rows=4, features=Feature.RANGE | Feature.MODES
+        rows=2,
+        cols=10,
+        build_rows=4,
+        features=Feature.RANGE | Feature.MODES | Feature.FRAMED_LINK,
     )
     with Device.open(simulate=ctrl) as dev, pytest.raises(ValueError, match="4x10"):
         dev.patterns.upload("tall.pat", make_test_pattern(4, 10, 2))
@@ -2882,7 +3194,10 @@ def test_upload_takes_a_taller_pattern_object_as_it_takes_its_bytes() -> None:
         dev.patterns.upload("tall.pat", Pattern.from_bytes(data))
         assert ctrl.files["tall.pat"] == data  # not fitted: stored as it is
     old = FakeController(
-        rows=2, cols=10, build_rows=4, features=Feature.RANGE | Feature.MODES
+        rows=2,
+        cols=10,
+        build_rows=4,
+        features=Feature.RANGE | Feature.MODES | Feature.FRAMED_LINK,
     )
     with Device.open(simulate=old) as dev:
         with pytest.raises(ValueError):
@@ -2910,76 +3225,46 @@ def test_upload_refuses_more_panels_than_a_pattern_file_holds() -> None:
         assert dev.patterns.find("mine") == mine
 
 
-# -- what a recovery that fails must leave alone ------------------------------
+# -- a controller that does not answer, or answers late ------------------------
 
 
-def test_panel_query_that_was_not_sent_gets_no_dark_frames(
+def test_panel_query_to_a_controller_that_does_not_answer(
     dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The controller does not answer after a timeout: the display stays."""
-    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.1)
-    dev.all_on()
+    """The query and the dark frames go out; that neither was answered is said."""
+    monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 0.05)
     ctrl.muted = True
-    with pytest.raises(DeviceTimeout):
-        dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
     sent = len(ctrl.received)
-    with pytest.raises(DeviceTimeout, match="does not answer") as lost:
+    with pytest.raises(DeviceTimeout, match="no response to 0xd6") as lost:
         dev.panels.diagnostics(4)
-    # One marker, and neither the query nor the dark frames.
-    assert ctrl.received[sent:] == [m.get_firmware_version().frame]
-    assert not getattr(lost.value, "__notes__", [])
-    assert ctrl.state is ArenaState.ALL_ON
+    assert ctrl.received[sent:] == [m.get_panel_diag(4).command, m.all_off().command]
+    assert "The dark frames were not confirmed either" in "".join(lost.value.__notes__)
 
 
 def test_failure_of_an_earlier_stop_is_not_taken_for_this_ones(
-    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+    ctrl: FakeController,
 ) -> None:
-    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
     with Device.open(simulate=ctrl) as dev:
         dev.io.analog_out = 2500
         dev.all_on()
         ctrl.analog_out_fault = True
-        ctrl.response_delay = 1.0  # every reply comes a second late
+        ctrl.response_delay = 0.3  # every reply comes late
         with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.stop_display().frame, timeout=0.05)
-        # The reply that comes is the first stop's, with its failure. What
-        # this stop did is not known: a timeout, not a command error.
-        with pytest.raises(DeviceTimeout, match="may be the one to an earlier stop"):
+            raw(dev, m.stop_display(), timeout=0.05)
+        ctrl.analog_out_fault = False
+        # The reply that comes first is the first stop's, with its failure.
+        # It carries that stop's number, and this stop has its own answer.
+        dev.stop()
+        assert dev.stale_replies == 1
+        # The reverse: this stop fails, the one before it did not.
+        with pytest.raises(DeviceTimeout):
+            raw(dev, m.stop_display(), timeout=0.05)
+        ctrl.analog_out_fault = True
+        with pytest.raises(CommandError):
             dev.stop()
         ctrl.response_delay = 0.0
         ctrl.analog_out_fault = False
-        time.sleep(1.1)  # the late replies come in
-        assert dev.refresh_rate == 400
-        dev.stop()  # confirmed again
-
-
-def test_row_change_that_was_not_sent_leaves_the_pattern_open(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.1)
-    ctrl = FakeController(rows=4, cols=10)
-    ctrl.files["four.pat"] = make_test_pattern(4, 10, 5)
-    with Device.open(simulate=ctrl) as dev:
-        dev.patterns.refresh()
-        dev.show_pattern("four")
-        dev.all_off()
-        ctrl.response_delay = 0.5
-        with pytest.raises(DeviceTimeout):
-            dev.send_raw(m.get_refresh_rate().frame, timeout=0.05)
-        sent = len(ctrl.received)
-        # The marker is not answered in time: the command is not sent.
-        with pytest.raises(DeviceTimeout, match="does not answer"):
-            dev.set_active_rows(2)
-        with pytest.raises(DeviceTimeout, match="does not answer"):
-            dev.send_raw(m.set_active_rows(2).frame)
-        assert m.set_active_rows(2).frame not in ctrl.received[sent:]
-        # Not known (a raw command was sent), which is not "closed".
-        assert dev._frame_count is None and not dev._rows_stale
-        ctrl.response_delay = 0.0
-        time.sleep(0.6)  # the late replies come in
-        dev.show_frame(1)  # the pattern still counts as open
-        assert ctrl.received[-1] == m.set_frame_position(1).frame
-        assert dev.arena_shape == (4, 10)
+        dev.stop()
 
 
 def test_frame_count_is_asked_again_after_a_change_to_the_card(
@@ -2999,6 +3284,14 @@ def test_frame_count_is_asked_again_after_a_change_to_the_card(
     dev.patterns.upload("more.pat", dev.patterns.download(1), overwrite=True)
     assert dev._frame_count is None
     show()
+    # The commit of any upload closes the pattern, also one of panel firmware.
+    dev.panel_firmware.upload(bytes(4096) + b"G6PANEL\0" + bytes(24))
+    assert dev._frame_count is None
+    sent = len(ctrl.received)
+    with contextlib.suppress(ValueError):
+        dev.show_frame(0)
+    assert ctrl.received[sent] == m.get_health().command  # asked, not assumed
+    show()
     dev.patterns.rename("more.pat", "other.pat")
     assert dev._frame_count is None
     show()
@@ -3007,7 +3300,7 @@ def test_frame_count_is_asked_again_after_a_change_to_the_card(
     sent = len(ctrl.received)
     with contextlib.suppress(ValueError):  # whether or not it is still open
         dev.show_frame(0)
-    assert ctrl.received[sent] == m.get_health().frame  # asked, not assumed
+    assert ctrl.received[sent] == m.get_health().command  # asked, not assumed
     show()
     dev.patterns.format_card()
     assert dev._frame_count is None
@@ -3030,9 +3323,9 @@ def test_panel_settings_are_read_from_the_panel(
     assert (label.panel_type, label.serial) == (5, 1003)
     assert label.date == datetime.date(2026, 12, 19)
     assert ctrl.received[-3:] == [
-        m.get_panel_bank_windows(3).frame,
-        m.get_panel_bank_windows(3, 1).frame,
-        m.get_panel_bank_windows(3, 2).frame,
+        m.get_panel_bank_windows(3).command,
+        m.get_panel_bank_windows(3, 1).command,
+        m.get_panel_bank_windows(3, 2).command,
     ]
     assert ctrl.panel_queries == [3, 3, 3]
     # What the last sweep read is the same.
@@ -3054,7 +3347,7 @@ def test_panel_settings_of_a_panel_without_a_reply(
         with pytest.raises(CommandError, match="no valid reply"):
             read(4)
         assert len(ctrl.received) == sent + 2
-        assert ctrl.received[-1] == m.all_off().frame
+        assert ctrl.received[-1] == m.all_off().command
     # Panel firmware with the scan table only: the other pages are refused
     # by the library, which knows the page by its format.
     ctrl.panels_without_pages = {5}
@@ -3068,7 +3361,7 @@ def test_panel_settings_of_a_panel_without_a_reply(
 def test_set_and_erase_panel_tables(dev: Device, ctrl: FakeController) -> None:
     written = dev.panels.set_scan_table(1, 4, 0, _OTHER)
     assert written.ok and (written.first, written.last) == (1, 4)
-    assert ctrl.received[-1] == m.set_panel_bank_windows(1, 4, 0, _OTHER).frame
+    assert ctrl.received[-1] == m.set_panel_bank_windows(1, 4, 0, _OTHER).command
     scan = dev.panels.scan_settings(2)
     assert (scan.active_mode, scan.active_windows) == (0, _OTHER)
     assert scan.stored_windows is None
@@ -3148,13 +3441,13 @@ def test_panel_write_reports_each_panel(dev: Device, ctrl: FakeController) -> No
     }
     assert (
         ctrl.received[-1]
-        == m.set_panel_trig_windows(1, 4, _OTHER, rising_edge=False, store=True).frame
+        == m.set_panel_trig_windows(1, 4, _OTHER, rising_edge=False, store=True).command
     )
     # A panel that gave no valid reply may wait to be read: dark frames.
     ctrl.absent_panels = {4}
     written = dev.panels.set_scan_table(4, 5, 1, _OTHER)
     assert written.failed == {4: PanelWriteResult.NO_REPLY}
-    assert ctrl.received[-1] == m.all_off().frame
+    assert ctrl.received[-1] == m.all_off().command
     # What an identity sweep read of these panels is void after a write.
     ctrl.absent_panels = ctrl.panels_without_pages = set()
     dev.panels.scan(PanelScan.IDENTITY)
@@ -3166,65 +3459,35 @@ def test_panel_write_reports_each_panel(dev: Device, ctrl: FakeController) -> No
 def test_panel_write_reply_of_an_earlier_write(
     dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A late reply for another range is not taken for this write."""
-    ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+    """A late reply, also one for the same panels, is not taken for this write."""
+    ctrl.response_delay = 0.6
     with pytest.raises(DeviceTimeout):
-        dev.send_raw(m.set_panel_bank_windows(1, 2, 1, _OTHER).frame, timeout=0.05)
+        raw(dev, m.set_panel_bank_windows(1, 2, 1, _OTHER), timeout=0.05)
     ctrl.response_delay = 0.0
-    # The answer to the marker comes after the late reply, which is dropped.
+    sent = len(ctrl.received)
     assert dev.panels.set_scan_table(3, 4, 1, _OTHER).ok
-    assert ctrl.received[-2] == m.get_firmware_version().frame
-    # Without a marker the quiet line is all there is to go by. A reply
-    # names its range and nothing else: one that came late for the same
-    # panels would pass for the reply to another write to them. So no
-    # write of the kind is sent until the connection is made anew.
-    dev._transport.marker = dev._transport.marker_alt = None
+    assert len(ctrl.received) == sent + 1  # the write, and nothing before it
+    assert dev.stale_replies == 1
+    # A reply names its range and nothing else. The number of its request
+    # tells a late one for the same panels from this write's own.
     monkeypatch.setattr(m, "PANEL_WRITE_TIMEOUT", 0.05)
     ctrl.response_delay = 0.6
     with pytest.raises(DeviceTimeout):
         dev.panels.set_scan_table(1, 2, 1, _OTHER, store=True)
     ctrl.response_delay = 0.0
     monkeypatch.setattr(m, "PANEL_WRITE_TIMEOUT", 2.0)
-    sent = len(ctrl.received)
-    for write in (
-        lambda: dev.panels.erase_scan_table(1, 2),
-        lambda: dev.panels.set_scan_table(3, 4, 1, _OTHER),
-    ):
-        with pytest.raises(DeviceTimeout, match="Nothing was sent: connect again"):
-            write()
-    assert len(ctrl.received) == sent
-    # The other kinds of write, and everything else, go on.
+    assert dev.stale_replies == 2  # dropped while the dark frames waited
+    dev.panels.erase_scan_table(1, 2)
+    assert dev.panels.set_scan_table(1, 2, 1, _OTHER).ok
     assert dev.panels.set_trigger_table(1, 2, _OTHER, rising_edge=False).ok
     assert dev.panels.scan_settings(1).active_windows == _OTHER
+    assert dev.stale_replies == 2
 
 
-def test_panel_query_is_not_sent_while_a_reply_is_in_doubt(
+def test_panel_query_after_a_timeout(
     dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A page of settings does not name its panel: a late one would pass."""
-    dev._transport.marker = dev._transport.marker_alt = None
-    monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 0.05)
-    ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
-    with pytest.raises(DeviceTimeout):
-        dev.panels.label(1)
-    ctrl.response_delay = 0.0
-    monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 2.0)
-    sent = len(ctrl.received)
-    for query in (
-        lambda: dev.panels.label(2),
-        lambda: dev.panels.scan_settings(2),
-    ):
-        with pytest.raises(DeviceTimeout, match="Nothing was sent: connect again"):
-            query()
-    assert len(ctrl.received) == sent
-    # Queries of another command go on.
-    assert dev.panels.diagnostics(2) is not None
-
-
-def test_panel_query_after_a_timeout_with_a_marker(
-    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The marker's answer says that the late page was dropped."""
+    """A page of settings does not name its panel; its request number does."""
     monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 0.05)
     ctrl.response_delay = 0.2
     with pytest.raises(DeviceTimeout):
@@ -3233,6 +3496,8 @@ def test_panel_query_after_a_timeout_with_a_marker(
     monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 2.0)
     assert dev.panels.label(2).serial == 1002
     assert dev.panels.label(3).serial == 1003
+    assert dev.panels.scan_settings(2) is not None
+    assert dev.stale_replies == 1
 
 
 def test_panel_write_reply_that_cannot_be_read(
@@ -3244,23 +3509,16 @@ def test_panel_write_reply_that_cannot_be_read(
     with pytest.raises(ProtocolError, match="panel write") as bad:
         dev.panels.set_scan_table(1, 2, 1, _OTHER)
     assert "may hold the setting in part" in "".join(bad.value.__notes__)
-    assert ctrl.received[-1] == m.all_off().frame
+    assert ctrl.received[-1] == m.all_off().command
 
 
-def test_panel_write_reply_for_another_range(
-    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The range of the reply is checked, whatever else guards the write."""
-    dev._transport.marker = dev._transport.marker_alt = None
-    monkeypatch.setattr(dev._transport, "reply_pending", lambda opcode: False)
-    ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
-    with pytest.raises(DeviceTimeout):
-        dev.send_raw(m.set_panel_bank_windows(1, 2, 1, _OTHER).frame, timeout=0.05)
-    with pytest.raises(ProtocolError, match="asked for panels 3 to 4.*1 to 2"):
+def test_panel_write_reply_for_another_range(dev: Device, ctrl: FakeController) -> None:
+    """The range of the reply is checked: a controller that wrote to other panels."""
+    with (
+        asked_instead(dev, m.set_panel_bank_windows(1, 2, 1, _OTHER)),
+        pytest.raises(ProtocolError, match="asked for panels 3 to 4.*1 to 2"),
+    ):
         dev.panels.set_scan_table(3, 4, 1, _OTHER)
-    ctrl.response_delay = 0.0
-    time.sleep(0.5)  # the reply to that write comes in
-    dev.resync()
     assert dev.panels.set_scan_table(5, 6, 1, _OTHER).ok
 
 
@@ -3274,13 +3532,17 @@ def test_panel_write_without_a_reply_gets_dark_frames(
         dev.panels.set_scan_table(1, 2, 1, _OTHER)
     ctrl.response_delay = 0.0
     assert "may hold the setting in part" in "".join(lost.value.__notes__)
-    # After the marker, whose answer says that the late reply was dropped.
-    assert ctrl.received[-2:] == [m.get_firmware_version().frame, m.all_off().frame]
+    # At once after the write; its late reply is dropped while they wait.
+    assert ctrl.received[-2:] == [
+        m.set_panel_bank_windows(1, 2, 1, _OTHER).command,
+        m.all_off().command,
+    ]
+    assert dev.stale_replies == 1
     # A refusal is no reason for dark frames: they would end the display.
     dev.all_on()
     with pytest.raises(CommandError, match="Stop display"):
         dev.panels.set_scan_table(1, 2, 1, _OTHER)
-    assert ctrl.received[-1] != m.all_off().frame
+    assert ctrl.received[-1] != m.all_off().command
     assert ctrl._display_running()
     dev.all_off()
 
@@ -3288,17 +3550,15 @@ def test_panel_write_without_a_reply_gets_dark_frames(
 def test_panel_write_timeout_when_the_controller_stays_silent(
     dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The dark frames are an attempt: no answer to the marker, none sent."""
+    """The dark frames go out all the same; that they got no answer is said."""
     monkeypatch.setattr(m, "PANEL_WRITE_TIMEOUT", 0.05)
-    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
     ctrl.muted = True
     with pytest.raises(DeviceTimeout) as lost:
         dev.panels.set_scan_table(1, 2, 1, _OTHER)
     notes = "".join(lost.value.__notes__)
     assert "may hold the setting in part" in notes
-    assert "The dark frames were not sent either" in notes
-    assert ctrl.received[-1] == m.get_firmware_version().frame
-    assert m.all_off().frame not in ctrl.received
+    assert "The dark frames were not confirmed either" in notes
+    assert ctrl.received[-1] == m.all_off().command
 
 
 def test_panel_write_result_is_kept_when_the_dark_frames_fail(

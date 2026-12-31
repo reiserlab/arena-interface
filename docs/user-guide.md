@@ -54,8 +54,8 @@ dev.supports(Capability.IO_EXT)
 ```
 
 Connecting to a port sends three read commands: for the controller
-information (again, if the controller does not answer the first time) and,
-where the firmware has them, for the version record and the health record.
+information (once) and, where the firmware has them, for the version record
+and the health record.
 `cache_patterns=True` adds the reads of the file names. Nothing else is sent.
 
 ### A port object of your own
@@ -240,9 +240,12 @@ manifest = dev.patterns.manifest()         # MANIFEST.bin (text=True: MANIFEST.t
 dev.patterns.format_card()                 # erases everything
 ```
 
-`overwrite=True` removes the old file before the new one is written, so an
-upload that is cut off can cost you the old file. Download it first if it
-is the only copy, and check the upload (`info`, or download and compare).
+A file goes to the controller in pieces and is put in place when all of it
+is there and its check sum fits. Until then the card is as it was, also with
+`overwrite=True`: an upload that is cut off before its end leaves the old
+file. The replacement itself (the old file moved aside, the new one put in
+its place) has not been tried with the power cut or the card pulled in the
+middle: keep a copy of a pattern you cannot make again.
 
 !!! note
     Ids are positions in alphabetical order, so uploading, renaming and
@@ -256,10 +259,10 @@ Downloading, uploading, archiving and formatting need the display to be off:
 call `dev.stop()` first, otherwise the controller refuses with a
 `CommandError`.
 
-`download(pattern, blocks=True)` reads the file as a series of small replies
-instead of one stream (firmware with `Feature.PATTERN_BLOCK_READ`). It is
-slower and gives the same bytes; use it on a serial link that loses bytes of
-a long stream. `manifest()` reads the card's manifest files the same way.
+`download`, `manifest()` and `archive()` read the card in blocks of up to
+4096 bytes, one reply each. `archive()` builds its ZIP here, from the
+manifest files and every pattern. If the card's files change while they are
+read, the read starts again.
 Give the pattern by name: if the card's files change during the read, the
 library looks the name up again and reads again. An id is a position in the
 list of names, so a read by id fails with `ProtocolError` instead.
@@ -708,11 +711,9 @@ if dev.supports(Feature.QWIIC) and 0x6A in dev.io.i2c_scan():
     print(who.hex())      # "6c" for an LSM6DSOX motion sensor at this address
 ```
 
-A reply does not say which transfer it answers. After a transfer that got
-no reply (`DeviceTimeout`), whether its bytes were written is not known; the
-next transfer first scans the bus, which the controller allows only when
-the earlier transfer is over and answered, so that a late reply is not
-taken for the new one.
+After a transfer that got no reply (`DeviceTimeout`), whether its bytes were
+written is not known. The next transfer is sent at once; while the earlier
+one is not over the controller refuses it (`CommandError`, "I2C bus busy").
 
 Give the bytes to write as `bytes`, not as a number. A device that needs
 time between a command and its answer (many temperature sensors) takes two
@@ -994,55 +995,36 @@ and stop the display.
 ## Timeouts
 
 Ordinary commands wait 1 s for an answer. Slower commands get longer limits:
-SD-card operations 30 s, programming or verifying a panel 60 s, and
-formatting the card 180 s. Bulk transfers (pattern and archive downloads)
-fail if no data arrives for 5 s.
+SD-card operations 30 s, a piece of an upload 5 s, programming or verifying
+a panel 60 s, and formatting the card 180 s.
 
 A `DeviceTimeout` does not say whether the controller carried out the
 command: the request or the reply may be the one that was lost. Read the
 state back before you repeat a command that changes something.
 
-A reply that missed its time limit can still arrive, and replies carry no
-request number. Before the first command after a timeout the library
-therefore does two things. It waits until the controller has sent nothing
-for 0.3 s (text of a debug build aside) and drops what comes in meanwhile;
-if the controller is still sending after 3 s (a download that keeps
-running), the command is not sent and fails with `DeviceTimeout`. Then it
-sends one request of its own (for the firmware version: a read, which like
-any command renews the PWM host timeout and ends a block read) and waits up
-to 5 s for the answer. The controller answers in the
-order it receives, so this answer proves that every earlier reply has come,
-and those are dropped too.
+Nothing else is needed after a timeout. Every command carries a request
+number, which the controller copies into its reply. A reply that comes
+after its time limit carries the number of a request that no longer waits:
+the library drops it and counts it. The next command is sent at once.
+`dev.stop()` after a timeout is sent at once too, and is confirmed by its
+own reply only.
 
-If the answer does not come, the command is not sent and fails with
-`DeviceTimeout`. The next command then sends a second request of this kind,
-of another command (the health record), and waits for its answer: a
-controller that was away for a moment, and never saw the first request, is
-taken up again by itself. If that one is not answered either, each later
-command waits for it again (up to 5 s) and sends nothing; a controller that
-was only busy for a long time still answers it. `dev.stop()` is the
-exception: when the answer does not come, the stop is sent all the same,
-so that the outputs do not stay on. It still raises `DeviceTimeout` (which
-says that the stop was sent) unless a reply comes that can be no earlier
-stop's: treat the outputs as not known to be off.
-`dev.reconnect()` starts afresh. A recovery costs time (0.3 s and more), in which the controller's
-short buffers can overflow (the analog samples it holds cover about 4 s):
-after a timeout, expect a gap.
+The same holds after a write that did not end (`DeviceTimeout`, "write to
+... timed out"). How much of the command went out is then not known: the
+port may have taken all of it, and the controller may have run it. A
+command that was cut is given up by the controller, which finds the next
+one; in a rare case (cut one byte before its end) it is run when the next
+command arrives. The connection stays open. Read back what the command
+would have changed.
 
-A `Transport` used without a `Device` sends no such requests unless you give
-it some (`marker=` and `marker_alt=`, two reads of different commands); it
-then only waits for the quiet line, and
-`resync(quiet=3.5, limit=10)` waits longer. Closing recovers in the same way
-before it sends ALL_OFF. If the controller does not answer, ALL_OFF is sent
-all the same, so that a controller that is only busy still turns the display
-off, and a warning is logged that ALL_OFF was not confirmed.
+Closing sends ALL_OFF. If the controller does not answer, a warning is
+logged that ALL_OFF was not confirmed.
 
-Three failures close the connection, because the library can no longer know
-what the next bytes mean: a write that timed out (the controller may hold
-part of a command), an upload or download that failed part-way (file
-bytes may still arrive), and a reply of which a part came and then nothing
-(its rest could be read as replies). `dev.is_open` is then False, closing sends nothing,
-and `dev.reconnect()` starts again.
+Two counters say what the link dropped since the port was opened:
+`dev.stale_replies`, replies to an earlier request, and
+`dev.discarded_bytes`, bytes that were no frame. The controller's own counts
+are `dev.diagnostics.link_counters()` (frames run, wrong check sums, frames
+given up, bytes outside frames).
 
 ## Threads
 
@@ -1062,7 +1044,7 @@ The library logs through the standard `logging` module:
 |---|---|---|
 | `arena_interface.transport` | DEBUG | Every byte sent and received |
 | `arena_interface.transport` | WARNING | Late replies to earlier requests, skipped |
-| `arena_interface.framing` | WARNING | Bytes from the device that were not a valid frame |
+| `arena_interface.transport` | WARNING | Bytes from the device that were no frame, skipped |
 | `arena_interface.firmware` | INFO | Debug text printed by debug firmware builds |
 | `arena_interface.streaming` | WARNING | Lost telemetry records |
 
@@ -1073,13 +1055,14 @@ logging.getLogger("arena_interface.transport").setLevel(logging.DEBUG)
 ```
 
 For a record of the traffic as bytes, give a function to `Device.open` (or to
-`Transport`). It is called with every request, every reply, every text line
-of a debug build and every byte that was thrown away:
+`Transport`). It is called with every request, every reply, every frame the
+controller sent unasked (text of a debug build) and everything that was
+dropped:
 
 ```python
 import json, time
 
-def trace(kind: str, data: bytes) -> None:      # kind: "tx", "rx", "text", ...
+def trace(kind: str, data: bytes) -> None:      # kind: "tx", "rx", "unasked", "drop"
     log.write(json.dumps({"t": time.time(), "kind": kind, "hex": data.hex()}) + "\n")
 
 dev = Device.open(trace=trace)
@@ -1117,13 +1100,13 @@ simulator does not render pixels.
 
 A test of the firmware must send what the library refuses to build: a command
 with a wrong length, a value out of range, a command the controller has to
-refuse in its present state. `dev.send_raw(frame)` sends the bytes as they
-are and returns the reply as it is, whatever its status:
+refuse in its present state. `dev.send_raw(opcode, body)` sends the command
+as it is and returns the reply as it is, whatever its status:
 
 ```python
-reply = dev.send_raw(bytes([0x02, 0x16, 0x00]))    # SET_REFRESH_RATE, one byte short
-reply.status, reply.text                           # 1, "Expected [03 16 hz_lo hz_hi]"
-reply.frame                                        # the reply's bytes
+reply = dev.send_raw(0x16, bytes([0x00]))    # SET_REFRESH_RATE, one byte short
+reply.status, reply.text                     # 1, "Expected [03 16 hz_lo hz_hi]"
+reply.frame                                  # the reply's bytes
 ```
 
 Nothing about the command is checked. In particular the library does not
@@ -1131,113 +1114,15 @@ look whether the firmware has it, and an opcode a build does not know lights
 the error pattern on the panels and ends a display. Use the ordinary methods
 for everything else: they refuse such a command before it is sent.
 
-The bytes must be one whole command with one reply: `[length, opcode,
-parameters...]` with the right length byte, or a stream frame with the right
-size. `send_raw` refuses anything else (`ValueError`), because a command that
-is cut short makes the controller take the next command as its missing part,
-and a file download (0x84, 0x8A) is followed by bytes that are not a reply.
-A stream frame may not be larger than a frame of this arena with 16 levels.
-The command does what it says: a raw command can also format the card or
-restart the controller.
+The command goes out in a frame like every other, so the commands after it
+stay in step whatever it holds. The command does what it says: a raw command
+can also format the card or restart the controller.
 
 ### A strict exchange
 
-`Device` and its transport are made for a program that keeps going: a reply
-to another command is passed over, bytes that are no reply are dropped, and
-nothing is sent while the line is not quiet. A test that judges a controller
-wants a fault in each of these cases, and must still be able to send Stop at
-its end. `StrictLink` is the exchange for that. It is experimental: tried
-on scripted ports and the simulated controller, and in one run on a
-controller (reads, one owed reply recovered, a Stop).
-
-```python
-from arena_interface import LinkFault, LinkTimeout, NotSent
-from arena_interface import messages as m
-from arena_interface.strict import StrictLink
-
-stop = m.stop_display()
-marker = m.get_controller_info()                 # ends an LED scan; see below
-good = stopped = False
-with StrictLink.open("/dev/ttyACM0") as link:    # waits for a quiet line, sends nothing
-    if not link.resync(marker):                  # drops replies that are still on their way
-        raise SystemExit(link.resync_fault)
-    try:
-        reply = link.request(m.get_refresh_rate())
-        good = reply.opcode == m.get_refresh_rate().opcode and reply.ok
-        reply = link.request(bytes([0x02, 0x16, 0x00]))   # bytes, as they are
-        good = good and reply.opcode == 0x16 and reply.status == 1
-    except NotSent:
-        good = False   # nothing was written: the line was not clean
-    except LinkTimeout:
-        good = False   # written, and no reply in time: the reply is owed
-    except LinkFault:
-        good = False   # what came is not one reply
-    finally:
-        try:
-            reply = link.request_last(stop)       # is written in every case
-            stopped = reply.opcode == stop.opcode and reply.ok
-        except LinkFault:
-            pass       # no reply confirms Stop (`NotSent`: it was not even written)
-        clean = link.leftover() == "" and link.unasked == 0
-# The run counts only when `good`, `stopped` and `clean` all hold.
-```
-
-The reply is the first frame after the request, whatever command it answers
-and whatever its status: compare the echo and look at the status yourself,
-for Stop too. A second frame with it, bytes that are neither a reply nor a
-text line of a debug build, and anything on the line before the request are
-faults; the port stays open after every one of them.
-
-A request that may have been written and was not answered (with its own
-echo, and alone) leaves its reply *owed* (`link.owed`): it may still come,
-and replies carry no request number. `request` then sends nothing until
-`resync`; `request_last` still writes, and raises whatever comes back.
-`resync(marker)` waits for a quiet line (0.3 s). A reply can outlast that
-(one step of a panel sweep holds any reply for about 3.4 s), so it then
-sends the marker and drops replies until the marker's own has come: the
-controller answers in the order it receives, so the owed replies have come
-by then, or never will. A line that began (`0xFF`) and does not end is not
-a quiet line: it would take the marker's reply along.
-The marker is one of three reads. GET_CONTROLLER_INFO is in every build,
-and ends a running LED scan; `m.get_firmware_version()` and
-`m.get_health()` end no display and no scan, and need a build with the
-health capability. Like every command a marker renews the PWM host timeout
-and ends a block read. It may not be a command that is itself owed.
-
-Some states have no way back. Once bytes were lost or thrown away that
-were no whole reply and no whole text line (a read that failed or was
-interrupted counts), nothing says where a reply starts; after a write that
-did not end, the controller may hold a part of a command (`link.broken`
-says which). And while the start of a reply is held whose rest does not
-come, no marker can be sent. End the run then, send Stop with
-`request_last`, and open the port anew. That Stop goes out and nothing
-confirms it; after a cut write the controller can even take its bytes for
-the missing bytes of the cut command, which is then carried out instead.
-
-`StrictLink.open` is as strict: whole replies and whole text lines on the
-line are dropped; any other byte, or a text line that does not end, and it
-raises `LinkFault` and closes the port. Opening again then gives a link,
-not more knowledge of what the bytes were. It sees only what comes after
-the port was opened (pyserial empties the input at that moment, which can
-cut a reply in two). A link that did not open sends nothing, a Stop
-neither: where the outputs must go off in every case, make the link on a
-port object of your own (`StrictLink(serial.Serial(...))`, which sends and
-reads nothing by itself) and call `request_last`.
-
-What a strict link cannot give, because a reply carries no request number:
-a reply that the link does not owe (of another program, or of the program
-that used the port before) passes for the reply to a request with the same
-opcode when it comes after the write. The resync at the start drops late
-replies to every other command, and can itself be answered by a late reply
-to the marker's command. `leftover()` is one look at the end, not a proof
-that nothing follows; a second reply that comes in a later read than the
-first is found only there or by the next request.
-
-The bytes of a request must be one whole request with one reply, as for
-`send_raw`; a stream frame is one, up to `stream_max` bytes (the largest
-frame of 20 panels unless you give the arena's own). The module's
-documentation has the [rules](api.md#strict-link). A strict link has no
-`Device` on top: build requests with `arena_interface.messages` and decode
-replies with the functions there. It checks no feature bits, so the caution
-about opcodes above holds here too. Do not use a strict link and a `Device`
-on the same port at the same time.
+Earlier versions had a second link for test programs (`StrictLink`), which
+made a fault of every reply it could not place. It is gone on this branch:
+its rules stood in for a request number, and the command frame carries one
+in every reply. A test program reads `dev.stale_replies`,
+`dev.discarded_bytes` and `dev.diagnostics.link_counters()` to see whether
+anything was dropped on the way.

@@ -43,9 +43,7 @@ def dev(ctrl: FakeController) -> Iterator[Device]:
 def _positions(ctrl: FakeController) -> list[int]:
     """Frame indices sent with SET_FRAME_POSITION, in order."""
     return [
-        m[2] | (m[3] << 8)
-        for m in ctrl.received
-        if m[:2] == bytes([3, Opcode.SET_FRAME_POSITION])
+        m[1] | (m[2] << 8) for m in ctrl.received if m[0] == Opcode.SET_FRAME_POSITION
     ]
 
 
@@ -175,7 +173,7 @@ def test_playback_with_a_refused_refresh_rate_shows_nothing(
         with pytest.raises(ValueError, match="refresh rate|hz"):
             play()
     assert ctrl.state is ArenaState.ALL_OFF
-    asked = m.get_operating_mode().frame  # the only thing sent: a read
+    asked = m.get_operating_mode().command  # the only thing sent: a read
     assert [f for f in ctrl.received[sent:] if f != asked] == []
     assert dev.refresh_rate == 400
 

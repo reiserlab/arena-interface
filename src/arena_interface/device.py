@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import io
 import logging
 import threading
 import time
 import warnings
+import zipfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from types import TracebackType
@@ -43,7 +45,7 @@ from .errors import (
     ProtocolError,
     UnsupportedCommand,
 )
-from .framing import STREAM_FRAME_OPCODE, Response
+from .frame import Response, as_bytes, command_parts
 from .messages import (
     ActiveRows,
     AnalogCal,
@@ -63,6 +65,7 @@ from .messages import (
     FirmwareVersion,
     FramePosition,
     Health,
+    LinkCounters,
     MetronomeStatus,
     OperatingModeStatus,
     PanelDiag,
@@ -98,6 +101,9 @@ from .protocol import (
     MANIFEST_TXT_INDEX,
     PATTERN_BLOCK_MAX,
     RANGE_MAX,
+    UPLOAD_CHUNK_MAX,
+    UPLOAD_TARGET_FIRMWARE,
+    UPLOAD_TARGET_STAGING,
     AnalogCalMethod,
     AnalogCalPoint,
     AoLutMode,
@@ -106,6 +112,7 @@ from .protocol import (
     Dio34Mode,
     DioEdge,
     DioRole,
+    ErrorCode,
     Feature,
     FirmwareFlag,
     GrayLevel,
@@ -121,7 +128,7 @@ from .protocol import (
 from .streaming import Sampler, Telemetry
 from .telemetry import FrameRecord
 from .testing import FakeController, FakePort
-from .transport import RESYNC_LIMIT, RESYNC_QUIET, TraceHook, Transport
+from .transport import TraceHook, Transport
 
 __all__ = [
     "Device",
@@ -145,37 +152,18 @@ _PANEL_DISPLAY_MODE_REMOVED = (
 FPS_REFRESH_MARGIN = 0.9
 _T = TypeVar("_T")
 
-#: Bus scans tried, and seconds between them, to settle the I2C bus after a
-#: transfer without its reply. A transfer ends within 50 ms.
-_I2C_SETTLE_TRIES = 5
-_I2C_SETTLE_WAIT = 0.03
-
 #: Reply timeout (s) used when probing candidate ports.
 PROBE_TIMEOUT = 0.5
-#: Seconds before the first request of a connection, in which nothing is
-#: sent. The controller drops a command it holds in part 250 ms after the
-#: last byte of it, and then ignores what comes until 20 ms have passed
-#: without a byte. A controller that is not busy is at the start of a
-#: command after this wait, so the first request does not become the rest
-#: of a command that was cut off. Every connection and every port that is
-#: probed takes this much longer.
-CONNECT_QUIET = 0.3
-#: Quick extra tries of the first request when it goes unanswered. Each sends
-#: 2 bytes, so 26 tries complete the longest binary command (50 bytes) the
-#: controller may be holding from stray input it received before we connected.
-RESYNC_TRIES = 26
-#: Seconds to wait for an answer on each of those tries.
-RESYNC_TIMEOUT = 0.1
-#: The request the transport sends after an exchange that timed out, to prove
-#: that no reply to an earlier request is still on its way: every build
-#: answers GET_CONTROLLER_INFO at once, in every state (see Transport.marker).
-_MARKER = m.get_controller_info().frame
-#: The same for firmware that reports its version (``Capability.HEALTH``):
-#: GET_FIRMWARE_VERSION is one of the reads that leave an LED scan running.
-_MARKER_VERSION = m.get_firmware_version().frame
-#: The second marker of such firmware (see Transport.marker_alt): GET_HEALTH
-#: leaves an LED scan running too, and changes nothing.
-_MARKER_HEALTH = m.get_health().frame
+#: What a user is told when the first command of a connection gets no reply.
+NO_ANSWER = (
+    "The controller does not answer. Its firmware may be older than this "
+    "program, or another program may be using it."
+)
+#: Times a chunk of an upload is sent in all when its reply does not come
+#: (the first time and once again).
+CHUNK_TRIES = 2
+#: Times an upload goes on at the offset the controller names (status 2).
+UPLOAD_JUMPS = 3
 #: Reply timeout (s) for the ALL_OFF sent while closing.
 CLOSE_TIMEOUT = 0.5
 #: Times a file is read again in blocks when the card's files changed meanwhile.
@@ -256,8 +244,6 @@ class Device:
         # {input: {point: (sample, applied mV)}}; and that connection.
         self._cal_points: dict[int, dict[int, tuple[AnalogCalSample, int]]] = {}
         self._cal_link: Transport | None = None
-        if transport.marker is None:
-            transport.marker = _MARKER
         self.patterns = PatternLibrary(self)
         """SD-card pattern library."""
         self.io = IO(self)
@@ -315,9 +301,8 @@ class Device:
 
         Connecting to a port sends three read commands: for the controller
         info, and where the firmware has them for the version record and the
-        health record. The controller info is asked for again if the
-        controller does not answer the first time. ``cache_patterns`` adds
-        the reads of the file names; nothing else is sent.
+        health record. ``cache_patterns`` adds the reads of the file names;
+        nothing else is sent.
 
         Returns:
             The connected device.
@@ -325,7 +310,9 @@ class Device:
         Raises:
             DeviceNotFound: If no controller is found, the choice is ambiguous,
                 or the port cannot be opened.
-            DeviceTimeout: If the device does not answer.
+            DeviceTimeout: If the device does not answer: its firmware may
+                be older than the command frame this library speaks, or
+                another program may be using the port.
             ProtocolError: If the device does not identify as a G6 controller.
 
         Example:
@@ -338,7 +325,7 @@ class Device:
                 simulate if isinstance(simulate, FakeController) else FakeController()
             )
             dev = cls(
-                Transport(FakePort(controller), trace=trace, marker=_MARKER),
+                Transport(FakePort(controller), trace=trace),
                 all_off_on_close=all_off_on_close,
                 arena_shape=arena_shape,
                 simulator=controller,
@@ -347,7 +334,7 @@ class Device:
             if port is None:
                 port = cls._detect(probe)
             dev = cls(
-                Transport.open(port, trace=trace, marker=_MARKER),
+                Transport.open(port, trace=trace),
                 all_off_on_close=all_off_on_close,
                 arena_shape=arena_shape,
             )
@@ -403,16 +390,13 @@ class Device:
         with self._lock:
 
             def ask(req: Request) -> bytes:
-                reply = link.request(req.frame, expect=req.opcode, timeout=req.timeout)
+                reply = link.request(req.opcode, req.body, timeout=req.timeout)
                 return m.check(reply).payload
 
             reply = m.check(_hello(link, m.DEFAULT_TIMEOUT))
             info = m.decode_controller_info(reply.payload)
             if Capability.G6_MODE not in info.capabilities:
                 raise ProtocolError(f"{self._port_name} is not a G6 arena controller")
-            # Now, not after the identity: a first request that had to be
-            # repeated leaves replies of the marker's own command on their way.
-            _set_markers(link, Capability.HEALTH in info.capabilities)
             firmware: FirmwareVersion | None = None
             boot_time: float | None = None
             if Capability.HEALTH in info.capabilities:
@@ -437,7 +421,6 @@ class Device:
         """Firmware build identity, or None if the firmware cannot report it."""
         self._boot_time: float | None = boot_time
         self._rows_stale = False
-        _set_markers(self._transport, firmware is not None)
 
     def close(self) -> None:
         """Blank the arena (unless disabled) and release the port.
@@ -450,24 +433,10 @@ class Device:
             if not self._transport.is_open:
                 return
             if self.all_off_on_close:
+                req = m.all_off()
                 try:
-                    req = m.all_off()
-                    self._transport.request(
-                        req.frame, expect=req.opcode, timeout=CLOSE_TIMEOUT
-                    )
+                    self._transport.request(req.opcode, req.body, timeout=CLOSE_TIMEOUT)
                 except DeviceError as exc:
-                    if self._transport.is_open and self._transport.marker_unanswered:
-                        # The controller did not answer after a timeout, so
-                        # ALL_OFF was held back. The commands so far were
-                        # whole: send it all the same, for a controller that
-                        # is only busy, or one whose replies do not arrive.
-                        with contextlib.suppress(DeviceError):
-                            self._transport.request(
-                                req.frame,
-                                expect=req.opcode,
-                                timeout=CLOSE_TIMEOUT,
-                                settle=False,
-                            )
                     _log.warning(
                         "ALL_OFF was not confirmed when closing %s; the display "
                         "may still be on: %s",
@@ -509,50 +478,34 @@ class Device:
         """The simulated controller, or None when connected to hardware."""
         return self._simulator
 
-    def resync(self, quiet: float = RESYNC_QUIET, limit: float = RESYNC_LIMIT) -> bool:
-        """Drop what the controller still sends for an exchange that went wrong.
+    @property
+    def stale_replies(self) -> int:
+        """Replies dropped since the port was opened: they came after their time.
 
-        Waits until the controller has sent nothing for ``quiet`` seconds
-        (``limit`` in all) and drops what arrives meanwhile; see
-        [`Transport.resync`][arena_interface.transport.Transport.resync]. The
-        library does this by itself before the first command after a
-        [`DeviceTimeout`][arena_interface.errors.DeviceTimeout], and then
-        waits for the answer to a request of its own, which proves that the
-        earlier replies have come. Call this to wait longer, for a reply you
-        know to be slow.
-
-        Returns:
-            True if the line went quiet.
-
-        Raises:
-            DeviceTimeout: Part of a reply came and the rest did not. The
-                connection is closed then: connect again.
-            DeviceDisconnected: The connection is closed or lost.
+        A reply carries the number of its request. One that answers an
+        earlier request than the one that waits is dropped and counted here.
+        A reconnect opens the port anew and starts at 0.
         """
-        with self._lock:
-            return self._transport.resync(quiet, limit)
+        return self._transport.stale
 
-    def _drop_late(self) -> None:
-        """After a reply that was not the one asked for: drop the one to come.
+    @property
+    def discarded_bytes(self) -> int:
+        """Bytes received since the port was opened that were no frame.
 
-        Never raises: the caller reports the wrong reply.
+        Part of a reply, or noise: skipped, and what follows is still read.
+        Text a debug build sends unasked counts here too when only its
+        first part had arrived as the next command went out. A reconnect
+        opens the port anew and starts at 0.
         """
-        with contextlib.suppress(DeviceError):
-            self.resync()
+        return self._transport.discarded
 
-    def _recover(self) -> None:
-        """Do now what the next command would do first after a timeout.
-
-        For a caller that times its exchange. Call with the lock.
-        """
-        self._transport.settle()
-        self._settle_rows()
-
-    def send_raw(self, frame: bytes, *, timeout: float = m.DEFAULT_TIMEOUT) -> Response:
-        """Send a command as bytes and return the reply as it is.
+    def send_raw(
+        self, opcode: int, body: bytes = b"", *, timeout: float = m.DEFAULT_TIMEOUT
+    ) -> Response:
+        """Send a command as an opcode and bytes, and return the reply as it is.
 
         For tests of the controller itself, which must send what the library
-        would refuse to build: a command with too few or too many parameters,
+        would refuse to build: a command with too few or too many arguments,
         a value out of range, a command the controller has to refuse in its
         present state. The reply comes back whatever its status.
 
@@ -565,71 +518,54 @@ class Device:
         The command does what it says, whatever that is: a raw command can
         format the card, restart the controller or switch an output.
 
-        The bytes must still be one whole command that is answered by one
-        reply, so that the commands after it stay in step: a command
-        ``[length, opcode, parameters...]`` whose length byte is right, or a
-        stream frame ``[0x32, size (2 bytes), payload...]`` whose size is
-        right and not larger than a frame of this arena with 16 levels. A
-        command with fewer bytes than its length byte says would make the
-        controller take the next command as the missing part, and a stream
-        frame that is too large for the controller's buffer is thrown away
-        there in a way that lets its payload be read as commands.
+        The command goes out in a frame like every other, so the commands
+        after it stay in step whatever it holds.
 
         Args:
-            frame: The complete request.
+            opcode: The command.
+            body: Its arguments, as they are.
             timeout: Seconds to wait for the reply.
 
         Returns:
             The reply, whatever its status; ``reply.frame`` gives its bytes.
 
         Raises:
-            ValueError: If ``frame`` is not one whole command, or asks for a
-                file (0x84, 0x8A; the reply is followed by raw bytes: use
-                ``patterns.download`` and ``patterns.archive``).
+            TypeError: If the opcode is no int or the body no bytes. Nothing
+                was sent.
+            ValueError: If the opcode is not 0..255 or the arguments are more
+                than any frame carries. Nothing was sent.
             DeviceTimeout: If no reply arrives in time.
             DeviceDisconnected: If the connection is closed or lost.
 
         Example:
             >>> with Device.open(simulate=True) as dev:
-            ...     reply = dev.send_raw(bytes([0x02, 0x16, 0x00]))  # one byte short
+            ...     reply = dev.send_raw(0x16, bytes([0x00]))  # one byte short
             ...     print(reply.status, reply.text)
             1 Expected [03 16 hz_lo hz_hi]
         """
-        frame = bytes(frame)
-        expect = m.raw_request_opcode(frame)
+        opcode, body = command_parts(opcode, body)
         with self._lock:
             if not self._transport.is_open:
                 raise DeviceDisconnected(f"{self._port_name} is closed")
-            if expect == STREAM_FRAME_OPCODE:
-                largest = stream_frame_size(self.panel_count or 20, GrayLevel.GS16)
-                if len(frame) - 3 > largest:
-                    raise ValueError(
-                        f"stream payload of {len(frame) - 3} bytes is larger than "
-                        f"a frame of this arena ({largest}); the controller's "
-                        "buffer may not hold it"
-                    )
-            # The recovery after an earlier timeout now: when it fails, the
-            # command is not sent, and nothing it would change is forgotten.
-            self._transport.settle()
-            self._settle_rows(expect)
+            self._settle_rows(opcode)
             before = self._frame_count, self._rows_stale
             self._frame_count = None  # the command may load another pattern
             # Firmware without the command changes nothing (and has nothing
             # to read the rows with afterwards).
             needs = m.get_active_rows().requires
-            sets_rows = expect == Opcode.SET_ACTIVE_ROWS and (
+            sets_rows = opcode == Opcode.SET_ACTIVE_ROWS and (
                 needs is None or self.supports(needs)
             )
             if sets_rows:
                 # It may change the grid, and it closes the pattern.
                 self._rows_stale = True
                 self._frame_count = 0
-            elif expect == Opcode.SET_ANALOG_CAL:
+            elif opcode == Opcode.SET_ANALOG_CAL:
                 # It may replace or drop a held point of its input: the ones
                 # this object sampled are no longer known to be the
                 # controller's.
-                self.io._forget_cal_points(frame[2] if len(frame) > 2 else None)
-            reply = self._transport.request(frame, expect=expect, timeout=timeout)
+                self.io._forget_cal_points(body[0] if body else None)
+            reply = self._transport.request(opcode, body, timeout=timeout)
             if sets_rows and not reply.ok:
                 # Refused: the rows and the pattern are as they were.
                 self._frame_count, self._rows_stale = before
@@ -676,13 +612,9 @@ class Device:
                 link: Transport | None = None
                 try:
                     if self._simulator is not None:
-                        link = Transport(
-                            FakePort(self._simulator), trace=trace, marker=_MARKER
-                        )
+                        link = Transport(FakePort(self._simulator), trace=trace)
                     else:
-                        link = Transport.open(
-                            self._port_name, trace=trace, marker=_MARKER
-                        )
+                        link = Transport.open(self._port_name, trace=trace)
                     identity = self._read_identity(link)
                     break
                 except DeviceError as exc:
@@ -868,9 +800,6 @@ class Device:
                 self.active_rows()
             if not self._transport.is_open:
                 raise DeviceDisconnected(f"{self._port_name} is closed")
-            # The recovery after an earlier timeout now: when it fails, the
-            # command is not sent, and the pattern stays open.
-            self._transport.settle()
             # The controller closes the pattern when it takes the command.
             # Until the outcome is known, the pattern counts as closed and
             # the shape as not known.
@@ -886,10 +815,8 @@ class Device:
             asked = active.build_rows if rows == 0 else rows
             source = RowsSource.DEFAULT if rows == 0 else RowsSource.STORED
             if active.rows != asked or active.source != source:
-                # The reply of an earlier request. The one to this request
-                # may still come: drop it, then read what the controller
-                # drives now, so that arena_shape is right all the same.
-                self._drop_late()
+                # Not what was asked for: read what the controller drives
+                # now, so that arena_shape is right all the same.
                 with contextlib.suppress(DeviceError):
                     self.active_rows()
                 raise ProtocolError(
@@ -996,54 +923,13 @@ class Device:
         its next frame after this call and so undoes it: stop the player
         first.
 
-        After a timeout, the library first asks the controller a question
-        of its own and sends nothing until that is answered. This command
-        is the exception: when that answer does not come (or did not come
-        to an earlier command), it is sent all the same, for a controller
-        that is only busy, or one whose replies do not arrive. It then
-        counts as done only when a reply comes that can be no other
-        command's.
-
         Raises:
             CommandError: The arena is dark, but Analog Out did not answer
                 and may still hold its voltage.
-            DeviceTimeout: No reply came, or one that may be the reply to
-                an earlier stop. The message says whether the command was
-                sent: the outputs are then not known to be off.
+            DeviceTimeout: No reply came: the outputs are then not known
+                to be off. The command can be sent again at once.
         """
-        req = m.stop_display()
-        with self._lock:
-            link = self._transport
-            held: DeviceTimeout | None = None
-            if not (link.is_open and link.marker_unanswered):
-                try:
-                    self._send(req)
-                    return
-                except DeviceTimeout as exc:
-                    if not (link.is_open and link.marker_unanswered):
-                        raise
-                    held = exc
-            # The stop is held back until the controller answers, and it
-            # does not. The commands so far were whole, so this one is too.
-            doubt = link.reply_pending(req.opcode)
-            why = f"{self._port_name} did not answer after a timeout"
-            try:
-                reply = link.request(
-                    req.frame, expect=req.opcode, timeout=CLOSE_TIMEOUT, settle=False
-                )
-            except DeviceTimeout as exc:
-                raise DeviceTimeout(
-                    f"{why}; the stop was sent all the same, and no reply came"
-                ) from (held or exc)
-            if doubt:
-                # Before the status is looked at: a failure in this reply
-                # may be an earlier stop's too.
-                raise DeviceTimeout(
-                    f"{why}; the stop was sent all the same. A reply came, which "
-                    "may be the one to an earlier stop: the outputs are not "
-                    "known to be off"
-                ) from held
-            m.check(reply)
+        self._send(m.stop_display())
 
     def start_trial(
         self,
@@ -1777,96 +1663,113 @@ class Device:
             if not self._transport.is_open:
                 raise DeviceDisconnected(f"{self._port_name} is closed")
             self._settle_rows(req.opcode)
-            if req.exchange is m.Exchange.BULK_WRITE:
-                reply = self._transport.request_bulk_write(
-                    req.frame, req.data, expect=req.opcode, timeout=req.timeout
-                )
-            else:
-                reply = self._transport.request(
-                    req.frame, expect=req.opcode, timeout=req.timeout
-                )
+            reply = self._transport.request(req.opcode, req.body, timeout=req.timeout)
         return m.check(reply) if check else reply
 
-    def _bulk_read(self, req: Request) -> bytes:
-        with self._lock:
-            self._gate(req)
-            self._settle_rows(req.opcode)
-            header, data = self._transport.request_bulk_read(
-                req.frame, expect=req.opcode, timeout=req.timeout
+    def _upload(
+        self, target: int, data: bytes, begun: Callable[[], None] | None = None
+    ) -> int:
+        """Send a file to the controller in frames: begin, chunks, commit.
+
+        Call with the lock. The target is as it was until the commit; an
+        upload that fails is canceled, so that none is left open. ``begun``
+        is called when the upload is open: what it raises ends the upload.
+
+        Returns:
+            The CRC-32 of the bytes the controller wrote.
+
+        Raises:
+            CommandError: The controller refused: a display runs
+                (``ErrorCode.DISPLAY_ACTIVE``), there is no card, the bytes
+                written do not match (status 7), or the pattern list changed
+                since the upload began (``ErrorCode.LIST_CHANGED``).
+            DeviceTimeout: A reply did not come. When it is the commit's,
+                whether the file is in place is not known, and the text
+                says so: read the file back.
+            ProtocolError: A reply does not fit the upload.
+        """
+        data = as_bytes(data)
+        crc = crc32(data)
+        begin = m.upload_begin(target, len(data), crc)
+        self._gate(begin)
+        # The commit closes the pattern that is open, whatever the target.
+        self._frame_count = None
+        try:
+            largest = m.decode_u16(self._send(begin).payload)
+            if not 1 <= largest <= UPLOAD_CHUNK_MAX:
+                raise ProtocolError(f"upload: largest chunk of {largest} bytes")
+            if begun is not None:
+                begun()
+            offset = jumps = 0
+            while offset < len(data):
+                piece = data[offset : offset + largest]
+                reply = self._send_chunk(m.upload_chunk(offset, piece))
+                if reply.status == 2:
+                    # Not the place the controller is at: it says where.
+                    expected = m.decode_u32(reply.payload)
+                    jumps += 1
+                    if jumps > UPLOAD_JUMPS or expected > len(data):
+                        raise ProtocolError(
+                            f"upload: sent offset {offset} of {len(data)} "
+                            f"bytes, the controller expects {expected}"
+                        )
+                    offset = expected
+                    continue
+                after = m.decode_u32(m.check(reply).payload)
+                if after != offset + len(piece):
+                    raise ProtocolError(
+                        f"upload: sent {len(piece)} bytes at offset {offset}, "
+                        f"the controller is at {after}"
+                    )
+                offset = after
+            try:
+                stored = m.decode_u32(self._send(m.upload_commit()).payload)
+            except DeviceTimeout as exc:
+                raise DeviceTimeout(
+                    f"upload: {exc}. Whether the file is in place is not "
+                    "known: read it back"
+                ) from exc
+        except BaseException:
+            with contextlib.suppress(DeviceError):
+                self._send(m.upload_cancel())
+            raise
+        if stored != crc:
+            raise ProtocolError(
+                f"stored file CRC 0x{stored:08x} differs from 0x{crc:08x}"
             )
-        m.check(header)
-        return data
+        return stored
 
+    def _send_chunk(self, request: Request) -> Response:
+        """Send a chunk; when its reply does not come, send it again.
 
-def _set_markers(link: Transport, reports_version: bool) -> None:
-    """Give ``link`` the marker requests for the firmware behind it.
-
-    A transport whose marker was set to None is left alone: switched off by
-    hand.
-    """
-    if link.marker is None:
-        return
-    if reports_version:
-        link.marker, link.marker_alt = _MARKER_VERSION, _MARKER_HEALTH
-    else:
-        # GET_CONTROLLER_INFO is the one read every build has.
-        link.marker, link.marker_alt = _MARKER, None
+        The controller takes the last chunk a second time without writing
+        it twice, and answers with the same offset.
+        """
+        for left in range(CHUNK_TRIES - 1, -1, -1):
+            try:
+                return self._send(request, check=False)
+            except DeviceTimeout:
+                if not left:
+                    raise
+        raise AssertionError("unreachable")
 
 
 def _hello(link: Transport, timeout: float) -> Response:
-    """Ask for the controller info, first clearing junk the controller may hold.
+    """Ask for the controller info: the first command of a connection.
 
-    A command that was cut off (a write that failed halfway, a program that
-    was stopped) stays with the controller for 250 ms after its last byte.
-    In that time the controller would take our request as the rest of that
-    command: as the last values of a command that stores something, if it
-    was one. So nothing is sent for ``CONNECT_QUIET`` seconds first; a
-    controller whose main loop runs has dropped such a command by then.
-    This lowers the risk and proves nothing: a controller that is busy for
-    longer (a step of a panel sweep can take 3.4 s) reads our bytes before
-    it looks at the time, and an upload that was cut off takes the next
-    bytes as the rest of its file. A reply to a command we did not send is
-    logged as a stale response.
-
-    Bytes the controller receives after that and before our request (for
-    example its own start-up text echoed back by the computer's serial
-    driver) can still leave it holding the start of a command; it then
-    takes our request as the rest of that command and does not answer.
-    Sending the
-    request again a few more times completes the stray command (which the
-    controller answers or rejects; the reply is discarded) and gets ours
-    answered. Leftover bytes of these requests are harmless: each is either a
-    whole GET_CONTROLLER_INFO or a lone byte the controller discards.
+    A controller that holds part of a command from before (a write that
+    failed halfway, a program that was stopped) still finds this one: a
+    frame is found by its marker and proved by its check sum.
 
     Raises:
-        DeviceTimeout: If the controller answers none of the tries.
+        DeviceTimeout: The controller does not answer (``NO_ANSWER``). The
+            earlier request forms are not tried.
     """
     req = m.get_controller_info()
-    time.sleep(CONNECT_QUIET)
-    link.discard_input()
     try:
-        return link.request(req.frame, expect=req.opcode, timeout=timeout)
-    except DeviceTimeout:
-        pass
-    _log.info(
-        "no answer from %s; resending to clear stray input it may be holding",
-        link.name,
-    )
-    for extra in range(1, RESYNC_TRIES + 1):
-        try:
-            # settle=False: the tries follow each other at once; an answer to
-            # an earlier try is as good as one to this try.
-            reply = link.request(
-                req.frame, expect=req.opcode, timeout=RESYNC_TIMEOUT, settle=False
-            )
-        except DeviceTimeout:
-            continue
-        link.resync()  # late answers to earlier tries
-        _log.info("%s answered after %d extra request(s)", link.name, extra)
-        return reply
-    raise DeviceTimeout(
-        f"no response to 0x{req.opcode:02x} from {link.name} ({RESYNC_TRIES + 1} tries)"
-    )
+        return link.request(req.opcode, req.body, timeout=timeout)
+    except DeviceTimeout as exc:
+        raise DeviceTimeout(f"{link.name}: {NO_ANSWER}") from exc
 
 
 def _is_controller(port: PortInfo) -> bool:
@@ -2054,27 +1957,20 @@ class PatternLibrary:
                 self._dev._send(m.get_pattern_info(self._id(pattern))).payload
             )
 
-    def download(self, pattern: int | str, *, blocks: bool = False) -> bytes:
-        """Contents of a pattern file.
+    def download(self, pattern: int | str) -> bytes:
+        """Contents of a pattern file, read in blocks; the display must be off.
 
         Args:
             pattern: File name (``.pat`` optional, case ignored) or id.
-            blocks: Read the file as a series of small replies
-                (GET_PATTERN_BLOCK, ``Feature.PATTERN_BLOCK_READ``) instead
-                of one stream. Slower (one request for every 184 bytes, with
-                the device held for the whole read); for a serial link that
-                loses bytes of a long stream.
 
         Raises:
             KeyError: If no pattern has that name.
-            ProtocolError: With ``blocks``: the card's files changed while
-                the file was read. A pattern given by name is looked up and
-                read again a few times first; one given by id is not, since
-                the id may name another file by then.
+            ProtocolError: The card's files changed while the file was
+                read. A pattern given by name is looked up and read again a
+                few times first; one given by id is not, since the id may
+                name another file by then.
         """
         with self._dev._lock:
-            if not blocks:
-                return self._dev._bulk_read(m.get_pattern_file(self._id(pattern)))
             self._dev._gate(m.get_pattern_block(1, 0))  # before any request
             if not isinstance(pattern, str):
                 if not 1 <= pattern < MANIFEST_BIN_INDEX:
@@ -2091,7 +1987,14 @@ class PatternLibrary:
                 wanted += ".pat"
             for _ in range(BLOCK_READ_TRIES):
                 pattern_id = self._id(pattern)
-                data = self._read_blocks_once(pattern_id)
+                try:
+                    data = self._read_blocks_once(pattern_id)
+                except CommandError:
+                    # The list got shorter under the read? Then the id names
+                    # another file now, or none.
+                    if self._name_is(pattern_id, wanted):
+                        raise
+                    data = None
                 # The id is a position in the list of names: the bytes are
                 # this file's only if the list did not change during the
                 # read and the id still has the name afterwards.
@@ -2105,8 +2008,8 @@ class PatternLibrary:
     def manifest(self, *, text: bool = False) -> bytes:
         """The card's manifest file: what the web tools wrote about the patterns.
 
-        Read in blocks (``Feature.PATTERN_BLOCK_READ``), again if the card's
-        files change meanwhile. The display must be off.
+        Read in blocks, again if the card's files change meanwhile. The
+        display must be off.
 
         Args:
             text: Read ``MANIFEST.txt`` instead of ``MANIFEST.bin``.
@@ -2127,6 +2030,11 @@ class PatternLibrary:
         )
 
     def _read_blocks_once(self, index: int) -> bytes | None:
+        """Read one file of the card block by block (see ``_read_file``)."""
+        read = self._read_file(index)
+        return None if read is None else read[0]
+
+    def _read_file(self, index: int) -> tuple[bytes, int] | None:
         """Read one file of the card block by block.
 
         Every reply names its file, its offset and the number of the card's
@@ -2134,8 +2042,9 @@ class PatternLibrary:
         bytes than a block of that place in the file, is an error.
 
         Returns:
-            The file, or None if the file list changed between two blocks
-            (the bytes may be of two files).
+            The file and the number of the file list it was read under, or
+            None if the file list changed between two blocks (the bytes may
+            be of two files).
         """
         with self._dev._lock:  # another command would close the file
             data = bytearray()
@@ -2163,7 +2072,7 @@ class PatternLibrary:
                     )
                 data += block.data
                 if len(data) == block.file_size:
-                    return bytes(data)
+                    return bytes(data), first.generation
 
     def upload(
         self, name: str, data: bytes | Pattern, *, overwrite: bool = False
@@ -2184,8 +2093,18 @@ class PatternLibrary:
         Returns:
             The pattern's id after the upload.
 
+        The file goes to the controller in frames and is put in place when
+        all of it is there and its check sum fits: until then the card is
+        as it was. The display must be off.
+
         Raises:
             FileExistsError: If the name exists and ``overwrite`` is False.
+            CommandError: The controller refused the upload: a display runs
+                (``ErrorCode.DISPLAY_ACTIVE``), there is no card, or the
+                card's files changed while an existing pattern was being
+                replaced (``ErrorCode.LIST_CHANGED``).
+            ProtocolError: The card's files changed between the look-up of
+                the name and the begin of the upload; nothing was replaced.
             ValueError: If the name is invalid, the pattern does not match
                 (or fit) the controller's panel grid, the file is shorter
                 than its header says, or the file stores a duty in place of a
@@ -2196,6 +2115,9 @@ class PatternLibrary:
         """
         if not name.lower().endswith(".pat"):
             raise ValueError(f"pattern file names must end in .pat, got {name!r}")
+        # The whole name is checked before a byte goes to the card: a name
+        # refused after the upload would leave the staging file behind.
+        m.set_pattern_filename(0, name)
         with self._dev._lock:
             # Fitted and checked with the lock: against the controller that
             # then takes the file, not one a reconnect has since replaced.
@@ -2205,7 +2127,11 @@ class PatternLibrary:
                 if shape and not self._plays(grid, shape):
                     data = data.fit_to(*shape)
                 data = data.to_bytes()
-            self._dev._gate(m.set_pattern_file(0, data))
+            data = as_bytes(data)
+            # The file stores brightness ranges, which firmware without the
+            # range would play as duties.
+            self._dev._require(Feature.RANGE, "a pattern upload")
+            self._dev._gate(m.upload_begin(UPLOAD_TARGET_STAGING, len(data), 0))
             self._check_file(data)
             # A change to the card can close the pattern that is open.
             self._dev._frame_count = None
@@ -2215,10 +2141,30 @@ class PatternLibrary:
                     raise FileExistsError(
                         f"pattern {name!r} already exists (id {existing})"
                     )
-                self._dev._send(m.set_pattern_file(existing, data))
+                wanted = name.strip().lower()
+
+                def same_file() -> None:
+                    # The controller ties the upload to its list of files as
+                    # it is at the begin: the id must name this file then.
+                    if not self._name_is(existing, wanted):
+                        self._forget_names()
+                        raise ProtocolError(
+                            f"pattern {existing} is not {name!r} any more: the "
+                            "card's files changed. Nothing was replaced"
+                        )
+
+                self._dev._upload(existing, data, same_file)
                 return existing
-            self._dev._send(m.set_pattern_file(0, data))
-            return self.rename(0, name)
+            self._dev._upload(UPLOAD_TARGET_STAGING, data)
+            new_id = self.rename(0, name)
+            if new_id == 0:
+                # The controller lists a fixed number of patterns.
+                raise ProtocolError(
+                    f"{name!r} is on the card, but the controller's list of "
+                    "patterns is full: the file has no id. Delete a pattern "
+                    "and restart the controller to list it"
+                )
+            return new_id
 
     def rename(self, pattern: int | str, name: str) -> int:
         """Rename a pattern and return its new id.
@@ -2274,8 +2220,84 @@ class PatternLibrary:
             self.refresh()
 
     def archive(self) -> bytes:
-        """The SD card contents as a ZIP file."""
-        return self._dev._bulk_read(m.get_sd_archive())
+        """The SD card contents as a ZIP file; the display must be off.
+
+        Built here from block reads: ``MANIFEST.bin`` and ``MANIFEST.txt``
+        where the card has them, then every pattern as
+        ``patterns/<file name>``, stored without compression. Read again a
+        few times if the card's files change meanwhile.
+
+        Raises:
+            ProtocolError: The card's files changed every time it was read,
+                or two file names read as the same (names that are not
+                ASCII).
+        """
+        with self._dev._lock:  # another command would close the file
+            for _ in range(BLOCK_READ_TRIES):
+                files = self._read_card()
+                if files is not None:
+                    break
+                self._forget_names()
+            else:
+                raise ProtocolError(
+                    "the card's files changed while the card was read in blocks"
+                )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as archive:
+            for name, data in files:
+                # A fixed date: the same card gives the same bytes.
+                archive.writestr(zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0)), data)
+        return buf.getvalue()
+
+    def _read_card(self) -> list[tuple[str, bytes]] | None:
+        """Every file of the card, or None if the file list changed meanwhile."""
+        files: list[tuple[str, bytes]] = []
+        generations = set()
+        absent = []
+        for index, name in (
+            (MANIFEST_BIN_INDEX, "MANIFEST.bin"),
+            (MANIFEST_TXT_INDEX, "MANIFEST.txt"),
+        ):
+            try:
+                read = self._read_file(index)
+            except CommandError as err:
+                if err.status == ErrorCode.SD_FILE_ERROR:
+                    absent.append(index)  # the card has no such file
+                    continue
+                raise
+            if read is None:
+                return None
+            files.append((name, read[0]))
+            generations.add(read[1])
+        names = self._read_names()
+        for number, name in enumerate(names, start=1):
+            try:
+                read = self._read_file(number)
+            except CommandError:
+                # A pattern that went since the names were read?
+                if self._read_names() != names:
+                    return None
+                raise
+            if read is None:
+                return None
+            files.append((f"patterns/{name}", read[0]))
+            generations.add(read[1])
+        if len(generations) > 1 or self._read_names() != names:
+            return None
+        for index in absent:  # still not there? (nothing tells of a new one)
+            reply = self._dev._send(m.get_pattern_block(index, 0, 1), check=False)
+            if reply.status != ErrorCode.SD_FILE_ERROR:
+                m.check(reply)
+                return None
+        members = [member for member, _ in files]
+        if len(set(members)) != len(members):
+            # A name that is not ASCII is read with a replacement character.
+            twice = sorted({n for n in members if members.count(n) > 1})
+            raise ProtocolError(
+                f"two files of the card read as {twice[0]!r}: an archive "
+                "would hold one of them. Download the patterns by id"
+            )
+        return files
 
     def _check_file(self, data: bytes) -> None:
         """Refuse a pattern file the controller would store but not play."""
@@ -2332,9 +2354,6 @@ class IO:
     def __init__(self, device: Device) -> None:
         """Bind to a device."""
         self._dev = device
-        # An I2C transfer got no reply, or another one's: a reply may still
-        # be on its way (see _i2c_settle).
-        self._i2c_unsettled = False
 
     @property
     def _cal_points(self) -> dict[int, dict[int, tuple[AnalogCalSample, int]]]:
@@ -2494,19 +2513,13 @@ class IO:
             # A request it refuses before that leaves the point, which this
             # object then no longer counts as its own: sample again.
             self._cal_points[channel].pop(asked[1], None)
-            try:
-                sample = m.decode_analog_cal_sample(self._dev._send(request).payload)
-                if (sample.channel, sample.point) != asked:
-                    raise ProtocolError(
-                        f"analog calibration sample: asked for channel {channel} "
-                        f"point {asked[1].name}, got channel {sample.channel} "
-                        f"point {sample.point.name}"
-                    )
-            except ProtocolError:
-                # The reply of an earlier calibration action. The reply to
-                # this sample may still come: not for the next command.
-                self._dev._drop_late()
-                raise
+            sample = m.decode_analog_cal_sample(self._dev._send(request).payload)
+            if (sample.channel, sample.point) != asked:
+                raise ProtocolError(
+                    f"analog calibration sample: asked for channel {channel} "
+                    f"point {asked[1].name}, got channel {sample.channel} "
+                    f"point {sample.point.name}"
+                )
             self._cal_points[channel][asked[1]] = (sample, applied_mv)
         return sample
 
@@ -2627,24 +2640,17 @@ class IO:
     ) -> AnalogCal:
         """Send a calibration action that is answered with the record.
 
-        Every such action is answered with the same record, so the reply
-        to an earlier one would pass for the reply to this one. The record
-        must therefore show what this action does.
+        Every such action is answered with the same record. The record
+        must show what this action does.
         """
         with self._dev._lock:
             self._cal_ready(request)
-            try:
-                cal = m.decode_analog_cal(self._dev._send(request).payload)
-                if not as_asked(cal):
-                    raise ProtocolError(
-                        "analog calibration: the record in the reply does not "
-                        "show what was asked for; read analog_calibration()"
-                    )
-            except ProtocolError:
-                # The reply of an earlier action. The reply to this action
-                # may still come: not for the next command.
-                self._dev._drop_late()
-                raise
+            cal = m.decode_analog_cal(self._dev._send(request).payload)
+            if not as_asked(cal):
+                raise ProtocolError(
+                    "analog calibration: the record in the reply does not "
+                    "show what was asked for; read analog_calibration()"
+                )
         return cal
 
     def discard_analog_calibration(self, channel: int) -> AnalogCal:
@@ -2924,52 +2930,16 @@ class IO:
                 busy or does not work (status 4), or fewer bytes came than
                 asked for (status 5).
             DeviceTimeout: No reply came. Whether the bytes were written is
-                then not known. The next transfer first waits until the
-                reply to this one cannot come any more (it scans the bus
-                for that, as ``i2c_scan`` does).
+                then not known.
             ProtocolError: The reply does not have the number of bytes
-                asked for: it belongs to another transfer.
+                asked for.
         """
-        request = m.i2c_transfer(address, write, read)
-        with self._dev._lock:
-            self._i2c_settle()
-            try:
-                reply = self._dev._send(request)
-            except DeviceTimeout:
-                self._i2c_unsettled = True
-                raise
-            if len(reply.payload) != read:
-                # The reply to this request may still be on its way.
-                self._i2c_unsettled = True
-                raise ProtocolError(
-                    f"I2C transfer: asked for {read} bytes, got {len(reply.payload)}"
-                )
+        reply = self._dev._send(m.i2c_transfer(address, write, read))
+        if len(reply.payload) != read:
+            raise ProtocolError(
+                f"I2C transfer: asked for {read} bytes, got {len(reply.payload)}"
+            )
         return reply.payload
-
-    def _i2c_settle(self) -> None:
-        """After a transfer without its reply: make sure none is on its way.
-
-        A reply does not say which transfer it answers, so a late one would
-        be taken for the reply to the next transfer: a read would give
-        another register's bytes, a write would seem done. The controller
-        accepts a bus scan only when no transfer is under way and the reply
-        to the last one is sent. Replies come in the order they were sent,
-        so when the scan's reply is here, a late reply came before it and
-        was dropped.
-        """
-        if not self._i2c_unsettled:
-            return
-        for _ in range(_I2C_SETTLE_TRIES):
-            reply = self._dev._send(m.get_i2c_scan(), check=False)
-            busy = reply.status == 4 and b"busy" in reply.payload
-            if not busy:  # the scan ran (or failed on the bus itself)
-                self._i2c_unsettled = False
-                return
-            time.sleep(_I2C_SETTLE_WAIT)
-        raise DeviceTimeout(
-            "the I2C bus stays busy after a transfer that got no reply; "
-            "nothing was sent"
-        )
 
     def i2c_scan(self) -> tuple[int, ...]:
         """7-bit addresses of the devices that answer on the board's I2C jack.
@@ -2996,6 +2966,16 @@ class Diagnostics:
     def metronome(self) -> MetronomeStatus:
         """Counters of the clock that sends frames: late and skipped sends."""
         return m.decode_metronome(self._dev._send(m.get_metronome()).payload)
+
+    def link_counters(self) -> LinkCounters:
+        """What the controller counted on the link since it started.
+
+        Frames run, check sums that did not match, starts of a frame it gave
+        up, commands it refused before they ran, bytes outside frames, and
+        replies sent. For this side of the link see ``Device.stale_replies``
+        and ``Device.discarded_bytes``.
+        """
+        return m.decode_link_counters(self._dev._send(m.get_link_counters()).payload)
 
     def clear_metronome(self) -> MetronomeStatus:
         """Clear the counters of the send clock and return them.
@@ -3167,13 +3147,8 @@ class PanelFirmware:
         Raises:
             ProtocolError: If the controller's CRC differs from the local one.
         """
-        reply = self._dev._send(m.set_firmware_file(image))
-        remote = m.decode_u32(reply.payload)
-        if remote != crc32(image):
-            raise ProtocolError(
-                f"stored image CRC 0x{remote:08x} differs from 0x{crc32(image):08x}"
-            )
-        return remote
+        with self._dev._lock:
+            return self._dev._upload(UPLOAD_TARGET_FIRMWARE, image)
 
     def info(self) -> FirmwareImageInfo | None:
         """Footer of the stored image, or None if no image is stored."""
@@ -3401,8 +3376,6 @@ class Panels:
         already, and the outputs stay as they are) before it raises, and
         no other thread's command comes between. It does the same when the
         controller's reply to the query does not come (``DeviceTimeout``).
-        When the controller does not answer after an earlier timeout, the
-        query is not sent, and neither are the dark frames.
 
         Args:
             panel_number: The panel; the first panel is 1. Within the rows
@@ -3426,35 +3399,15 @@ class Panels:
         """
         with self._dev._lock:
             self._dev._gate(request)
-            # The recovery after an earlier timeout first, and outside the
-            # handler below: when it fails, the query was not sent, and the
-            # display that may run is left alone.
-            self._dev._recover()
-            self._no_reply_in_doubt(request)
+            # Outside the handler below: when this fails, the query was not
+            # sent, and the display that may run is left alone.
+            self._dev._settle_rows()
             try:
                 return self._dev._send(request)
             except (CommandError, DeviceTimeout) as err:
                 if isinstance(err, DeviceTimeout) or "no valid reply" in err.message:
                     self._dark_frames(err)
                 raise
-
-    def _no_reply_in_doubt(self, request: m.Request) -> None:
-        """Refuse a request when the reply to an earlier one may still come.
-
-        For the requests whose reply does not say which panels it is for (a
-        page of settings, a diagnostics record), or says it and nothing
-        more (a write): such a reply, late, would pass for the reply to
-        this request. After a timeout the answer to a marker rules that
-        out; this is for the case that only the quiet line was known. Call
-        with the lock, after ``_recover``.
-        """
-        if self._dev._transport.reply_pending(request.opcode):
-            raise DeviceTimeout(
-                f"{request.opcode.name}: an earlier request of this command "
-                "timed out, and its reply may still come; it could not be "
-                "told from the reply to this one. Nothing was sent: "
-                "connect again first"
-            )
 
     def _dark_frames(self, err: DeviceError) -> None:
         """Send the panels dark frames after ``err``, which the caller raises.
@@ -3466,7 +3419,7 @@ class Panels:
         try:
             self._dev._send(m.all_off())
         except DeviceError as second:
-            err.add_note(f"The dark frames were not sent either: {second}")
+            err.add_note(f"The dark frames were not confirmed either: {second}")
 
     def scan_settings(self, panel_number: int) -> PanelScanSettings:
         """Ask one panel for its scan mode and standard window table.
@@ -3524,11 +3477,7 @@ class Panels:
         """Send a command that writes a setting to a range of panels."""
         with self._dev._lock:
             self._dev._gate(request)
-            self._dev._recover()  # so that a failure below is the write's own
-            # The reply to a write names its range and nothing else: for
-            # the same panels a late one would pass for the reply to this
-            # write, whatever this one asks for.
-            self._no_reply_in_doubt(request)
+            self._dev._settle_rows()  # so that a failure below is the write's own
             try:
                 reply = self._dev._send(request)
             except DeviceTimeout as err:
@@ -3548,10 +3497,8 @@ class Panels:
                         f"reply is for {written.first} to {written.last}"
                     )
             except ProtocolError as err:
-                # The reply of an earlier write, or one that cannot be read.
-                # The reply to this one may still come: not for the next
-                # command. What the panels took is not known.
-                self._dev._drop_late()
+                # A reply that cannot be read, or is for other panels. What
+                # the panels took is not known.
                 err.add_note(
                     "The panels may hold the setting in part: read them "
                     "before you write again."
@@ -3736,15 +3683,8 @@ class Panels:
         return self._write_panels(m.erase_panel_info(first, last), first, last)
 
     def _same_panel(self, got: int, asked: int, what: str) -> None:
-        """A one-panel reply names its panel: refuse one for another panel.
-
-        Replies are matched to requests by opcode only, so the reply to a
-        request that timed out can arrive as the answer to the next one of
-        its kind. The reply to this request is then still on its way: it is
-        dropped here, so that the next request gets its own.
-        """
+        """A one-panel reply names its panel: refuse one for another panel."""
         if got != asked:
-            self._dev._drop_late()
             raise ProtocolError(
                 f"panel {what}: asked for panel {asked}, got panel {got}"
             )

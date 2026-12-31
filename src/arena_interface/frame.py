@@ -19,8 +19,9 @@ The same in both directions; a frame is N + 6 bytes. A reply carries the
 request number and the opcode of the command it answers. No byte is
 escaped: the marker value may appear anywhere inside a frame.
 
-Not used by the transport yet: the library still speaks the earlier request
-forms of [`framing`][arena_interface.framing].
+[`Transport`][arena_interface.transport.Transport] writes and reads these
+frames; the simulated controller of
+[`testing`][arena_interface.testing] reads them by the controller's rules.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ __all__ = [
     "FRAME_MARKER",
     "FRAME_OVERHEAD",
     "LAST_REQUEST",
+    "LONG_COMMANDS",
     "MAX_COMMAND_LENGTH",
     "MAX_PLAIN_LENGTH",
     "MAX_REPLY_LENGTH",
@@ -43,6 +45,7 @@ __all__ = [
     "Frame",
     "FrameReader",
     "Response",
+    "check_command",
     "crc16",
     "encode_frame",
     "next_request_number",
@@ -56,6 +59,9 @@ MAX_COMMAND_LENGTH = 8125
 #: Largest length field of a command other than a stream frame and an upload
 #: chunk; the controller refuses a longer one (status 1).
 MAX_PLAIN_LENGTH = 67
+#: The commands that may be longer than ``MAX_PLAIN_LENGTH``: a stream
+#: frame (0x32) and an upload chunk (0x89).
+LONG_COMMANDS = frozenset({0x32, 0x89})
 #: Largest length field of a reply: a block read of 4096 bytes.
 MAX_REPLY_LENGTH = 4110
 #: Bytes of a frame that are not its body: marker, length (2), request
@@ -110,6 +116,43 @@ def _check_byte(value: int, name: str) -> int:
     return value
 
 
+def as_bytes(data: bytes, name: str = "data") -> bytes:
+    """``data`` as bytes, if it is bytes-like: ``bytes(5)`` would be five zeros.
+
+    Raises:
+        TypeError: If ``data`` is not bytes, a bytearray or a memoryview.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"{name} must be bytes, got {type(data).__name__}")
+    return bytes(data)
+
+
+def command_parts(opcode: int, body: bytes = b"") -> tuple[int, bytes]:
+    """The opcode and the arguments of a command, checked: an int and bytes.
+
+    Nothing is converted that could turn into another command: ``True`` is
+    not opcode 1, and ``5`` is not five zero bytes.
+
+    Raises:
+        TypeError: If the opcode is no int, or the body no bytes.
+        ValueError: If the opcode is not 0..255, or the body is longer than
+            any frame carries (``MAX_COMMAND_LENGTH``).
+
+    Example:
+        >>> opcode, body = command_parts(0x16, bytearray([0x90, 0x01]))
+        >>> opcode, body.hex(" ")
+        (22, '90 01')
+    """
+    _check_byte(opcode, "opcode")
+    body = as_bytes(body, "body")
+    if 1 + len(body) > MAX_COMMAND_LENGTH:
+        raise ValueError(
+            f"a frame carries at most {MAX_COMMAND_LENGTH - 1} body bytes, "
+            f"got {len(body)}"
+        )
+    return int(opcode), body
+
+
 def encode_frame(request: int, opcode: int, body: bytes = b"") -> bytes:
     """Build a frame: the bytes to write for a command, or of a reply.
 
@@ -123,6 +166,7 @@ def encode_frame(request: int, opcode: int, body: bytes = b"") -> bytes:
         The frame.
 
     Raises:
+        TypeError: If a number is no int, or the body no bytes.
         ValueError: If a number is out of range or the body is longer than
             any frame carries (``MAX_COMMAND_LENGTH``). The smaller limits
             of a reply and of a plain command are the caller's.
@@ -132,17 +176,31 @@ def encode_frame(request: int, opcode: int, body: bytes = b"") -> bytes:
         'f5 01 00 07 30 b0 5d'
     """
     _check_byte(request, "request")
-    _check_byte(opcode, "opcode")
-    body = bytes(body)
+    opcode, body = command_parts(opcode, body)
     length = 1 + len(body)
-    if length > MAX_COMMAND_LENGTH:
-        raise ValueError(
-            f"a frame carries at most {MAX_COMMAND_LENGTH - 1} body bytes, "
-            f"got {len(body)}"
-        )
     checked = length.to_bytes(2, _BYTE_ORDER) + bytes([request, opcode]) + body
     check = crc16(checked).to_bytes(_CHECK_SIZE, _BYTE_ORDER)
     return bytes([FRAME_MARKER]) + checked + check
+
+
+def check_command(opcode: int, body: bytes) -> None:
+    """Check that a command is one the controller takes: its size.
+
+    A frame can carry more than the controller accepts for most commands
+    (it answers a longer one with status 1): ``MAX_PLAIN_LENGTH`` bytes of
+    opcode and arguments, and ``MAX_COMMAND_LENGTH`` for the two
+    ``LONG_COMMANDS``.
+
+    Raises:
+        ValueError: If the command is longer.
+    """
+    _check_byte(opcode, "opcode")
+    limit = MAX_COMMAND_LENGTH if opcode in LONG_COMMANDS else MAX_PLAIN_LENGTH
+    if 1 + len(body) > limit:
+        raise ValueError(
+            f"command 0x{opcode:02x} carries at most {limit - 1} bytes of "
+            f"arguments, got {len(body)}"
+        )
 
 
 @dataclass(frozen=True)
@@ -232,7 +290,8 @@ class FrameReader:
 
     Feed it bytes as they arrive and pull whole frames with
     [`next`][arena_interface.frame.FrameReader.next]. The rules are the
-    controller's own, so that the two ends find the same frames:
+    first three of the controller's own, so that the two ends find the same
+    frames:
 
     1. Bytes before a marker are skipped.
     2. A marker followed by a length that no frame has is no start of a
@@ -249,14 +308,17 @@ class FrameReader:
     must still pass the check sum. Such a start can hold back a frame behind
     it until it is given up.
 
-    What the rules cannot tell (the format escapes no byte):
+    This is a host's reader. A controller sends its replies whole, so two
+    cases that the controller's own rules deal with or leave as known
+    limits (the simulated controller has those rules) do not come up for
+    replies, and the reader does nothing about them:
 
     * A frame that was cut is made whole by the bytes that follow when
       those are the bytes it lacks: one that ends in the marker value and
       lost only that byte takes the marker of the next frame. It is then
       given out (its check sum is good), and the next frame, without its
-      marker, is not. A sender that could not finish a write must
-      therefore let the receiver give the start up before it writes again.
+      marker, is not. (The controller looks at such a last byte a second
+      time, as the start of the next frame.)
     * A whole frame that lies inside the body of a cut frame is found and
       given out like any other.
 
@@ -284,8 +346,7 @@ class FrameReader:
             on_drop: Called with the bytes the reader skips because they
                 belong to no frame.
             max_length: Largest length field of a frame. The default is a
-                reply's, for a host; a controller reads with
-                ``MAX_COMMAND_LENGTH``.
+                reply's, for a host.
         """
         self._buf = bytearray()
         self._on_drop = on_drop

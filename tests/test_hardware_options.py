@@ -15,6 +15,7 @@ import test_hardware as hw
 
 from arena_interface import ArenaState, Device, GrayLevel, Pattern, ProtocolError
 from arena_interface import messages as m
+from arena_interface.frame import FRAME_MARKER, FRAME_OVERHEAD
 from arena_interface.protocol import Opcode
 from arena_interface.testing import FakeController
 
@@ -47,9 +48,17 @@ def test_a_wrong_option_is_refused(monkeypatch: pytest.MonkeyPatch, text: str) -
         hw._range()
 
 
-def _stream_ranges(frame: bytes, panels: int) -> set[int]:
+def _command(frame: bytes) -> bytes:
+    """The opcode and the arguments in a frame as it was written."""
+    assert frame[0] == FRAME_MARKER
+    # The length counts the opcode and the arguments: one whole frame.
+    assert int.from_bytes(frame[1:3], "little") == len(frame) - FRAME_OVERHEAD + 1
+    return frame[4:-2]
+
+
+def _stream_ranges(command: bytes, panels: int) -> set[int]:
     """The last byte of every panel block of a stream frame."""
-    blocks = frame[3 + 4 :]  # after [0x32, size] and "FR", index
+    blocks = command[1 + 4 :]  # after 0x32 and "FR", index
     size, rest = divmod(len(blocks), panels)
     assert rest == 0 and size in (53, 203)
     return {blocks[i * size + size - 1] for i in range(panels)}
@@ -126,7 +135,7 @@ def test_no_display_is_asked_for_brighter_than_the_option(
 
     def trace(kind: str, data: bytes) -> None:
         if kind == "tx":
-            sent.append(bytes(data))
+            sent.append(_command(data))
 
     with Device.open(simulate=True, trace=trace) as dev:
         upload = dev.patterns.upload
@@ -145,14 +154,14 @@ def test_no_display_is_asked_for_brighter_than_the_option(
         hw._remove_temp_patterns(dev)
         assert [entry.name for entry in dev.patterns] == before
 
-    all_on = [f for f in sent if len(f) > 1 and f[1] == Opcode.ALL_ON]
-    assert len(all_on) == 3 and set(all_on) == {m.all_on(option).frame}
-    streamed = [f for f in sent if f[0] == 0x32]
+    all_on = [f for f in sent if f[0] == Opcode.ALL_ON]
+    assert len(all_on) == 3 and set(all_on) == {m.all_on(option).command}
+    streamed = [f for f in sent if f[0] == Opcode.STREAM_FRAME]
     assert len(streamed) > 2  # the two dark images, and those of play_images
     for frame in streamed:
         assert _stream_ranges(frame, panels) == {option}
-    trials = [f for f in sent if len(f) > 1 and f[1] == Opcode.TRIAL_PARAMS]
-    with_range = [f for f in trials if f[0] == 13]
+    trials = [f for f in sent if f[0] == Opcode.TRIAL_PARAMS]
+    with_range = [f for f in trials if len(f) == 13]
     # The trial that names a range, and the one of the tests' own pattern
     # that plays at the range the pattern stores.
     assert len(trials) == 2 and len(with_range) == 1
@@ -227,7 +236,7 @@ def _run(
 
     def trace(kind: str, data: bytes) -> None:
         if devices and kind == "tx":
-            sent.append(bytes(data))
+            sent.append(_command(data))
 
     def open_simulated(port: str | None = None, **options: Any) -> Device:
         # Until the card is checked, closing must not blank a display.
@@ -263,7 +272,7 @@ def test_a_run_on_a_card_that_holds_one_of_the_names_changes_nothing(
     simulator = dev._simulator
     assert simulator is not None and simulator.state is ArenaState.ALL_ON
     stops = (Opcode.ALL_OFF, Opcode.STOP_DISPLAY)
-    assert [f for f in sent if len(f) > 1 and f[1] in stops] == []
+    assert [f for f in sent if f[0] in stops] == []
     with real_device(simulator) as again:
         assert name in [entry.name for entry in again.patterns]  # still there
 
@@ -322,14 +331,16 @@ def test_a_second_run_in_one_process_reads_the_option_again(
 ) -> None:
     """A range kept from an earlier run would light the arena at that range."""
     sent: list[bytes] = []
-    for text, frame in [("0", m.all_on(0).frame), ("6", m.all_on(6).frame)]:
+    for text, command in [("0", m.all_on(0).command), ("6", m.all_on(6).command)]:
         monkeypatch.setenv("ARENA_RANGE", text)
         with Device.open(
             simulate=True,
-            trace=lambda kind, data: sent.append(bytes(data)) if kind == "tx" else None,
+            trace=lambda kind, data: (
+                sent.append(_command(data)) if kind == "tx" else None
+            ),
         ) as dev:
             hw.test_all_on_sends_frames(dev)
-        assert [f for f in sent if len(f) > 1 and f[1] == Opcode.ALL_ON] == [frame]
+        assert [f for f in sent if f[0] == Opcode.ALL_ON] == [command]
         sent.clear()
     monkeypatch.setenv("ARENA_RANGE", "9")
     run, devices, _ = _run(monkeypatch, lambda dev: None)

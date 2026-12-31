@@ -7,10 +7,10 @@ on with the USB cable already connected):
     pixi run python scripts/connect_debug.py /dev/ttyACM0
 
 It tries to connect up to 8 times with full debug logging (bytes sent and
-received, diagnostic text from the controller, discarded input, and the
-library's own retries when the controller holds stray input). If every
-attempt fails, it sends ALL_ON without waiting for an answer and then ALL_OFF,
-so you can see whether the controller still obeys commands it does not answer.
+received, text of a debug build, dropped input). If every attempt fails, it
+sends ALL_ON and then ALL_OFF, so you can see whether the controller still
+obeys commands it does not answer. A controller whose firmware is older
+than the command frame obeys neither: it does not read a frame as a command.
 """
 
 import logging
@@ -51,7 +51,7 @@ def main() -> None:
     try:
         for req, pause in ((m.all_on(), 2.0), (m.all_off(), 0.5)):
             try:
-                transport.request(req.frame, expect=req.opcode, timeout=1.0)
+                transport.request(req.opcode, req.body, timeout=1.0)
                 print(f"  answered 0x{req.opcode:02x}")
             except DeviceError as exc:
                 print(f"  no answer to 0x{req.opcode:02x}: {exc}")

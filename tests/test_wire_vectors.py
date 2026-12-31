@@ -6,6 +6,12 @@ what the JavaScript decoders read from them (see ``tests/data/README.md``).
 The Python library must build the same request bytes and read the same values
 from the same reply bytes: the two are the lab's interfaces to one firmware.
 
+The file was made before the command frame: its requests and replies are in
+the envelope the JavaScript tools still send (a length byte first). What the
+envelope carries is the same in a frame (the opcode and the arguments; the
+status and the payload), and that is what is compared here. One command has
+other arguments in the frame: the block read, whose length is two bytes.
+
 Every request and every decoder of the file is either checked here or named
 in ``REQUESTS_NOT_COVERED`` / ``DECODERS_NOT_COVERED`` with the reason, so a
 vector added to the file cannot go unnoticed.
@@ -22,7 +28,7 @@ import pytest
 
 from arena_interface import CommandError
 from arena_interface import messages as m
-from arena_interface.framing import FrameReader, Response
+from arena_interface.frame import Response
 from arena_interface.protocol import (
     RANGE_MAX,
     AoMode,
@@ -54,15 +60,26 @@ def _bytes(text: str) -> bytes:
     return bytes.fromhex(text)
 
 
+def _command(text: str) -> bytes:
+    """The opcode and the arguments of a request of the file.
+
+    The file has a length byte first; a stream frame is ``32``, a length of
+    two bytes, then the frame.
+    """
+    data = _bytes(text)
+    if data[0] == 0x32:
+        assert int.from_bytes(data[1:3], "little") == len(data) - 3
+        return data[:1] + data[3:]
+    assert data[0] == len(data) - 1
+    return data[1:]
+
+
 def _response(exchange: dict[str, Any]) -> Response:
-    """The reply of an exchange, read by the library's own frame parser."""
-    reader = FrameReader()
-    reader.feed(_bytes(exchange["reply"]))
-    response = reader.next()
-    assert isinstance(response, Response)
-    assert len(reader) == 0 and reader.discarded == 0  # one whole frame, no more
-    assert response.opcode == _bytes(exchange["request"])[1]  # the echo
-    return response
+    """The reply of an exchange: the file has length, status, opcode, payload."""
+    reply = _bytes(exchange["reply"])
+    assert reply[0] == len(reply) - 1  # one whole reply, no more
+    assert reply[2] == _command(exchange["request"])[0]  # the echo
+    return Response(reply[1], reply[2], reply[3:], 1)
 
 
 # -- requests -----------------------------------------------------------------
@@ -131,17 +148,19 @@ REQUESTS: dict[str, Callable[[], m.Request]] = {
     "identity_sweep": lambda: m.panel_inventory_scan(PanelScan.IDENTITY),
     "identity_summary": m.get_panel_identity,
     "identity_5": lambda: m.get_panel_identity(5),
-    "pattern_block": lambda: m.get_pattern_block(3, 70000, 100),
-    "pattern_block_whole": lambda: m.get_pattern_block(3, 0),
 }
 
-#: Requests of the file the library does not build yet, with the reason.
-REQUESTS_NOT_COVERED: dict[str, str] = {}
+#: Requests of the file the library does not build as the file has them, with
+#: the reason.
+REQUESTS_NOT_COVERED: dict[str, str] = {
+    "pattern_block": "the length of a block is two bytes in the command frame",
+    "pattern_block_whole": "the length of a block is two bytes in the command frame",
+}
 
 
 @pytest.mark.parametrize("name", sorted(REQUESTS))
 def test_request_bytes_match_the_javascript_encoder(name: str) -> None:
-    assert REQUESTS[name]().frame.hex(" ") == VECTORS["requests"][name]
+    assert REQUESTS[name]().command == _command(VECTORS["requests"][name])
 
 
 def test_every_request_of_the_file_is_accounted_for() -> None:
