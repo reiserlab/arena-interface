@@ -113,6 +113,7 @@ The modules are listed here only to group the reference by topic.
         - PanelTailTable
         - PanelTail
         - PanelTailRecord
+        - PanelDiag
         - FirmwareRecord
         - HealthOp
         - IsrId

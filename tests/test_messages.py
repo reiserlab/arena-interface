@@ -959,6 +959,12 @@ def test_panel_fleet_requests() -> None:
     assert m.set_panel_reply_check().requires is Feature.PANEL_REPLY_CHECK
     assert m.get_panel_tail().frame == bytes([0x01, 0xD8])
     assert m.get_panel_tail().requires is Feature.PANEL_TAIL
+    assert m.get_panel_diag(7).frame == bytes([0x02, 0xD6, 0x07])
+    assert m.get_panel_diag(7).requires is Feature.PANEL_DIAG
+    assert m.get_panel_diag(7).timeout == m.PANEL_READ_TIMEOUT
+    for wrong in (0, 256):
+        with pytest.raises(ValueError):
+            m.get_panel_diag(wrong)
     # One panel: the number follows; the same feature bits.
     assert m.get_panel_reply_stats(7).frame == bytes([0x02, 0xD4, 0x07])
     assert m.get_panel_reply_stats(7).requires is Feature.PANEL_REPLY_CHECK
@@ -969,6 +975,32 @@ def test_panel_fleet_requests() -> None:
             build(0)
         with pytest.raises(ValueError):
             build(256)
+
+
+def test_decode_panel_diag() -> None:
+    record = struct.pack(
+        "<BBhhHIHHHBH", 0, 1, 412, 415, 65535, 1_000_000, 2, 1, 30, 4, 0
+    )
+    assert len(record) == 21
+    assert m.decode_panel_diag(record) == m.PanelDiag(
+        panel_status=0,
+        temperature_c=41.2,
+        temperature_last_c=41.5,
+        samples=65535,
+        messages=1_000_000,
+        queue_drops=2,
+        errors_shown=1,
+        frames_skipped=30,
+        sample_us_max=4,
+        scan_faults=0,
+    )
+    cold = struct.pack("<BBhhHIHHHBH", 0, 1, -32768, -55, 0, 0, 0, 0, 0, 0, 0)
+    fresh = m.decode_panel_diag(cold)
+    assert fresh.temperature_c is None and fresh.temperature_last_c == -5.5
+    # Another length, or a record format this library does not read.
+    for bad in (record[:-1], record + b"\x00", record[:1] + b"\x02" + record[2:]):
+        with pytest.raises(ProtocolError, match="panel diagnostics"):
+            m.decode_panel_diag(bad)
 
 
 def test_decode_panel_reply_counts() -> None:

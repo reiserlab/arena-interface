@@ -941,6 +941,25 @@ def set_panel_reply_check(
     return _cmd(Opcode.SET_PANEL_REPLY_CHECK, params, requires=requires)
 
 
+def get_panel_diag(panel: int) -> Request:
+    """Ask one panel for its diagnostics record (GET_PANEL_DIAG).
+
+    The controller asks the panel itself, so the display must be stopped.
+    Only for a panel whose firmware has the query: a panel with older
+    firmware shows its error display (PE04) when asked, and the controller's
+    feature list cannot tell.
+
+    Args:
+        panel: Panel number (the first panel is 1), within the active rows.
+    """
+    return _cmd(
+        Opcode.GET_PANEL_DIAG,
+        _u8(panel, "panel", 1),
+        timeout=PANEL_READ_TIMEOUT,
+        requires=Feature.PANEL_DIAG,
+    )
+
+
 def get_panel_tail(panel: int | None = None) -> Request:
     """Read the panels' latest temperature and status flags (GET_PANEL_TAIL).
 
@@ -3453,4 +3472,76 @@ def decode_panel_tail_record(payload: bytes) -> PanelTailRecord:
         unknown=c.u32(),
         error_events=c.u16(),
         matched=c.u32(),
+    )
+
+
+#: Format byte of the panel diagnostics record this library reads.
+PANEL_DIAG_FORMAT = 1
+
+
+@dataclass(frozen=True)
+class PanelDiag:
+    """A panel's own diagnostics record (GET_PANEL_DIAG).
+
+    Written by the panel's firmware; the controller passes it on. The
+    counters run from the panel's start and stop at their largest value.
+
+    Attributes:
+        panel_status: Status byte of the panel's answer; 0 = OK.
+        temperature_c: Temperature of the panel's processor in degrees
+            Celsius, smoothed over its last 8 or so samples; None before the
+            first sample. The sensor is uncalibrated: good to a few degrees,
+            better for comparing panels and for changes.
+        temperature_last_c: The latest sample; None before the first.
+        samples: Temperature samples taken.
+        messages: Messages the panel received.
+        queue_drops: Frames lost because the panel's display queue was full.
+        errors_shown: Times the panel showed its error display.
+        frames_skipped: Frames the display dropped to show a newer one.
+        sample_us_max: Longest time one temperature sample took, in
+            microseconds.
+        scan_faults: Times the display scan had to restart itself; 0 on a
+            sound panel.
+    """
+
+    panel_status: int
+    temperature_c: float | None
+    temperature_last_c: float | None
+    samples: int
+    messages: int
+    queue_drops: int
+    errors_shown: int
+    frames_skipped: int
+    sample_us_max: int
+    scan_faults: int
+
+
+def decode_panel_diag(payload: bytes) -> PanelDiag:
+    """Decode a GET_PANEL_DIAG reply: the panel's status and its record (21 bytes).
+
+    Raises:
+        ProtocolError: The reply has another length, or the record another
+            format than this library reads.
+    """
+    if len(payload) != 21:
+        raise ProtocolError(f"panel diagnostics: {len(payload)} bytes, expected 21")
+    status, fmt, avg, last, samples, messages, drops, errors, skipped, us, faults = (
+        struct.unpack("<BBhhHIHHHBH", payload)
+    )
+    if fmt != PANEL_DIAG_FORMAT:
+        raise ProtocolError(
+            f"panel diagnostics: record format {fmt}, this library reads "
+            f"format {PANEL_DIAG_FORMAT}"
+        )
+    return PanelDiag(
+        panel_status=status,
+        temperature_c=None if avg == -32768 else avg / 10,
+        temperature_last_c=None if last == -32768 else last / 10,
+        samples=samples,
+        messages=messages,
+        queue_drops=drops,
+        errors_shown=errors,
+        frames_skipped=skipped,
+        sample_us_max=us,
+        scan_faults=faults,
     )

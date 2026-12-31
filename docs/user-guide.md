@@ -693,6 +693,17 @@ if dev.supports(Feature.PANEL_TAIL):
     print(dev.panels.tail_record(1))    # one panel: ages, last error, message counts
 ```
 
+`dev.panels.diagnostics(n)` asks one panel for its own record: its
+temperature, and counters of messages, dropped frames, error displays and
+scan faults since the panel started. The controller asks the panel then, so
+the display must be stopped and the controller's own work on the panels done
+(`inventory().settled` true and `identity_summary().running` false). Only a
+panel with current firmware may be asked: older panel firmware shows its
+error display (PE04) on the question. A panel whose identity the controller
+could read (`dev.panels.identity(n)`) has it. A panel that gives no valid
+reply raises `CommandError`; the library has then sent the panels dark
+frames, so that the panel does not lose your next message.
+
 The controller looks for the panels by itself after a start, and reads their
 firmware fingerprints one panel at a time while nothing is displayed:
 `inv.settled` is False until both are done. That work waits while a display

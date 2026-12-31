@@ -46,7 +46,7 @@ Decisions that differ from upstream on purpose:
 
 ## Firmware commands
 
-Covered: 70 commands, which is every command of the firmware's `commands.h` except those
+Covered: 71 commands, which is every command of the firmware's `commands.h` except those
 below. "Covered" means: a function that builds the request, a decoder where the reply is a
 record, a `Device` method, a reply from the simulated controller, and tests against it. It
 does not mean tried on a controller. The 42 commands the bring-up test uses (list of
@@ -61,7 +61,6 @@ Not covered:
 | 0xA6 | SET_ANALOG_CAL | not yet done (writes calibration to EEPROM) |
 | 0xB1 | I2C_TRANSFER | not yet done |
 | 0xD3 | SET_ACTIVE_ROWS | not yet done (stored setting) |
-| 0xD6 | GET_PANEL_DIAG | not yet done |
 | 0xD9 | SET_PANEL_INFO | not yet done (writes panel labels) |
 | 0xDC, 0xDD, 0xDF | panel bank and trigger windows | not yet done (0xDC reads; 0xDD and 0xDF write panel settings) |
 | 0xD7 | PANEL_RAW | left out: bench builds only |

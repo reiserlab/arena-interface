@@ -1623,7 +1623,44 @@ def test_panel_identity_reply_check_and_tail(dev: Device, ctrl: FakeController) 
         dev.panels.reply_counts(21)
     with pytest.raises(CommandError, match="Stop display"):
         dev.panels.scan()
+    with pytest.raises(CommandError, match="Stop display") as refused:
+        dev.panels.diagnostics(3)
+    assert refused.value.status == ErrorCode.DISPLAY_ACTIVE
     dev.stop()
+    diag = dev.panels.diagnostics(3)  # asks the panel: the display is stopped
+    assert diag.temperature_c == 31.2 and diag.messages > 0
+    assert (diag.panel_status, diag.errors_shown, diag.scan_faults) == (0, 0, 0)
+    assert ctrl.received[-1] == m.get_panel_diag(3).frame  # nothing after it
+
+
+def test_panel_without_a_reply_gets_dark_frames(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """A panel that may wait to be read is sent dark frames before the error."""
+    ctrl.absent_panels = {4}
+    with pytest.raises(CommandError, match="no valid reply") as silent:
+        dev.panels.diagnostics(4)
+    assert silent.value.status == 1 and silent.value.message.endswith("00" * 24)
+    assert ctrl.received[-2:] == [m.get_panel_diag(4).frame, m.all_off().frame]
+    # Another refusal sends nothing more.
+    with pytest.raises(CommandError, match="out of range"):
+        dev.panels.diagnostics(21)
+    assert ctrl.received[-1] == m.get_panel_diag(21).frame
+
+
+def test_panel_query_without_a_reply_gets_dark_frames(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No reply from the controller: the panel may wait to be read all the same."""
+    monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 0.05)
+    ctrl.response_delay = 0.6
+    with pytest.raises(DeviceTimeout) as lost:
+        dev.panels.diagnostics(4)
+    # The dark frames were sent, and their reply came after the late one.
+    assert ctrl.received[-2:] == [m.get_panel_diag(4).frame, m.all_off().frame]
+    assert not getattr(lost.value, "__notes__", [])
+    ctrl.response_delay = 0.0
+    assert dev.panels.diagnostics(5).temperature_c == 32.4
 
 
 def test_panel_commands_are_not_sent_to_firmware_without_them() -> None:
@@ -1643,7 +1680,9 @@ def test_panel_commands_are_not_sent_to_firmware_without_them() -> None:
             dev.panels.reply_counts(1)
         with pytest.raises(UnsupportedCommand, match="PANEL_TAIL"):
             dev.panels.tail_record(1)
-        assert len(ctrl.received) == sent
+        with pytest.raises(UnsupportedCommand, match="PANEL_DIAG"):
+            dev.panels.diagnostics(1)
+        assert len(ctrl.received) == sent and ctrl.panel_queries == []
         assert ctrl.state is ArenaState.ALL_OFF
 
 

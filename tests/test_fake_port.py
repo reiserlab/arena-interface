@@ -1254,6 +1254,80 @@ def test_panel_tail(link: Transport, ctrl: FakeController) -> None:
     assert not table.check_on and table.temperature_period == 0
 
 
+def test_panel_diagnostics(link: Transport, ctrl: FakeController) -> None:
+    ctrl.absent_panels = {2}
+    ok(link, m.panel_inventory_scan())
+    diag = m.decode_panel_diag(ok(link, m.get_panel_diag(1)))
+    assert diag.panel_status == 0 and diag.temperature_c == 30.0
+    assert diag.messages == 0 and diag.scan_faults == 0
+    # A place with no panel: the reason, and the bytes that were read.
+    silent = raw(link, m.get_panel_diag(2).frame)
+    assert silent.status == 1
+    assert silent.payload == b"no valid reply:" + b"00" * 24
+    # Refused before any panel is asked: a wrong request, a panel outside the
+    # active rows, a display that runs.
+    asked = list(ctrl.panel_queries)
+    assert asked == [1, 2]
+    assert raw(link, bytes([0x01, 0xD6])).status == 1
+    assert raw(link, bytes([0x03, 0xD6, 1, 0])).status == 1
+    for number in (0, 21):
+        refused = raw(link, bytes([0x02, 0xD6, number]))
+        assert (refused.status, refused.payload) == (1, b"Panel number out of range")
+    ok(link, m.all_on())
+    busy = raw(link, m.get_panel_diag(1).frame)
+    assert busy.status == ErrorCode.DISPLAY_ACTIVE
+    time.sleep(0.03)
+    ok(link, m.all_off())
+    assert ctrl.panel_queries == asked
+    # The panel counted the frames it was sent: its own count, which no
+    # command of the controller clears.
+    counted = m.decode_panel_diag(ok(link, m.get_panel_diag(1))).messages
+    assert counted > 0
+    ok(link, m.reset_frames_sent())
+    assert m.decode_panel_diag(ok(link, m.get_panel_diag(1))).messages == counted
+    # A panel pulled since the scan does not answer, whatever the inventory
+    # still says of it; one put back answers again.
+    ctrl.absent_panels = {2, 3}
+    assert raw(link, m.get_panel_diag(3).frame).payload.startswith(b"no valid reply")
+    ctrl.absent_panels = set()
+    assert m.decode_panel_diag(ok(link, m.get_panel_diag(2))).panel_status == 0
+
+
+def test_panel_diagnostics_wait_for_a_sweep() -> None:
+    ctrl = FakeController()
+    ctrl.sweep_reads = 2
+    with Transport(FakePort(ctrl)) as link:
+        ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
+        refused = raw(link, m.get_panel_diag(1).frame)
+        assert refused.status == 1 and b"sweep in progress" in refused.payload
+        assert ctrl.panel_queries == []
+        while not m.decode_panel_inventory(ok(link, m.get_panel_inventory())).settled:
+            pass
+        assert m.decode_panel_diag(ok(link, m.get_panel_diag(1))).panel_status == 0
+
+
+def test_panel_diagnostics_wait_for_an_identity_sweep() -> None:
+    ctrl = FakeController()
+    ctrl.sweep_reads = 2
+    with Transport(FakePort(ctrl)) as link:
+        ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+        # The inventory is settled; the identity sweep still runs.
+        assert m.decode_panel_inventory(ok(link, m.get_panel_inventory())).settled
+        refused = raw(link, m.get_panel_diag(1).frame)
+        assert refused.status == 1 and b"sweep in progress" in refused.payload
+        assert ctrl.panel_queries == []
+        while m.decode_panel_identity_summary(ok(link, m.get_panel_identity())).running:
+            pass
+        assert m.decode_panel_diag(ok(link, m.get_panel_diag(1))).panel_status == 0
+
+
+def test_panel_diagnostics_need_the_feature() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.PANEL_INVENTORY)
+    with Transport(FakePort(ctrl)) as link:
+        assert raw(link, bytes([0x02, 0xD6, 1])).status == ErrorCode.UNKNOWN_CMD
+        assert ctrl.panel_queries == []
+
+
 def test_one_panel_of_the_reply_check_and_the_tail(
     link: Transport, ctrl: FakeController
 ) -> None:

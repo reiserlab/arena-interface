@@ -61,6 +61,7 @@ from .messages import (
     Health,
     MetronomeStatus,
     OperatingModeStatus,
+    PanelDiag,
     PanelIdentity,
     PanelIdentitySummary,
     PanelInventory,
@@ -2537,6 +2538,49 @@ class Panels:
         record = m.decode_panel_tail_record(reply.payload)
         self._same_panel(record.panel, panel_number, "tail record")
         return record
+
+    def diagnostics(self, panel_number: int) -> PanelDiag:
+        """Ask one panel for its own diagnostics: temperature and counters.
+
+        Unlike ``tail_record``, the controller asks the panel now, so stop
+        the display first. The controller also refuses while it works
+        through the panels after a scan: wait until ``inventory().settled``
+        is true and ``identity_summary().running`` is false.
+
+        Only for a panel whose firmware has the query. A panel with older
+        firmware shows its error display (PE04) when asked, and the
+        controller cannot tell which firmware a panel runs. A panel whose
+        identity the controller could read (``identity``) has the query.
+
+        If the panel gives no valid reply (``CommandError`` with "no valid
+        reply" and the bytes that came), it may still wait to be read, and
+        would lose the next message sent to it. This method then sends the
+        panels dark frames (the all-off command: the display is off
+        already, and the outputs stay as they are) before it raises, and
+        no other thread's command comes between. It does the same when the
+        controller's reply does not come (``DeviceTimeout``).
+
+        Args:
+            panel_number: The panel; the first panel is 1. Within the rows
+                the controller drives.
+
+        Raises:
+            UnsupportedCommand: The firmware has no ``Feature.PANEL_DIAG``.
+            CommandError: The display runs (``ErrorCode.DISPLAY_ACTIVE``),
+                the controller is working through the panels, there is no
+                such panel, or the panel gave no valid reply.
+        """
+        with self._dev._lock:
+            try:
+                reply = self._dev._send(m.get_panel_diag(panel_number))
+            except (CommandError, DeviceTimeout) as err:
+                if isinstance(err, DeviceTimeout) or "no valid reply" in err.message:
+                    try:
+                        self._dev._send(m.all_off())
+                    except DeviceError as second:
+                        err.add_note(f"The dark frames were not sent either: {second}")
+                raise
+        return m.decode_panel_diag(reply.payload)
 
     def _same_panel(self, got: int, asked: int, what: str) -> None:
         """A one-panel reply names its panel: refuse one for another panel.

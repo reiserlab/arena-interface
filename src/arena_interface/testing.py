@@ -99,6 +99,7 @@ _DEFAULT_FEATURES = (
     Feature.PANEL_INVENTORY
     | Feature.PANEL_REPLY_CHECK
     | Feature.PSRAM_RANGE
+    | Feature.PANEL_DIAG
     | Feature.PANEL_TAIL
     | Feature.DIO34_PWM
     | Feature.PANEL_IDENTITY
@@ -165,6 +166,7 @@ _GATES: dict[int, Requirement] = {
     Opcode.GET_PANEL_IDENTITY: Feature.PANEL_IDENTITY,
     Opcode.GET_PANEL_REPLY_STATS: Feature.PANEL_REPLY_CHECK,
     Opcode.SET_PANEL_REPLY_CHECK: Feature.PANEL_REPLY_CHECK,
+    Opcode.GET_PANEL_DIAG: Feature.PANEL_DIAG,
     Opcode.GET_PANEL_TAIL: Feature.PANEL_TAIL,
     Opcode.GET_PATTERN_BLOCK: Feature.PATTERN_BLOCK_READ,
 }
@@ -504,6 +506,7 @@ class FakeController:
         now = time.monotonic()
         self._boot_time = now
         self._state = ArenaState.ALL_OFF
+        self._panel_messages = 0.0  # frames the panels got since the start
         self._open: _OpenPattern | None = None
         self._pattern_id = 0
         self._cur_frame = 0
@@ -533,6 +536,9 @@ class FakeController:
         # each present panel since the counters were last cleared.
         self._reply_known = False
         self._tail_accepted = 2
+        #: Panels that were asked a question of their own (GET_PANEL_DIAG),
+        #: in order: for tests that must show a panel was left alone.
+        self.panel_queries: list[int] = []
         self._tail_period = 10  # temperature log period, 100 ms units
         self._scan_id = 0
         self._panel_status: dict[int, PanelStatus] = {}
@@ -625,6 +631,7 @@ class FakeController:
         if self._state != ArenaState.ALL_OFF:
             sent = (now - self._frames_clock) * self._refresh_hz
             self._frames_sent += sent
+            self._panel_messages += sent  # no command clears this one
             self._metronome_frames += sent
             if self._reply_check:
                 # Counted as the frames go out, for the panels as they are
@@ -2457,6 +2464,35 @@ class FakeController:
         )
         return _resp(op, 0, record)
 
+    def _panel_diag(self, p: bytes) -> bytes:
+        op = Opcode.GET_PANEL_DIAG
+        if len(p) != 1:
+            return _resp(op, 1, "Expected [02 D6 panel]")
+        number = p[0]
+        if not 1 <= number <= self.panel_count:  # the active rows only
+            return _resp(op, 1, "Panel number out of range")
+        if self._display_running():
+            return _resp(
+                op, ErrorCode.DISPLAY_ACTIVE, "Stop display before querying a panel"
+            )
+        if self._fp_reads_left is not None or self._identity_reads_left is not None:
+            return _resp(op, 1, "Panel fingerprint or identity sweep in progress")
+        self.panel_queries.append(number)
+        if number in self.absent_panels:
+            # The panel as it is now, not as the last scan found it. Nothing
+            # drives the return line: 24 bytes of zeros were read.
+            return _resp(op, 1, "no valid reply:" + "00" * 24)
+        # The panel's record, format 1: the temperature of the tail (smoothed
+        # and latest), 100 samples, the frames it was sent since the start
+        # (its own count: no command of the controller clears it), no faults.
+        self._tick()
+        temp = 300 + 6 * ((number - 1) % 6)
+        messages = min(int(self._panel_messages), 0xFFFFFFFF)
+        record = struct.pack(
+            "<BBhhHIHHHBH", 0, 1, temp, temp, 100, messages, 0, 0, 0, 3, 0
+        )
+        return _resp(op, 0, record)
+
     def _verify(self, p: bytes) -> bytes:
         return self._panel_isp(Opcode.VERIFY_PANEL, p, "verifying")
 
@@ -2515,6 +2551,7 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.GET_PANEL_IDENTITY: FakeController._panel_identity,
     Opcode.GET_PANEL_REPLY_STATS: FakeController._reply_stats,
     Opcode.SET_PANEL_REPLY_CHECK: FakeController._set_reply_check,
+    Opcode.GET_PANEL_DIAG: FakeController._panel_diag,
     Opcode.GET_PANEL_TAIL: FakeController._panel_tail,
     Opcode.GET_METRONOME: FakeController._metronome,
     Opcode.GET_POWER_INPUT: FakeController._power_input,
