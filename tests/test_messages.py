@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 import pytest
 
-from arena_interface import CommandError, ProtocolError
+from arena_interface import CommandError, ProtocolError, testing
 from arena_interface import messages as m
 from arena_interface.framing import MAX_BINARY_PARAMS, Response
 from arena_interface.protocol import (
@@ -1873,3 +1873,359 @@ def test_decode_panel_write() -> None:
     ):
         with pytest.raises(ProtocolError):
             m.decode_panel_write(bad)
+
+
+# -- what a request requires ---------------------------------------------------
+
+_SAMPLE_ARGUMENTS: dict[str, object] = {
+    "pattern_id": 1,
+    "index": 0,
+    "offset": 0,
+    "brightness_range": 3,
+    "hz": 400,
+    "name": "a.pat",
+    "mv": 0,
+    "values_mv": [0, 1000],
+    "ain1": True,
+    "ain2": False,
+    "channel": 1,
+    "point": 0,
+    "applied_mv": 0,
+    "deadband_mv": 10,
+    "high": False,
+    "port": 1,
+    "role": 0,
+    "seconds": 1,
+    "address": 0x39,
+    "rows": 2,
+    "position": 1,
+    "ma": 1000,
+    "on": True,
+    "mhz": 10,
+    "panel_number": 1,
+    "panel": 1,
+    "first": 1,
+    "last": 1,
+    "windows": (1000, 1000, 1000, 1000),
+    "rising_edge": True,
+    "panel_type": 1,
+    "serial": 1,
+    "mode": 0,
+}
+_SAMPLE_OVERRIDES: dict[str, dict[str, object]] = {
+    "trial_params": {"mode": 2},
+    "stream_frame": {"payload": b"FR\x00\x00" + bytes(8)},
+    "set_pattern_file": {"data": bytes(64)},
+    "set_firmware_file": {"data": bytes(64)},
+    "set_panel_bank_windows": {"mode": 1},
+    "get_pattern_block": {"index": 1},
+    "set_dio34_pwm": {"period_us": 1000},
+}
+
+
+def _builders() -> list[str]:
+    import inspect
+
+    return [
+        name
+        for name, fn in vars(m).items()
+        if inspect.isfunction(fn)
+        and fn.__module__ == m.__name__
+        and not name.startswith("_")
+        and inspect.signature(fn).return_annotation == "Request"
+    ]
+
+
+def _plain(name: str) -> m.Request:
+    """The request of a builder with only the arguments it must have."""
+    import inspect
+
+    values = {**_SAMPLE_ARGUMENTS, **_SAMPLE_OVERRIDES.get(name, {})}
+    arguments = {
+        p.name: values[p.name]
+        for p in inspect.signature(getattr(m, name)).parameters.values()
+        if p.default is p.empty or p.name in _SAMPLE_OVERRIDES.get(name, {})
+    }
+    request = getattr(m, name)(**arguments)
+    assert isinstance(request, m.Request)
+    return request
+
+
+def _implies(more: m.Requirement | None, less: m.Requirement) -> bool:
+    """True if a controller that meets ``more`` meets ``less`` too."""
+    if more is None or type(more) is not type(less):
+        return False
+    if isinstance(less, m.FirmwareRecord):
+        assert isinstance(more, m.FirmwareRecord)
+        return more.version >= less.version
+    return less in more  # type: ignore[operator]
+
+
+def test_there_are_builders_to_check() -> None:
+    assert len(_builders()) > 80 and "get_panel_tail" in _builders()
+
+
+#: The three commands in the table that no function here builds.
+_NO_FUNCTION = {0xD7: Feature.PANEL_RAW, 0xDA: Feature.LED_SCAN, 0xDB: Feature.LED_SCAN}
+
+
+def test_opcode_requires_is_what_the_plainest_request_requires() -> None:
+    """Exactly: no bit more (a request by hand would be refused where the
+    command is there) and no bit less (it would be sent where it is not)."""
+    plainest: dict[Opcode, set[m.Requirement | None]] = {}
+    for name in _builders():
+        request = _plain(name)
+        plainest.setdefault(request.opcode, set()).add(request.requires)
+    expected: dict[int, m.Requirement] = dict(_NO_FUNCTION)
+    for opcode, required in plainest.items():
+        if None in required:
+            continue
+        # Two functions for one opcode: the one that requires least.
+        least = [
+            r
+            for r in required
+            if all(_implies(other, r) for other in required)  # type: ignore[arg-type]
+        ]
+        assert len(least) == 1, (opcode.name, required)
+        expected[opcode] = least[0]
+    assert dict(m.OPCODE_REQUIRES) == expected
+    for opcode, requirement in expected.items():
+        assert type(m.OPCODE_REQUIRES[opcode]) is type(requirement), hex(opcode)
+
+
+def test_the_pwm_commands_require_both_bits() -> None:
+    both = Feature.DIO34_PWM | Feature.RANGE
+    assert m.OPCODE_REQUIRES[Opcode.SET_DIO34_PWM] == both
+    assert m.OPCODE_REQUIRES[Opcode.GET_DIO34_PWM] == both
+    assert m.get_dio34_pwm().requires == both
+    only_pwm = _info(
+        bytes([1, 0])
+        + bytes(6)
+        + bytes([4])
+        + int(Feature.DIO34_PWM).to_bytes(4, "little")
+    )
+    assert m.lacking(bytes([0x01, int(Opcode.GET_DIO34_PWM)]), only_pwm) == both
+
+
+def test_opcode_requires_covers_the_simulated_gates() -> None:
+    for opcode, gate in testing._GATES.items():
+        assert _implies(m.OPCODE_REQUIRES.get(opcode), gate), Opcode(opcode)
+
+
+@pytest.mark.parametrize("name", _builders())
+def test_a_built_request_begins_with_its_own_opcode(name: str) -> None:
+    request = _plain(name)
+    assert m._request_opcode(request) == request.opcode
+    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
+    assert m.lacking(request, everything, _firmware(9, 0xFF)) is None
+
+
+def _info(payload: bytes) -> m.ControllerInfo:
+    return m.decode_controller_info(payload)
+
+
+def _firmware(version: int, flags: int = 0) -> m.FirmwareVersion:
+    ctrl = testing.FakeController()
+    record = m.decode_firmware_version(ctrl.feed(m.get_firmware_version().frame)[3:])
+    return dataclasses.replace(record, version=version, flags=FirmwareFlag(flags))
+
+
+def test_meets_follows_the_kind_of_requirement() -> None:
+    old = _info(bytes([1, int(Capability.G6_MODE)]))
+    new = _info(
+        bytes([1, int(Capability.G6_MODE | Capability.HEALTH)])
+        + bytes(6)
+        + bytes([4])
+        + int(Feature.MODES | Feature.RANGE).to_bytes(4, "little")
+    )
+    assert m.meets(None, old)
+    assert not m.meets(Capability.HEALTH, old) and m.meets(Capability.HEALTH, new)
+    assert not m.meets(Feature.MODES, old) and m.meets(Feature.MODES, new)
+    assert m.meets(Feature.MODES | Feature.RANGE, new)
+    assert not m.meets(Feature.MODES | Feature.QWIIC, new)  # both bits, or not met
+    # A firmware flag and a record version need the firmware version record.
+    assert not m.meets(FirmwareFlag.TELEMETRY, new)
+    assert not m.meets(m.FirmwareRecord(2), new)
+    assert m.meets(FirmwareFlag.TELEMETRY, new, _firmware(2, FirmwareFlag.TELEMETRY))
+    assert not m.meets(FirmwareFlag.DIO34, new, _firmware(2, FirmwareFlag.TELEMETRY))
+    assert m.meets(m.FirmwareRecord(2), new, _firmware(2))
+    assert not m.meets(m.FirmwareRecord(2), new, _firmware(1))
+
+
+def test_lacking_checks_a_request_made_by_hand_by_its_opcode() -> None:
+    old = _info(bytes([1, int(Capability.G6_MODE)]))
+    new = _info(
+        bytes([1, int(Capability.G6_MODE)])
+        + bytes(6)
+        + bytes([4])
+        + int(Feature.MODES).to_bytes(4, "little")
+    )
+    by_hand = m.Request(Opcode.GET_OPERATING_MODE, bytes([0x01, 0x1E]))
+    assert by_hand.requires is None
+    assert m.lacking(by_hand, old) is Feature.MODES and m.lacking(by_hand, new) is None
+    assert m.lacking(bytes([0x01, 0x1E]), old) is Feature.MODES
+    assert m.lacking(bytes([0x01, 0x1E]), new) is None
+    # Nothing is required of these, by hand or built.
+    assert m.lacking(bytes([0x01, 0x30]), old) is None
+    assert m.lacking(m.all_on(), old) is None
+    # The request's own requirement counts where the opcode's is less.
+    assert m.lacking(m.all_on(2), old) is Feature.RANGE
+    assert m.lacking(bytes([0x02, 0xFF, 2]), old) is None  # by hand: the opcode's only
+    scan = m.panel_inventory_scan(PanelScan.IDENTITY)
+    inventory_only = _info(
+        bytes([1, 0])
+        + bytes(6)
+        + bytes([4])
+        + int(Feature.PANEL_INVENTORY).to_bytes(4, "little")
+    )
+    assert m.lacking(scan, inventory_only) == scan.requires
+    assert m.lacking(m.panel_inventory_scan(), inventory_only) is None
+    with pytest.raises(ValueError):
+        m.lacking(bytes([0x03, 0x17]), old)
+
+
+def test_lacking_knows_three_commands_that_have_no_function() -> None:
+    old = _info(bytes([1, int(Capability.G6_MODE)]))
+    scan = _info(
+        bytes([1, 0])
+        + bytes(6)
+        + bytes([4])
+        + int(Feature.LED_SCAN).to_bytes(4, "little")
+    )
+    assert m.lacking(bytes([0x01, 0xDA]), old) is Feature.LED_SCAN
+    assert m.lacking(bytes([0x02, 0xDB, 0]), old) is Feature.LED_SCAN
+    assert m.lacking(bytes([0x01, 0xDA]), scan) is None
+    assert m.lacking(bytes([0x03, 0xD7, 1, 0]), scan) is Feature.PANEL_RAW
+    by_hand = m.Request(0xDA, bytes([0x01, 0xDA]))  # type: ignore[arg-type]
+    assert m.lacking(by_hand, old) is Feature.LED_SCAN
+
+
+@pytest.mark.parametrize("opcode", [0x06, 0x71, 0xC0, 0xC7, 0xFE])
+def test_lacking_does_not_pass_an_opcode_it_does_not_know(opcode: int) -> None:
+    """None would read as "send it": an unknown command ends a display."""
+    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
+    with pytest.raises(ValueError, match="not a command this library knows"):
+        m.lacking(bytes([0x01, opcode]), everything)
+    with pytest.raises(ValueError, match="not a command this library knows"):
+        m.lacking(m.Request(opcode, bytes([0x01, opcode])), everything)  # type: ignore[arg-type]
+
+
+def test_lacking_refuses_a_request_whose_bytes_are_another_command() -> None:
+    """A strict link sends the bytes: the check must be of the same command."""
+    old = _info(bytes([1, int(Capability.G6_MODE)]))
+    wrong = m.Request(Opcode.GET_REFRESH_RATE, bytes([0x01, 0x1E]))
+    with pytest.raises(ValueError, match="its bytes are command 0x1e"):
+        m.lacking(wrong, old)
+
+
+_REFRESH = int(Opcode.GET_REFRESH_RATE)
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        m.Request(Opcode.GET_REFRESH_RATE, b""),
+        m.Request(Opcode.GET_REFRESH_RATE, bytes([0x01])),  # cut
+        # A length of 0: the controller reads the all-on that follows.
+        m.Request(Opcode.ALL_OFF, bytes([0x00, 0x01, 0xFF])),
+        # Two commands: a read, then an all-on.
+        m.Request(Opcode.GET_REFRESH_RATE, bytes([0x01, _REFRESH, 0x01, 0xFF])),
+        m.Request(Opcode.GET_REFRESH_RATE, bytes([0x02, _REFRESH])),  # too short
+        m.Request(Opcode.STREAM_FRAME, bytes([0x32, 4, 0, 1, 2, 3])),
+        # Opcode first: a rename whose name is shorter or longer than it says.
+        m.Request(Opcode.SET_PATTERN_FILENAME, bytes([0x83, 1, 0, 3, 97, 98])),
+        m.Request(Opcode.SET_PATTERN_FILENAME, bytes([0x83, 1, 0, 1, 97, 1, 0xFF])),
+        m.Request(Opcode.SET_PATTERN_FILENAME, bytes([0x83, 1, 0, 0])),
+        # An upload header that is not followed by the data it names.
+        m.Request(
+            Opcode.SET_PATTERN_FILE,
+            bytes([0x85, 1, 0, 9, 0, 0, 0, 0, 0, 0, 0]),
+            exchange=m.Exchange.BULK_WRITE,
+            data=bytes(8),
+        ),
+        m.Request(
+            Opcode.SET_PATTERN_FILE,
+            bytes([0x85, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0]),
+            data=bytes(8),  # carried as a command: the data would not be sent
+        ),
+        m.Request(Opcode.SET_FIRMWARE_FILE, bytes([0xE0, 8, 0, 0, 0])),
+        # The request of a download carried as a command, and the other way.
+        m.Request(Opcode.GET_SD_ARCHIVE, bytes([0x01, 0x8A])),
+        m.Request(
+            Opcode.GET_REFRESH_RATE,
+            bytes([0x01, _REFRESH]),
+            exchange=m.Exchange.BULK_READ,
+        ),
+        m.Request(Opcode.ALL_OFF, bytes([0xFF, 0x01, 0xFF])),  # 0xFF first
+        # Behind a length byte the controller does not know these three.
+        m.Request(Opcode.STREAM_FRAME, bytes([0x01, 0x32])),
+        m.Request(Opcode.SET_PATTERN_FILE, bytes([0x01, 0x85])),
+        m.Request(Opcode.SET_FIRMWARE_FILE, bytes([0x01, 0xE0])),
+        # A name of 64 characters: the controller drops the rename unanswered.
+        m.Request(Opcode.SET_PATTERN_FILENAME, bytes([0x83, 1, 0, 64]) + b"a" * 64),
+        # An upload of nothing.
+        m.Request(
+            Opcode.SET_FIRMWARE_FILE,
+            bytes([0xE0]) + bytes(8),
+            exchange=m.Exchange.BULK_WRITE,
+        ),
+    ],
+)
+def test_lacking_refuses_bytes_that_are_not_one_whole_request(
+    request_: m.Request,
+) -> None:
+    """A program with its own link has no other check of a request by hand."""
+    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
+    with pytest.raises(ValueError):
+        m.lacking(request_, everything, _firmware(9, 0xFF))
+
+
+@pytest.mark.parametrize("opcode", [0x32, 0x85, 0xE0])
+def test_bytes_with_a_length_byte_cannot_carry_these_three(opcode: int) -> None:
+    """The controller answers "unknown command" and shows the error glyph."""
+    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
+    with pytest.raises(ValueError, match="has its own framing"):
+        m.raw_request_opcode(bytes([0x01, opcode]))
+    with pytest.raises(ValueError, match="has its own framing"):
+        m.lacking(bytes([0x01, opcode]), everything)
+
+
+def test_lacking_takes_a_rename_in_both_framings() -> None:
+    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
+    longest = m.set_pattern_filename(1, "a" * 59 + ".pat")  # 63 characters
+    assert longest.frame[3] == 63 and m.lacking(longest, everything) is None
+    behind_a_length = bytes([0x06, 0x83, 1, 0, 2, 97, 98])
+    assert m.lacking(behind_a_length, everything) is None
+    by_hand = m.Request(Opcode.SET_PATTERN_FILENAME, behind_a_length)
+    assert m.lacking(by_hand, everything) is None
+
+
+def test_lacking_takes_a_download_as_a_request_only() -> None:
+    """Bytes are what a link with one reply per request carries."""
+    everything = _info(bytes([1, 0xFF]) + bytes(6) + bytes([4, 0xFF, 0xFF, 0xFF, 0xFF]))
+    for request in (m.get_sd_archive(), m.get_pattern_file(1)):
+        assert m.lacking(request, everything) is None
+        with pytest.raises(ValueError, match="file download"):
+            m.lacking(request.frame, everything)
+    rename = m.set_pattern_filename(1, "a.pat")
+    assert m.lacking(rename, everything) is None
+    with pytest.raises(ValueError, match="not a length"):
+        m.lacking(rename.frame, everything)
+
+
+def test_lacking_names_both_kinds_a_short_span_calibration_needs() -> None:
+    """The opcode needs the calibration capability, this form a feature too."""
+    commit = m.commit_analog_cal(1, method=AnalogCalMethod.AO_METER)
+    assert commit.requires is Feature.AI_CAL_SHORT_SPAN
+    short = int(Feature.AI_CAL_SHORT_SPAN).to_bytes(4, "little")
+
+    def info(capabilities: Capability, features: bytes) -> m.ControllerInfo:
+        return _info(bytes([1, int(capabilities)]) + bytes(6) + bytes([4]) + features)
+
+    assert m.lacking(commit, info(Capability.G6_MODE, short)) is Capability.AI_CAL
+    assert (
+        m.lacking(commit, info(Capability.AI_CAL, bytes(4)))
+        is Feature.AI_CAL_SHORT_SPAN
+    )
+    assert m.lacking(commit, info(Capability.AI_CAL, short)) is None
+    assert m.lacking(m.commit_analog_cal(1), info(Capability.AI_CAL, bytes(4))) is None

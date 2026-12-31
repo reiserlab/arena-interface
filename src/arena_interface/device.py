@@ -956,14 +956,7 @@ class Device:
             ...     dev.supports(Feature.PANEL_RAW)
             False
         """
-        if isinstance(requirement, FirmwareRecord):
-            firmware = self.firmware  # read once: a reconnect may replace it
-            return firmware is not None and firmware.version >= requirement.version
-        if isinstance(requirement, Capability):
-            return requirement in self.capabilities
-        if isinstance(requirement, Feature):
-            return requirement in self.features
-        return requirement in self.firmware_flags
+        return m.meets(requirement, self.info, self.firmware)
 
     # -- display ----------------------------------------------------------
 

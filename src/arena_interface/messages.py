@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import datetime
 import struct
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
+from types import MappingProxyType
 from typing import TypeVar
 
 from .errors import CommandError, ProtocolError
@@ -151,6 +152,242 @@ class Request:
     requires: Requirement | None = None
 
 
+#: What the PWM commands need. Both bits: firmware older than the brightness
+#: range had the two opcodes the other way round (0x92 was the read) under the
+#: same PWM bit, and did not turn the outputs off at Stop.
+_PWM = Feature.DIO34_PWM | Feature.RANGE
+
+OPCODE_REQUIRES: Mapping[int, Requirement] = MappingProxyType(
+    {
+        Opcode.STREAM_FRAME: Feature.RANGE,
+        Opcode.DISPLAY_PSRAM_INDEX: Feature.PSRAM_RANGE | Feature.RANGE,
+        Opcode.SET_OPERATING_MODE: Feature.MODES,
+        Opcode.GET_OPERATING_MODE: Feature.MODES,
+        Opcode.GET_PATTERN_BLOCK: Feature.PATTERN_BLOCK_READ,
+        Opcode.SET_PATTERN_FILE: Feature.RANGE,
+        Opcode.SET_AO_MODE: Capability.IO_EXT,
+        Opcode.GET_ANALOG_IN: Capability.IO_EXT,
+        Opcode.GET_ANALOG_IN_RAW: Capability.AI_CAL,
+        Opcode.GET_ANALOG_SAMPLES: Feature.MODES,
+        Opcode.SET_ANALOG_IN_CONFIG: Feature.AI_SAMPLER,
+        Opcode.GET_ANALOG_IN_CONFIG: Feature.AI_SAMPLER,
+        Opcode.GET_ANALOG_CAL: Capability.AI_CAL,
+        Opcode.SET_ANALOG_CAL: Capability.AI_CAL,
+        Opcode.SET_DIO_ROLE: Capability.IO_EXT,
+        Opcode.GET_DIO_ROLE: Capability.IO_EXT,
+        Opcode.SET_DIO34: FirmwareFlag.DIO34,
+        Opcode.GET_DIO34: FirmwareFlag.DIO34,
+        Opcode.SET_DIO34_PWM: _PWM,
+        Opcode.GET_DIO34_PWM: _PWM,
+        Opcode.GET_I2C_SCAN: Feature.QWIIC,
+        Opcode.I2C_TRANSFER: Feature.QWIIC,
+        Opcode.GET_FIRMWARE_VERSION: Capability.HEALTH,
+        Opcode.GET_HEALTH: Capability.HEALTH,
+        Opcode.GET_ACTIVE_ROWS: FirmwareRecord(2),
+        Opcode.SET_ACTIVE_ROWS: FirmwareRecord(2),
+        Opcode.GET_METRONOME: Feature.MODES,
+        Opcode.SET_METRONOME: Feature.MODES,
+        Opcode.GET_POWER_INPUT: Feature.POWER_INPUT,
+        Opcode.SET_POWER_INPUT: Feature.POWER_INPUT,
+        Opcode.GET_CRASHREPORT: FirmwareFlag.CRASH_REPORT,
+        Opcode.SET_TELEMETRY: FirmwareFlag.TELEMETRY,
+        Opcode.GET_TELEMETRY_BLOCK: FirmwareFlag.TELEMETRY,
+        Opcode.GET_SD_INFO: FirmwareFlag.SD_FAST_PATH,
+        Opcode.SET_SD_DIAG: FirmwareFlag.SD_DIAG,
+        Opcode.PANEL_INVENTORY_SCAN: Feature.PANEL_INVENTORY,
+        Opcode.GET_PANEL_INVENTORY: Feature.PANEL_INVENTORY,
+        Opcode.GET_PANEL_IDENTITY: Feature.PANEL_IDENTITY,
+        Opcode.GET_PANEL_REPLY_STATS: Feature.PANEL_REPLY_CHECK,
+        Opcode.SET_PANEL_REPLY_CHECK: Feature.PANEL_REPLY_CHECK,
+        Opcode.GET_PANEL_DIAG: Feature.PANEL_DIAG,
+        Opcode.GET_PANEL_BANK_WINDOWS: Feature.PANEL_WINDOWS,
+        Opcode.SET_PANEL_BANK_WINDOWS: Feature.PANEL_WINDOWS,
+        Opcode.SET_PANEL_TRIG_WINDOWS: Feature.PANEL_IDENTITY,
+        Opcode.SET_PANEL_INFO: Feature.PANEL_IDENTITY,
+        Opcode.GET_PANEL_TAIL: Feature.PANEL_TAIL,
+        # No function here builds these three; their feature bits are known.
+        0xD7: Feature.PANEL_RAW,
+        0xDA: Feature.LED_SCAN,
+        0xDB: Feature.LED_SCAN,
+    }
+)
+"""What a controller must report before a command is sent to it, by opcode.
+
+The least that any form of the command requires, as the functions of this
+module build it; an ``Opcode`` that is not here
+requires nothing. A form with more arguments can require more (``all_on()``
+and a trial without a range nothing, with a range the range feature; a panel
+scan with an identity sweep the identity feature too), and a requirement
+names one kind of thing, so a request built here carries in ``requires``
+what its form needs and that can be of another kind than its opcode's (a
+calibration commit with a short span: the feature for the span, while the
+opcode needs the calibration capability). Use
+[`lacking`][arena_interface.messages.lacking], which looks at both, and not
+this table or ``requires`` alone.
+
+The keys are opcodes as numbers: three commands that this library has no
+function for (0xD7, 0xDA, 0xDB) are here by number.
+"""
+
+
+def _request_opcode(request: Request) -> int:
+    """The opcode a controller reads from a request's bytes.
+
+    The bytes must be one whole request of the kind ``exchange`` says: a
+    command or a stream frame, the request of a download, or one of the
+    three whose opcode comes first (a rename, the header of an upload).
+
+    Raises:
+        ValueError: If they are not.
+    """
+    frame, exchange = request.frame, request.exchange
+    first = frame[0] if frame else None
+    if first == Opcode.SET_PATTERN_FILENAME:
+        whole = (
+            len(frame) >= 5
+            and 1 <= frame[3] <= MAX_PATTERN_NAME
+            and len(frame) == 4 + frame[3]
+            and exchange is Exchange.COMMAND
+        )
+    elif first in (Opcode.SET_PATTERN_FILE, Opcode.SET_FIRMWARE_FILE):
+        sizes = 11 if first == Opcode.SET_PATTERN_FILE else 9
+        whole = (
+            len(frame) == sizes
+            and exchange is Exchange.BULK_WRITE
+            # The controller reads the low four bytes of the size.
+            and 0 < len(request.data) < 2**32
+            and int.from_bytes(frame[-8:], "little") == len(request.data)
+        )
+    else:
+        opcode = _whole_frame_opcode(frame)
+        download = opcode in (Opcode.GET_PATTERN_FILE, Opcode.GET_SD_ARCHIVE)
+        if exchange is not (Exchange.BULK_READ if download else Exchange.COMMAND):
+            raise ValueError(
+                f"command 0x{opcode:02x} is not carried as a {exchange.value}"
+            )
+        return opcode
+    if not whole:
+        raise ValueError(
+            f"the bytes begin 0x{first:02x} (opcode first) and are not one "
+            "whole rename or upload header with its data"
+        )
+    assert first is not None
+    return first
+
+
+_OPCODES = frozenset(int(opcode) for opcode in Opcode)
+
+
+def meets(
+    requirement: Requirement | None,
+    info: ControllerInfo,
+    firmware: FirmwareVersion | None = None,
+) -> bool:
+    """True if a controller has what a requirement names.
+
+    The rule ``Device.supports`` uses, for a program that keeps the replies
+    itself.
+
+    Args:
+        requirement: A capability, a feature, a firmware flag, a version of
+            the firmware version record, or None (nothing is required).
+        info: The decoded GET_CONTROLLER_INFO reply.
+        firmware: The decoded GET_FIRMWARE_VERSION reply, or None when the
+            controller cannot report one (no health capability): a firmware
+            flag and a record version are then not met.
+    """
+    if requirement is None:
+        return True
+    if isinstance(requirement, FirmwareRecord):
+        return firmware is not None and firmware.version >= requirement.version
+    if isinstance(requirement, Capability):
+        return requirement in info.capabilities
+    if isinstance(requirement, Feature):
+        return requirement in info.features
+    return firmware is not None and requirement in firmware.flags
+
+
+def lacking(
+    request: Request | bytes,
+    info: ControllerInfo,
+    firmware: FirmwareVersion | None = None,
+) -> Requirement | None:
+    """What a controller lacks for a request, or None when it has all of it.
+
+    A controller that gets a command its build lacks shows the error glyph
+    and ends a display, so check before sending. Both the request's own
+    ``requires`` and [`OPCODE_REQUIRES`][arena_interface.messages.OPCODE_REQUIRES]
+    for its opcode are looked at.
+
+    What None does and does not say:
+
+    * A request made by hand, or given as bytes, is checked by its opcode
+      alone: that the build has the command, not that it knows this form of
+      it. ``bytes([2, 0xFF, 6])`` (all-on with a range) passes on a build
+      without the range feature, where ``all_on(6)`` does not. Build the
+      request with the functions of this module to have its form checked.
+    * It is about the replies given. A controller that reconnected can be
+      another build: read its records again.
+    * Some writes need more than a feature bit. A calibration write
+      (SET_ANALOG_CAL, 0xA6) is safe only when the calibration record
+      (GET_ANALOG_CAL, 0xA7: ``get_analog_cal``, ``decode_analog_cal``) has
+      the layout this library knows: older builds read the same actions
+      differently and can store at once. ``Device`` reads the record first;
+      a program with its own link must too.
+    * None for bytes, or for a request made by hand, is no leave to send
+      whatever the bytes hold: only the opcode was looked at.
+    * The size of a stream frame is not held against the controller's
+      receive buffer (``Device`` and a strict link do that).
+
+    Args:
+        request: A request, or the bytes of one whole request with one
+            reply, as ``raw_request_opcode`` takes them (a command or a
+            stream frame). A download, an upload and a rename with the
+            opcode first are given as a ``Request``.
+        info: The decoded GET_CONTROLLER_INFO reply.
+        firmware: The decoded GET_FIRMWARE_VERSION reply, if there is one.
+
+    Returns:
+        The first requirement that is not met (the opcode's, then the
+        request's own), or None.
+
+    Raises:
+        ValueError: If the bytes (given, or of the request) are not one
+            whole request, if they are another command than the request's
+            ``opcode`` says, or if the opcode is one this library does not
+            know (it cannot say what the command requires: do not send it
+            unchecked).
+
+    Example:
+        >>> info = decode_controller_info(bytes([1, 0xE3]))  # no feature list
+        >>> lacking(get_refresh_rate(), info) is None
+        True
+        >>> lacking(bytes([0x01, 0x1E]), info).name
+        'MODES'
+    """
+    if isinstance(request, Request):
+        opcode: int = request.opcode
+        own = request.requires
+        sent = _request_opcode(request)
+        if sent != opcode:
+            raise ValueError(
+                f"the request says opcode 0x{opcode:02x}, its bytes are "
+                f"command 0x{sent:02x}"
+            )
+    else:
+        opcode, own = raw_request_opcode(bytes(request)), None
+    by_opcode = OPCODE_REQUIRES.get(opcode)
+    if by_opcode is None and opcode not in _OPCODES:
+        raise ValueError(
+            f"0x{opcode:02x} is not a command this library knows: it cannot "
+            "say what a controller needs for it"
+        )
+    for requirement in (by_opcode, own):
+        if not meets(requirement, info, firmware):
+            return requirement
+    return None
+
+
 # -- validation helpers ------------------------------------------------------
 
 
@@ -165,6 +402,17 @@ def raw_request_opcode(frame: bytes) -> int:
     Raises:
         ValueError: If the bytes are not one whole request with one reply.
     """
+    opcode = _whole_frame_opcode(frame)
+    if opcode in (Opcode.GET_PATTERN_FILE, Opcode.GET_SD_ARCHIVE):
+        raise ValueError(
+            f"0x{opcode:02x} is answered with raw bytes after the reply (a "
+            "file download)"
+        )
+    return opcode
+
+
+def _whole_frame_opcode(frame: bytes) -> int:
+    """The opcode of bytes that are one command or one stream frame."""
     if len(frame) < 2:
         raise ValueError("a request has at least two bytes: [length, opcode]")
     first = frame[0]
@@ -187,12 +435,19 @@ def raw_request_opcode(frame: bytes) -> int:
             "controller would take the next command as the missing part"
         )
     opcode = frame[1]
-    if opcode in (Opcode.GET_PATTERN_FILE, Opcode.GET_SD_ARCHIVE):
+    if opcode in _OWN_FRAMING:
         raise ValueError(
-            f"0x{opcode:02x} is answered with raw bytes after the reply (a "
-            "file download)"
+            f"0x{opcode:02x} has its own framing and is no command with a "
+            'length byte: the controller would answer "unknown command"'
         )
     return opcode
+
+
+#: Opcodes that the controller does not know behind a length byte: a stream
+#: frame begins with its opcode, and so do the headers of the two uploads.
+_OWN_FRAMING = frozenset(
+    {STREAM_FRAME_OPCODE, int(Opcode.SET_PATTERN_FILE), int(Opcode.SET_FIRMWARE_FILE)}
+)
 
 
 def _int(value: int, name: str, lo: int, hi: int) -> int:
@@ -834,12 +1089,6 @@ def set_dio34(
 def get_dio34() -> Request:
     """Read the direction and levels of Digital IO 3 and 4 (GET_DIO34)."""
     return _cmd(Opcode.GET_DIO34, requires=FirmwareFlag.DIO34)
-
-
-#: What the PWM commands need. Both bits: firmware older than the brightness
-#: range had the two opcodes the other way round (0x92 was the read) under the
-#: same PWM bit, and did not turn the outputs off at Stop.
-_PWM = Feature.DIO34_PWM | Feature.RANGE
 
 
 def _pwm_duty(channel: int, duty: int) -> bytes:

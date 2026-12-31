@@ -1,7 +1,9 @@
 # API reference
 
-Everything below, except the [transport](#transport) and the
-[strict link](#strict-link), is importable from the package itself, e.g.
+Everything below, except the [transport](#transport), the
+[strict link](#strict-link) and the
+[check of what a request requires](#what-a-request-requires), is importable
+from the package itself, e.g.
 `from arena_interface import Device, Pattern, TrialMode`.
 The modules are listed here only to group the reference by topic.
 
@@ -125,6 +127,21 @@ The modules are listed here only to group the reference by topic.
         - CrashReport
         - SdInfo
         - FirmwareImageInfo
+
+## What a request requires
+
+For a program that sends requests through its own link (a `Device` checks
+by itself): whether a controller has what a request needs, from the replies
+the program read. These three are in `arena_interface.messages`, with the
+functions that build requests, and not in the package itself.
+
+::: arena_interface.messages
+    options:
+      show_root_heading: false
+      members:
+        - lacking
+        - meets
+        - OPCODE_REQUIRES
 
 ## Enumerations and flags
 
