@@ -988,6 +988,43 @@ def test_format_and_panel_commands_refuse_extra_arguments(
     assert ctrl.pattern_names == names and ctrl.firmware_image == image
 
 
+def test_long_operations_turn_every_output_off_first(
+    link: Transport, ctrl: FakeController
+) -> None:
+    """A format, a panel scan, panel programming and verifying (firmware b51c72e).
+
+    A Stop sent while one of them runs is carried out only after it.
+    """
+    image = bytes(range(256)) * 10 + b"G6PANEL\0" + b"v9".ljust(16, b"\0") + bytes(8)
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, image, chunk=1000))
+    ok(link, m.set_dio_role(1, DioRole.OUT_PROGRAMMABLE))
+    commands = (
+        m.panel_inventory_scan(),
+        m.verify_panel(3),
+        m.program_panel(3),
+        m.purge_memory(),
+    )
+    for request in commands:
+        ok(link, m.set_ao_voltage(2000))
+        ok(link, m.set_digital_out(1, True))
+        # Refused for its arguments: the outputs are left alone.
+        assert not raw(link, bytes([request.opcode, 0, 0, 0])).ok
+        assert ctrl._ao_mv == 2000 and ctrl._dio_out[0]
+        # Analog Out does not answer: the operation does not begin.
+        ctrl.analog_out_fault = True
+        refused = send(link, request)
+        assert (refused.status, refused.text) == (
+            1,
+            "Not started: Analog Out did not answer (I2C)",
+        )
+        assert ctrl.firmware_image == image and ctrl._ao_mv == 2000
+        ctrl.analog_out_fault = False
+        ok(link, m.set_digital_out(1, True))
+        ok(link, request)
+        assert ctrl._ao_mv == 0 and not ctrl._dio_out[0]
+    assert ctrl.firmware_image is None  # the format ran
+
+
 def test_the_longest_table_and_the_longest_i2c_write() -> None:
     """What a command of 255 bytes holds: 124 points, 251 bytes written."""
     ctrl = FakeController(features=FakeController().features | Feature.QWIIC)

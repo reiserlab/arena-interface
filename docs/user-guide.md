@@ -521,6 +521,14 @@ io.read_digital()
 Port 2 starts as the external-trigger input for the triggered and gated
 panel modes; the controller refuses to drive it until its role is changed.
 
+Four commands turn every output off before they begin, as `stop()` does:
+a panel scan (`panels.scan`), a format of the card (`patterns.format_card`),
+and programming or verifying a panel (`panel_firmware.program`, `.verify`).
+A program that sets Analog Out or a digital output and then runs one of them
+must set the output again afterwards. If Analog Out does not answer, the
+command does not begin (status 1). This is firmware with wire format 2
+(`b51c72e` and later).
+
 `read_analog_in()` says whether each reading is calibrated (a calibration is
 stored in the controller) and whether an input is at an end of its range.
 `io.analog_calibration()` reads the stored calibration and

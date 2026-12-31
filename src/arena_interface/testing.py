@@ -1258,20 +1258,35 @@ class FakeController:
         self._set_state(ArenaState.ALL_ON)
         return _resp(Opcode.ALL_ON, 0, "All-On Received")
 
+    def _outputs_off(self) -> bool:
+        """Every output off, as Stop does it. False: Analog Out did not answer."""
+        if not self._range_rules:
+            return True
+        self._ao_lut = []
+        for i, role in enumerate(self._dio_role):
+            if role == DioRole.OUT_PROGRAMMABLE:
+                self._dio_out[i] = False
+        self._pwm_off()  # Digital IO 3 and 4 low; they stay outputs
+        if self.analog_out_fault:
+            return False  # the converter keeps its level
+        self._ao_mv = 0
+        return True
+
+    def _outputs_off_before(self, op: int) -> _Reply | None:
+        """Before a long operation an operator starts (0x8F, 0xC8, 0xC9, 0xD0).
+
+        A Stop sent meanwhile runs only after it, and must find nothing left
+        on. Call after the last check of the request. Returns the refusal
+        when Analog Out did not answer: the operation does not begin.
+        """
+        if self._outputs_off():
+            return None
+        return _resp(op, 1, "Not started: Analog Out did not answer (I2C)")
+
     def _stop(self, p: bytes) -> _Reply:
         # Stop: dark, and (firmware with the brightness range) every output
         # off. ALL_OFF and the end of a timed trial blank the display only.
-        outputs_ok = True
-        if self._range_rules:
-            self._ao_lut = []
-            if self.analog_out_fault:
-                outputs_ok = False  # the converter keeps its level
-            else:
-                self._ao_mv = 0
-            for i, role in enumerate(self._dio_role):
-                if role == DioRole.OUT_PROGRAMMABLE:
-                    self._dio_out[i] = False
-            self._pwm_off()  # Digital IO 3 and 4 low; they stay outputs
+        outputs_ok = self._outputs_off()
         self._enter_all_off()
         if not outputs_ok:
             return _resp(
@@ -1721,6 +1736,8 @@ class FakeController:
             return _resp(op, 1, "Expected [01 8F]")
         if self._display_running():
             return _resp(op, ErrorCode.DISPLAY_ACTIVE, "Stop display first")
+        if (refused := self._outputs_off_before(op)) is not None:
+            return refused
         if not self.sd_card:
             return _resp(op, ErrorCode.SD_NOT_PRESENT, "Purge-memory failed")
         self.files.clear()
@@ -2797,6 +2814,8 @@ class FakeController:
             return _resp(op, 1, "panel numbers are 1-based (1..N)")
         if number > self.panel_count:
             return _resp(op, 1, f"panel {number}: no such panel (simulated)")
+        if (refused := self._outputs_off_before(op)) is not None:
+            return refused
         if self.firmware_image is None:
             return _resp(op, 1, "no /firmware/panel.bin (simulated)")
         return _resp(op, 0, f"panel {number}: {verb} OK (simulated)")
@@ -2937,6 +2956,8 @@ class FakeController:
             return _resp(
                 op, ErrorCode.DISPLAY_ACTIVE, "Stop display before rescanning panels"
             )
+        if (refused := self._outputs_off_before(op)) is not None:
+            return refused
         self._scan_presence()
         if p[0] == PanelScan.FINGERPRINT:
             self._start_fingerprints()

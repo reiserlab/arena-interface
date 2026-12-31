@@ -23,12 +23,24 @@ The branch's first state (`08b8880`) spoke version 1a, the form of the morning o
 2026-12-31 without the two-byte forms and with three timing rules. No controller ran
 it. Version 2 replaced it the same day.
 
-**Not run on a controller.** Everything below was shown on the library's simulated
-controller. It was written from the spec's text and then compared, by reading, with the
-firmware's version 2 (branch `claude/fw-command-frame`, `a67f2ce` and `84402ff`): the
-reader's counters, the order of the checks on a command, status 15 and its text, the
-commit that may be sent again, the chunk that the card does not take. What the
-simulated controller still does differently is listed under "Limits and open points".
+**Run on a controller once** (2026-12-31 14:10, bench arena 10-10 v2, firmware
+`5f83de0` of `claude/fw-command-frame`, library at `79599b3`, range 3): the hardware
+tests, 18 passed and 3 skipped (two need the cable from Analog Out to Analog In 1, one
+needs a reset); a second open of the port while the library holds it, refused by the
+system for a raw open too (`TIOCEXCL` on macOS); `stop()` in another thread during an
+upload of a new pattern of 150 frames, which ended 0.03 s after the call and left the
+card as it was. The controller's link counters afterwards: 7648 commands, no bad
+frame, no unfinished frame, no reply dropped. The same tests pass on the firmware's
+own simulator (`arena-sim-c4102ae`). Not on a controller yet: a panel firmware
+upload, the read of the whole card, a repeated commit, status 15, a reset, the
+outputs that a format or a scan turns off.
+
+Everything else below was shown on the library's simulated controller. It was written
+from the spec's text and then compared, by reading, with the firmware's version 2
+(branch `claude/fw-command-frame`, `a67f2ce` and `84402ff`): the reader's counters,
+the order of the checks on a command, status 15 and its text, the commit that may be
+sent again, the chunk that the card does not take. What the simulated controller
+still does differently is listed under "Limits and open points".
 
 What a caller notices:
 
@@ -122,11 +134,11 @@ Limits and open points of the branch:
   programs that upload through one controller could take each other's answer. The
   library opens the port for itself alone (`Transport.open`: pyserial's lock and
   `TIOCEXCL` on macOS and Linux), so a second program is refused; two `Device` objects
-  on one `Transport` in one program are not kept apart. Tested on a pseudo terminal,
-  where only pyserial's lock acts (it keeps out a second program that uses this
-  library or pyserial with the lock). That `TIOCEXCL` keeps out a browser or a
-  terminal program is how the system documents it; it has not been tried on a
-  controller's port yet.
+  on one `Transport` in one program are not kept apart. The unit test uses a pseudo
+  terminal, where only pyserial's lock acts. On the bench controller's port (macOS,
+  2026-12-31) a raw open by another program was refused as well ("Resource busy").
+  Not tried: a browser page (Web Serial) while the library holds the port, Linux,
+  Windows.
 - A command that gets status 15 outside this library's own upload ends that upload: the
   library sends a cancel and the command once more. It cannot tell whose upload it was;
   an upload sent by hand with `send_raw` is ended in the same way.
@@ -139,6 +151,11 @@ Limits and open points of the branch:
   `a67f2ce` to `7652309`, which no board runs): an Analog Out table of 124 points, an
   I2C write of 251 bytes. This library still sends at most 21 entries in one SET_AO_LUT
   and writes at most 45 bytes in one I2C_TRANSFER, the limits of the earlier form.
+- A format of the card, a panel scan and programming or verifying a panel turn every
+  output off before they begin (firmware `b51c72e`: a Stop sent meanwhile runs only
+  after them), and do not begin when Analog Out does not answer. The simulated
+  controller does the same; the user guide says that an output set before must be set
+  again. Not seen on a controller.
 - `tests/data/wire_vectors.json` (shared with the JavaScript tools) is still in the
   earlier form; the test compares what the envelope carries. Capture it again when the
   JavaScript tools speak the frame.

@@ -2407,7 +2407,10 @@ class PatternLibrary:
             self.refresh()
 
     def format_card(self) -> None:
-        """Erase the whole SD card: patterns, panel firmware and manifests."""
+        """Erase the whole SD card: patterns, panel firmware and manifests.
+
+        The controller turns every output off first, as ``stop()`` does.
+        """
         with self._dev._lock:
             self._dev._frame_count = None  # as upload
             self._dev._send(m.purge_memory())
@@ -3356,11 +3359,17 @@ class PanelFirmware:
         return m.decode_firmware_info(m.check(reply).payload)
 
     def program(self, panel_number: int) -> str:
-        """Flash one panel from the stored image and return the controller's report."""
+        """Flash one panel from the stored image and return the controller's report.
+
+        The controller turns every output off first, as ``stop()`` does.
+        """
         return self._dev._send(m.program_panel(panel_number)).text
 
     def verify(self, panel_number: int) -> PanelCheck:
-        """Check whether a panel runs the stored image."""
+        """Check whether a panel runs the stored image.
+
+        The controller turns every output off first, as ``stop()`` does.
+        """
         reply = self._dev._send(m.verify_panel(panel_number), check=False)
         if reply.status not in (0, 1):
             m.check(reply)
@@ -3409,7 +3418,8 @@ class Panels:
     def scan(self, action: PanelScan = PanelScan.PRESENCE) -> PanelInventory:
         """Look for the panels again and return the new inventory.
 
-        Stop the display first. With ``PanelScan.FINGERPRINT`` or
+        Stop the display first; the controller turns every output off
+        before the scan, as ``stop()`` does. With ``PanelScan.FINGERPRINT`` or
         ``PanelScan.IDENTITY`` the controller then works through the panels
         in the background: read ``inventory()`` until it is ``settled``, or
         ``identity_summary()`` until it is ``completed`` with a new
