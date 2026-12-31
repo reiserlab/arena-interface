@@ -525,6 +525,43 @@ if more.first > run.following:
     ...                                        # samples between are lost
 ```
 
+With `Feature.AI_SAMPLER` the controller can also write the inputs to its
+telemetry log, as the mean of each interval:
+
+```python
+dev.telemetry.drain()                                  # what is in the log is not of this run
+config = dev.io.set_analog_in_config(True, False, log_hz=100)   # Analog In 1, 100 a second
+assert config.recording                                # telemetry events are on
+try:
+    for event in dev.telemetry.events(duration=10):
+        sample = getattr(event.record, "analog_sample", None)
+        if sample is not None:                         # a StateKind.AIN_SAMPLE record
+            print(event.record.t_us, sample.channel, sample.millivolts, sample.clipped)
+finally:
+    config = dev.io.set_analog_in_config(False, False)  # stop the logging
+rest = dev.telemetry.drain()                           # the last samples of the run
+print(config.log_lost, dev.telemetry.lost)             # both 0: no sample is missing
+```
+
+The samples come with the other telemetry records (see below), each with
+the controller's time of the start of its interval. The log may hold
+samples of an earlier run, also one of another program: empty it before you
+start. Two inputs at 500 a second fill the telemetry log in a few seconds,
+so read the log all the time while you record. Samples can be lost in two
+places, counted apart: `log_lost` of the configuration counts samples the
+controller could not write to its log in time, and `telemetry.lost` counts
+records the log dropped because it was full before they were read.
+
+The controller does not store this configuration, and it goes on logging
+after your program has ended, until it restarts: send the configuration
+after each connection and switch the logging off when you are done. Each
+call with an active input starts a new run, also one that changes nothing:
+samples the controller has not written yet are dropped and the counters
+start at 0. To leave a running log alone, read `analog_in_config()` first.
+A playback with `verify=True` reads the telemetry log for itself and would
+drop the samples: it is refused while samples are logged. Play with
+`verify=False` then, and count the frame records in the telemetry you read.
+
 Always read on from `following`, the number after the last sample you have.
 `next` is where the controller is, which can be far ahead. A full second of
 samples takes 39 requests, so a reader that wants every sample must ask that

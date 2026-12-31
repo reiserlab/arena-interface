@@ -60,6 +60,8 @@ MAX_PATTERN_NAME = 63
 MAX_AO_LUT_ENTRIES = 21
 #: Highest analog-output level in millivolts.
 MAX_AO_MV = 5000
+#: Log rates of the analog inputs that SET_ANALOG_IN_CONFIG takes, in Hz.
+ANALOG_LOG_RATES_HZ = (0, 10, 50, 100, 250, 500)
 #: Most 1 ms samples in one GET_ANALOG_SAMPLES reply.
 ANALOG_SAMPLES_MAX = 26
 #: 1 ms samples the controller keeps (about 4 s).
@@ -107,6 +109,8 @@ class Opcode(IntEnum):
     GET_PATTERN_BLOCK = 0x8C
     GET_SD_ARCHIVE = 0x8A
     PURGE_MEMORY = 0x8F
+    SET_ANALOG_IN_CONFIG = 0x90
+    GET_ANALOG_IN_CONFIG = 0x91
     SET_DIO34_PWM = 0x92
     GET_DIO34_PWM = 0x93
     SET_METRONOME = 0x94

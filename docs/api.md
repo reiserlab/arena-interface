@@ -68,6 +68,7 @@ The modules are listed here only to group the reference by topic.
         - CommandRecord
         - FrameRecord
         - StateRecord
+        - AnalogLogSample
         - UnknownRecord
         - StateKind
         - TelemetryBlock
@@ -87,6 +88,7 @@ The modules are listed here only to group the reference by topic.
         - AnalogInputs
         - AnalogRaw
         - AnalogOutStatus
+        - AnalogInConfig
         - AnalogSamples
         - AnalogSample
         - AnalogCal

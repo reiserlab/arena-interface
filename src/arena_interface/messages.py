@@ -22,6 +22,7 @@ from typing import TypeVar
 from .errors import CommandError, ProtocolError
 from .framing import Response, encode_binary, encode_stream
 from .protocol import (
+    ANALOG_LOG_RATES_HZ,
     ANALOG_SAMPLES_MAX,
     DURATION_TICK_S,
     MAX_AO_LUT_ENTRIES,
@@ -555,6 +556,43 @@ def get_analog_samples(
     start = 0xFFFFFFFF if first is None else _int(first, "first", 0, 0xFFFFFFFE)
     params = start.to_bytes(4, "little") + _u8(count, "count", 1, ANALOG_SAMPLES_MAX)
     return _cmd(Opcode.GET_ANALOG_SAMPLES, params, requires=Feature.MODES)
+
+
+def set_analog_in_config(ain1: bool, ain2: bool, log_hz: int = 0) -> Request:
+    """Choose the analog inputs that are sampled and logged (SET_ANALOG_IN_CONFIG).
+
+    Not stored: in force until the controller restarts. The reply is the
+    configuration, as GET_ANALOG_IN_CONFIG gives it. Refused during a
+    closed-loop trial. A command with an active input starts a new run:
+    the controller drops the log samples it has not written yet and starts
+    its counters at 0, also when the command changes nothing.
+
+    Args:
+        ain1: Analog In 1 is active.
+        ain2: Analog In 2 is active.
+        log_hz: How often the mean of each active input goes to the
+            telemetry log: 0 (not logged), 10, 50, 100, 250 or 500 a second.
+            Logging needs an active input.
+    """
+    for name, active in (("ain1", ain1), ("ain2", ain2)):
+        if active not in (False, True):  # "False" is a mistake, not a choice
+            raise TypeError(f"{name} must be True or False, got {active!r}")
+    mask = (0x01 if ain1 else 0) | (0x02 if ain2 else 0)
+    if type(log_hz) is not int or log_hz not in ANALOG_LOG_RATES_HZ:
+        rates = ", ".join(str(hz) for hz in ANALOG_LOG_RATES_HZ)
+        raise ValueError(f"log_hz must be one of {rates}, got {log_hz!r}")
+    if log_hz and not mask:
+        raise ValueError("logging needs an active input")
+    return _cmd(
+        Opcode.SET_ANALOG_IN_CONFIG,
+        bytes([mask]) + log_hz.to_bytes(2, "little"),
+        requires=Feature.AI_SAMPLER,
+    )
+
+
+def get_analog_in_config() -> Request:
+    """Read which analog inputs are sampled and logged (GET_ANALOG_IN_CONFIG)."""
+    return _cmd(Opcode.GET_ANALOG_IN_CONFIG, requires=Feature.AI_SAMPLER)
 
 
 def get_analog_cal() -> Request:
@@ -1450,6 +1488,77 @@ class AnalogSamples:
     def following(self) -> int:
         """Number of the sample after the last one of this reply."""
         return self.first + len(self.samples)
+
+
+@dataclass(frozen=True)
+class AnalogInConfig:
+    """Sampling and logging of the analog inputs (GET_ANALOG_IN_CONFIG).
+
+    Attributes:
+        ain1: Analog In 1 is active.
+        ain2: Analog In 2 is active.
+        sample_hz: Samples of each input a second (1000).
+        log_hz: Means of each active input that go to the telemetry log a
+            second; 0 = not logged.
+        sampling: The inputs are being sampled. Firmware with the operating
+            modes samples from its start, whatever is active; other
+            firmware samples while an input is active.
+        recording: Log samples are being written to the telemetry log
+            (logging is on and telemetry events are on).
+        samples: Samples taken of each input since sampling last started.
+        missed: Samples that were not taken in time; 0 on a sound
+            controller.
+        log_lost: Log samples the controller could not keep.
+        isr_max_us: Longest time one sample took the controller, in
+            microseconds.
+    """
+
+    ain1: bool
+    ain2: bool
+    sample_hz: int
+    log_hz: int
+    sampling: bool
+    recording: bool
+    samples: int
+    missed: int
+    log_lost: int
+    isr_max_us: int
+
+
+#: Version byte of the analog input configuration this library reads.
+ANALOG_IN_CONFIG_VERSION = 1
+
+
+def decode_analog_in_config(payload: bytes) -> AnalogInConfig:
+    """Decode a GET_ANALOG_IN_CONFIG reply (21 bytes, version 1).
+
+    Raises:
+        ProtocolError: The record has another version or length.
+    """
+    c = _Cursor(payload, "analog input configuration")
+    version = c.u8()
+    if version != ANALOG_IN_CONFIG_VERSION:
+        raise ProtocolError(
+            f"analog input configuration: record version {version}, this "
+            f"library reads version {ANALOG_IN_CONFIG_VERSION}"
+        )
+    if len(payload) != 21:
+        raise ProtocolError(
+            f"analog input configuration: {len(payload)} bytes, expected 21"
+        )
+    mask, sample_hz, log_hz, flags = c.u8(), c.u16(), c.u16(), c.u8()
+    return AnalogInConfig(
+        ain1=bool(mask & 0x01),
+        ain2=bool(mask & 0x02),
+        sample_hz=sample_hz,
+        log_hz=log_hz,
+        sampling=bool(flags & 0x01),
+        recording=bool(flags & 0x02),
+        samples=c.u32(),
+        missed=c.u32(),
+        log_lost=c.u32(),
+        isr_max_us=c.u16(),
+    )
 
 
 def decode_analog_samples(payload: bytes) -> AnalogSamples:

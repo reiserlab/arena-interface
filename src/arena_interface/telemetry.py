@@ -16,6 +16,7 @@ from .errors import ProtocolError
 from .protocol import ArenaState
 
 __all__ = [
+    "AnalogLogSample",
     "CommandRecord",
     "FrameRecord",
     "StateKind",
@@ -51,6 +52,10 @@ class StateKind(IntEnum):
     """An edge on Digital IO 3 or 4 as an input: ``t_us`` is the time of the
     edge; ``code`` bits 2:0 the port, bit 7 the level after the edge, bit 6 an
     overflow marker; ``arg`` the port's count of recorded edges."""
+    AIN_SAMPLE = 18
+    """A logged sample of an analog input (``io.set_analog_in_config``):
+    the mean of one log interval; ``t_us`` is the start of the interval.
+    Read it with ``StateRecord.analog_sample``."""
     PWM_TIMEOUT = 23
     """The host timeout set a PWM duty of Digital IO 3 or 4 to 0: ``code``
     bit 0 port 3, bit 1 port 4; ``arg`` the timeout in seconds."""
@@ -107,6 +112,25 @@ class FrameRecord(_RecordBase):
 
 
 @dataclass(frozen=True)
+class AnalogLogSample:
+    """A logged sample of an analog input (``StateKind.AIN_SAMPLE``).
+
+    Attributes:
+        channel: 1 for Analog In 1, 2 for Analog In 2.
+        millivolts: Mean of the input over the log interval, in
+            millivolts.
+        calibrated: The input had a stored calibration when the sample
+            was written.
+        clipped: The input was at an end of its range in the interval.
+    """
+
+    channel: int
+    millivolts: int
+    calibrated: bool
+    clipped: bool
+
+
+@dataclass(frozen=True)
 class StateRecord(_RecordBase):
     """A state transition or other controller event.
 
@@ -131,6 +155,24 @@ class StateRecord(_RecordBase):
             return ArenaState(self.code)
         except ValueError:
             return None
+
+    @property
+    def analog_sample(self) -> AnalogLogSample | None:
+        """For AIN_SAMPLE records, the logged sample; otherwise None.
+
+        Also None for a record that names an input other than 1 or 2 (from
+        firmware this library does not know).
+        """
+        if self.kind != StateKind.AIN_SAMPLE or self.code & 0x3F not in (1, 2):
+            return None
+        # arg is an int16: 0xFC18 is -1000 mV.
+        millivolts = self.arg - 0x10000 if self.arg & 0x8000 else self.arg
+        return AnalogLogSample(
+            channel=self.code & 0x3F,
+            millivolts=millivolts,
+            calibrated=bool(self.code & 0x80),
+            clipped=bool(self.code & 0x40),
+        )
 
 
 @dataclass(frozen=True)

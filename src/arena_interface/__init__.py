@@ -34,6 +34,7 @@ from .messages import (
     ActiveRows,
     AnalogCal,
     AnalogCalChannel,
+    AnalogInConfig,
     AnalogInputs,
     AnalogOutStatus,
     AnalogRaw,
@@ -98,6 +99,7 @@ from .protocol import (
 )
 from .streaming import EventStream, Sample, Sampler, Telemetry, TelemetryEvent
 from .telemetry import (
+    AnalogLogSample,
     CommandRecord,
     FrameRecord,
     StateKind,
@@ -117,6 +119,8 @@ __all__ = [
     "PRESETS",
     "ActiveRows",
     "AnalogCal",
+    "AnalogInConfig",
+    "AnalogLogSample",
     "AnalogCalChannel",
     "AnalogInputs",
     "AnalogOutStatus",

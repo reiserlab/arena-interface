@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from arena_interface import (
+    AnalogLogSample,
     AoMode,
     ArenaState,
     Capability,
@@ -38,6 +39,8 @@ from arena_interface import (
     Pattern,
     PortInfo,
     ProtocolError,
+    StateRecord,
+    TelemetryEvent,
     TrialMode,
     UnsupportedCommand,
     testing,
@@ -1261,6 +1264,76 @@ def test_digital_io_3_and_4_are_not_sent_to_firmware_without_them() -> None:
         for call in (dev.io.analog_samples, dev.diagnostics.clear_metronome):
             with pytest.raises(UnsupportedCommand, match="MODES"):
                 call()
+
+
+def test_analog_in_config(dev: Device, ctrl: FakeController) -> None:
+    assert not dev.io.analog_in_config().ain1
+    config = dev.io.set_analog_in_config(True, True, log_hz=50)
+    assert config.ain1 and config.ain2 and config.log_hz == 50 and config.recording
+    assert dev.io.analog_in_config().log_hz == 50
+    with pytest.raises(ValueError, match="log_hz"):
+        dev.io.set_analog_in_config(True, True, log_hz=60)
+    assert not dev.io.set_analog_in_config(False, False).ain1
+    sent = len(ctrl.received)
+    with pytest.raises(TypeError, match="ain2"):
+        dev.io.set_analog_in_config(True, "no")  # type: ignore[arg-type]
+    assert len(ctrl.received) == sent
+    older = FakeController(features=Feature.RANGE)
+    with Device.open(simulate=older) as old:
+        sent = len(older.received)
+        for call in (
+            old.io.analog_in_config,
+            lambda: old.io.set_analog_in_config(True, True),
+        ):
+            with pytest.raises(UnsupportedCommand, match="AI_SAMPLER"):
+                call()
+        assert len(older.received) == sent
+
+
+def _analog_samples(events: list[TelemetryEvent]) -> list[AnalogLogSample]:
+    records = [e.record for e in events]
+    return [
+        r.analog_sample
+        for r in records
+        if isinstance(r, StateRecord) and r.analog_sample is not None
+    ]
+
+
+def test_logged_analog_samples(dev: Device, ctrl: FakeController) -> None:
+    ctrl.analog_in = (1250, -3000)
+    dev.io.set_analog_in_config(True, True, log_hz=250)
+    time.sleep(0.03)
+    samples = _analog_samples(dev.telemetry.drain())
+    assert len(samples) >= 10
+    assert set(samples) == {
+        AnalogLogSample(1, 1250, False, False),
+        AnalogLogSample(2, -3000, False, False),
+    }
+    dev.io.set_analog_in_config(False, False)
+
+
+def test_verified_playback_is_refused_while_analog_inputs_are_logged(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The check reads the telemetry for itself: it would drop the samples."""
+    ctrl.analog_in = (500, 0)
+    dev.show_pattern(1)
+    dev.io.set_analog_in_config(True, False, log_hz=500)
+    time.sleep(0.01)
+    for play in (dev.play_frames, dev.start_frames):
+        with pytest.raises(DeviceError, match="analog inputs are being logged"):
+            play(range(8), fps=200, verify=True)
+    # Not refused: a playback that does not read the telemetry.
+    assert dev.play_frames(range(8), fps=200).sent == 8
+    samples = _analog_samples(dev.telemetry.drain())
+    assert len(samples) >= 20 and set(samples) == {
+        AnalogLogSample(1, 500, False, False)
+    }
+    # Sampled but not logged, or logging off: the check runs.
+    dev.io.set_analog_in_config(True, False)
+    assert dev.play_frames(range(8), fps=200, verify=True).displayed >= 7
+    dev.io.set_analog_in_config(False, False)
+    assert dev.play_frames([3, 4], fps=200, verify=True).displayed == 2
 
 
 def test_i2c_scan() -> None:

@@ -1849,6 +1849,141 @@ def test_stop_turns_digital_io_3_and_4_off(
     assert (status.high3, status.high4) == (False, False)
 
 
+def test_analog_in_config(link: Transport, ctrl: FakeController) -> None:
+    # After a start: nothing active, nothing logged; firmware with the
+    # operating modes samples all the same.
+    start = m.decode_analog_in_config(ok(link, m.get_analog_in_config()))
+    assert (start.ain1, start.ain2, start.log_hz) == (False, False, 0)
+    assert start.sampling and not start.recording and start.sample_hz == 1000
+    on = m.decode_analog_in_config(ok(link, m.set_analog_in_config(True, False, 100)))
+    assert (on.ain1, on.ain2, on.log_hz) == (True, False, 100)
+    assert on.sampling and on.recording and on.samples < 50  # a new run
+    time.sleep(0.03)
+    later = m.decode_analog_in_config(ok(link, m.get_analog_in_config()))
+    assert later.samples >= on.samples + 20 and later.missed == 0
+    # Logged samples are recorded only while telemetry events are on.
+    ok(link, m.set_telemetry(False))
+    assert not m.decode_analog_in_config(ok(link, m.get_analog_in_config())).recording
+    ok(link, m.set_telemetry(True))
+    off = m.decode_analog_in_config(ok(link, m.set_analog_in_config(False, False)))
+    assert not off.ain1 and off.log_hz == 0 and not off.recording
+    # Refused: a wrong length, a wrong mask or rate, logging with no input.
+    for frame in (
+        bytes([3, 0x90, 1, 0]),
+        bytes([4, 0x90, 4, 0, 0]),
+        bytes([4, 0x90, 1, 20, 0]),
+        bytes([4, 0x90, 0, 10, 0]),
+    ):
+        assert raw(link, frame).status == 1
+    kept = m.decode_analog_in_config(ok(link, m.get_analog_in_config()))
+    assert (kept.ain1, kept.ain2, kept.log_hz) == (False, False, 0)
+
+
+def _logged(link: Transport) -> list[tuple[int, int, int]]:
+    """The logged analog samples waiting in the telemetry: t_us, code, arg."""
+    block = decode_telemetry_block(ok(link, m.get_telemetry_block()))
+    return [
+        (r.t_us, r.code, r.arg)
+        for r in block.records
+        if isinstance(r, StateRecord) and r.kind == StateKind.AIN_SAMPLE
+    ]
+
+
+def _command_time(link: Transport, opcode: int) -> int:
+    """Controller time of the latest command of a kind, from the telemetry."""
+    block = decode_telemetry_block(ok(link, m.get_telemetry_block()))
+    times = [
+        r.t_us
+        for r in block.records
+        if isinstance(r, CommandRecord) and r.opcode == opcode
+    ]
+    return times[-1]
+
+
+def test_logged_analog_samples_go_to_the_telemetry(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ctrl.analog_in = (2500, -1000)
+    ctrl.capabilities |= Capability.AI_CAL
+    ctrl.analog_calibrated = (True, False)
+    ok(link, m.set_analog_in_config(True, True, 500))
+    time.sleep(0.02)
+    started = _command_time(link, Opcode.SET_ANALOG_IN_CONFIG)
+    samples = _logged(link)
+    one = [s for s in samples if s[1] & 0x3F == 1]
+    two = [s for s in samples if s[1] & 0x3F == 2]
+    assert len(one) == len(two) >= 5
+    assert {(code, arg) for _, code, arg in one} == {(0x81, 2500)}
+    assert {(code, arg) for _, code, arg in two} == {(0x02, 64536)}  # -1000 mV
+    # One sample of each input for each interval of 2 ms, with the time the
+    # interval started: the first one when the command was handled.
+    times = [t for t, _, _ in one]
+    assert 0 <= times[0] - started < 2000
+    assert [b - a for a, b in zip(times, times[1:], strict=False)] == [2000] * (
+        len(times) - 1
+    )
+    # An input at the end of its range is marked; one input alone is logged.
+    ctrl.analog_in = (10000, 0)
+    ok(link, m.set_analog_in_config(True, False, 100))
+    ok(link, m.get_telemetry_block(0xFFFFFFFE))  # all of the first run read
+    time.sleep(0.03)
+    assert {(code, arg) for _, code, arg in _logged(link)} == {(0xC1, 10000)}
+    # Samples taken while telemetry events are off are dropped (at most the
+    # one interval that ends after the events are on again is there).
+    ok(link, m.set_telemetry(False))
+    ok(link, m.get_telemetry_block(0xFFFFFFFE))
+    time.sleep(0.05)
+    ok(link, m.set_telemetry(True))
+    assert len(_logged(link)) <= 1
+    # No rate: nothing is written.
+    ok(link, m.set_analog_in_config(True, False))
+    ok(link, m.get_telemetry_block(0xFFFFFFFE))
+    time.sleep(0.02)
+    assert _logged(link) == []
+
+
+def test_logged_analog_samples_that_wait_too_long_are_counted(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.set_analog_in_config(True, False, 500))
+    ctrl._ain_log_start -= 5.0  # five seconds with no byte from the host
+    config = m.decode_analog_in_config(ok(link, m.get_analog_in_config()))
+    assert 490 <= config.log_lost <= 520  # 2500 intervals, 2000 kept
+    again = m.decode_analog_in_config(
+        ok(link, m.set_analog_in_config(True, False, 500))
+    )
+    assert again.log_lost == 0  # a new run
+
+
+def test_analog_in_config_is_refused_in_a_closed_loop_trial(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ok(link, m.trial_params(TrialMode.CLOSED_LOOP, 1, gain=10))
+    assert ctrl.state is ArenaState.CLOSED_LOOP
+    refused = raw(link, m.set_analog_in_config(True, True).frame)
+    assert refused.status == 1 and refused.text == "stop the closed-loop trial first"
+    ok(link, m.get_analog_in_config())  # reading is allowed
+    ok(link, m.all_off())
+
+
+def test_analog_sampler_without_the_operating_modes() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.AI_SAMPLER)
+    with Transport(FakePort(ctrl)) as link:
+        idle = m.decode_analog_in_config(ok(link, m.get_analog_in_config()))
+        assert not idle.sampling
+        on = m.decode_analog_in_config(ok(link, m.set_analog_in_config(False, True)))
+        assert on.sampling and on.ain2 and not on.recording
+        time.sleep(0.02)
+        off = m.decode_analog_in_config(ok(link, m.set_analog_in_config(False, False)))
+        assert not off.sampling and off.samples >= 15  # a stop keeps the counters
+        time.sleep(0.02)
+        again = m.decode_analog_in_config(ok(link, m.get_analog_in_config()))
+        assert again.samples == off.samples
+    plain = FakeController(features=Feature.RANGE)
+    with Transport(FakePort(plain)) as link:  # a build without the sampler
+        assert raw(link, bytes([1, 0x91])).status == ErrorCode.UNKNOWN_CMD
+
+
 def test_i2c_scan() -> None:
     plain = FakeController()  # a board without the jack
     with Transport(FakePort(plain)) as link:

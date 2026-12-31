@@ -234,6 +234,8 @@ index space**.
 | AE | SET_DIO34 | `03 AE mode edges` | empty | Digital IO 3 and 4 share one direction: mode 0 = both inputs (after a start), 1 = both outputs (they start low). `edges` (mode 0 only): which edges go to the telemetry, bits 1:0 port 3, bits 3:2 port 4 (0 off, 1 rising, 2 falling, 3 both); bits 7:4 must be 0. Status 1 "this board has no Digital IO 3/4" on a board without them. Firmware flags bit 7. |
 | AF | GET_DIO34 | `01 AF` | 7 B: `flags, mode, edges, level3, level4, overflow_episodes:u16` | `flags`: bit 0 the build drives the ports (a build for two board revisions cannot tell whether the connectors exist), bit 1 edges are being recorded (telemetry events are on; STATE kind 15). All 0 in a build without the ports. Firmware flags bit 7. |
 | 92 | SET_DIO34_PWM | `04 92 channel duty:u16`, `05 92 period_us:u32`, `08 92 channel duty:u16 period_us:u32` or `02 92 timeout_s` | as 0x93 | PWM on Digital IO 3/4 in output mode. `duty` in thousandths, 0–1000 (0 = low, 1000 = high); one `period_us` for both ports, 100–1000000 (1000 after a start). Everything is checked, then applied in one step. `timeout_s` (10 after a start, 0 = off): a duty above 0 set with this command drops to 0 when no command arrived from any host for that long. Any command, streamed frame or moving transfer from any host renews the timeout; a drop writes STATE kind 23. Stop (0x30) and mode 0 set both duties to 0. Feature bit 9; the library also asks for bit 14, because firmware before the brightness range had the two opcodes the other way round under the same bit and left the outputs on at Stop. |
+| 90 | SET_ANALOG_IN_CONFIG | `04 90 mask log_hz:u16` | as 0x91 | `mask`: bit 0 Analog In 1, bit 1 Analog In 2 active; `log_hz` 0 (off), 10, 50, 100, 250 or 500: the mean of each active input goes to the telemetry log that often. An active input is sampled at 1 kHz; firmware with the operating modes samples both from its start, and the mask then chooses what is logged. Not stored. A command with a mask other than 0 starts a new run, also one that changes nothing: counters at 0, and log samples not yet written are dropped. Status 1 during a closed-loop trial, for a wrong mask or rate, and for a rate with no active input. Feature bit 2. |
+| 91 | GET_ANALOG_IN_CONFIG | `01 91` | 21 B: `ver` = 1, `mask`, `sample_hz:u16`, `log_hz:u16`, `flags`, `samples:u32`, `missed:u32`, `log_lost:u32`, `isr_max_us:u16` | `flags`: bit 0 sampling, bit 1 log samples are being recorded (logging on and telemetry events on). Feature bit 2. |
 | 93 | GET_DIO34_PWM | `01 93` | 16 B: `ver` = 1, `flags`, `duty3:u16`, `duty4:u16`, `period_us:u32`, `periods:u32`, `timeout_s`, `timeouts` | `flags`: bit 0 the build drives the ports, bit 1 output mode, bit 2 the timer runs, bit 3 a duty was dropped by the host timeout and none was set since. `timeouts` stops at 255. Feature bit 9. |
 | B0 | GET_I2C_SCAN | `01 B0` | `count, address × count` | The 7-bit addresses (0x08–0x77) that answer on the board's I2C jack. The reply comes when the scan ends (about 12 ms on an empty bus, at most 0.5 s). Status 1 "No Qwiic jack on this hardware variant"; status 4 "I2C bus busy" or "I2C bus error/timeout during scan". Feature bit 1. 0xB1 (a transfer) is not in the library. |
 
@@ -457,9 +459,12 @@ Records follow back to back (`Telemetry.h`):
   `Telemetry.h`. The library names kinds 1–14, 15 (an edge on Digital IO 3
   or 4: `t_us` is the time of the edge, `code` bits 2:0 the port, bit 7 the
   level after it, bit 6 an overflow marker, `arg` the port's count of
-  recorded edges) and 23 (the host timeout dropped a PWM duty: `code` bit 0
-  port 3, bit 1 port 4, `arg` the timeout in seconds); other kinds come as
-  their number.
+  recorded edges), 18 (a logged sample of an analog input, see 0x90: `t_us`
+  is the start of the log interval, `code` bits 5:0 the input (1 or 2), bit 7
+  calibrated, bit 6 the input was at an end of its range, `arg` the mean of
+  the interval in millivolts as an int16) and 23 (the host timeout dropped a
+  PWM duty: `code` bit 0 port 3, bit 1 port 4, `arg` the timeout in
+  seconds); other kinds come as their number.
 
 The intended drain loop: send `ack_seq = 0xFFFFFFFF` first, then
 `ack_seq = first_seq + n_records - 1` of the last block received, repeating

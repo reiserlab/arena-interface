@@ -46,7 +46,7 @@ Decisions that differ from upstream on purpose:
 
 ## Firmware commands
 
-Covered: 71 commands, which is every command of the firmware's `commands.h` except those
+Covered: 73 commands, which is every command of the firmware's `commands.h` except those
 below. "Covered" means: a function that builds the request, a decoder where the reply is a
 record, a `Device` method, a reply from the simulated controller, and tests against it. It
 does not mean tried on a controller. The 42 commands the bring-up test uses (list of
@@ -56,7 +56,6 @@ Not covered:
 
 | Opcode | Command | Why |
 |---|---|---|
-| 0x90, 0x91 | SET/GET_ANALOG_IN_CONFIG | not yet done |
 | 0x9A | SET_POWER_INPUT | not yet done (changes the USB-C supply; wants care) |
 | 0xA6 | SET_ANALOG_CAL | not yet done (writes calibration to EEPROM) |
 | 0xB1 | I2C_TRANSFER | not yet done |

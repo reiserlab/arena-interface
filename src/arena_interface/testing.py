@@ -43,6 +43,7 @@ import serial
 from ._crc import crc8_autosar, crc16_ccitt_false, crc32
 from .messages import INVENTORY_PAGE_PANELS, FirmwareRecord, Requirement
 from .protocol import (
+    ANALOG_LOG_RATES_HZ,
     ANALOG_SAMPLES_KEPT,
     ANALOG_SAMPLES_MAX,
     DURATION_TICK_S,
@@ -97,6 +98,7 @@ _DEFAULT_CAPS = (
 #: Feature bits (GET_CONTROLLER_INFO) of the commands this simulation implements.
 _DEFAULT_FEATURES = (
     Feature.PANEL_INVENTORY
+    | Feature.AI_SAMPLER
     | Feature.PANEL_REPLY_CHECK
     | Feature.PSRAM_RANGE
     | Feature.PANEL_DIAG
@@ -131,6 +133,8 @@ _MODE_CUSTOM = 0xFF
 #: record holds them: A at 0 V, B at 5 V (12-bit converter, -10 V to +10 V).
 _AIN_CAL_A, _AIN_CAL_B = 0x8143, 0xC1E4
 _AIN_COUNTS_0V = _AIN_CAL_A / 16
+#: Log intervals of the analog inputs that wait to be written at most.
+_AIN_LOG_QUEUE = 2000
 _AIN_COUNTS_PER_MV = (_AIN_CAL_B - _AIN_CAL_A) / 16 / 5000
 _REFRESH_REFUSED = (
     "refresh rate must divide the metronome rate and leave one tick per panel pair"
@@ -152,6 +156,8 @@ _GATES: dict[int, Requirement] = {
     Opcode.GET_OPERATING_MODE: Feature.MODES,
     Opcode.GET_METRONOME: Feature.MODES,
     Opcode.SET_METRONOME: Feature.MODES,
+    Opcode.SET_ANALOG_IN_CONFIG: Feature.AI_SAMPLER,
+    Opcode.GET_ANALOG_IN_CONFIG: Feature.AI_SAMPLER,
     Opcode.GET_ANALOG_SAMPLES: Feature.MODES,
     Opcode.GET_ANALOG_IN_RAW: Capability.AI_CAL,
     Opcode.GET_ANALOG_CAL: Capability.AI_CAL,
@@ -506,6 +512,14 @@ class FakeController:
         now = time.monotonic()
         self._boot_time = now
         self._state = ArenaState.ALL_OFF
+        # The analog sampler: no input active, nothing logged.
+        self._ain_mask = 0
+        self._ain_log_hz = 0
+        self._ain_started = now
+        self._ain_stopped = now
+        self._ain_log_start = now  # start of the first log interval
+        self._ain_log_count = 0  # intervals logged since then
+        self._ain_log_lost = 0  # intervals that were not kept
         self._panel_messages = 0.0  # frames the panels got since the start
         self._open: _OpenPattern | None = None
         self._pattern_id = 0
@@ -649,6 +663,7 @@ class FakeController:
                     gone = self._panel_status.get(number) == PanelStatus.ABSENT
                     self._reply_panel.setdefault(number, [0, 0])[gone] += whole
         self._frames_clock = now
+        self._log_analog(now)
         if self._state == ArenaState.ERROR_DISPLAY and now >= self._error_until:
             self._enter_all_off()
         if self._trial_end is not None and now >= self._trial_end:
@@ -1561,6 +1576,87 @@ class FakeController:
             for mv in self._analog_now()
         ]
         return _resp(Opcode.GET_ANALOG_IN_RAW, 0, struct.pack("<HH", *counts))
+
+    def _analog_in_config_reply(self, op: int) -> bytes:
+        # Firmware with the operating modes samples from its start; other
+        # firmware while an input is active.
+        always = Feature.MODES in self.features
+        sampling = always or bool(self._ain_mask)
+        recording = sampling and bool(self._ain_log_hz) and self._telemetry_events
+        end = time.monotonic() if sampling else self._ain_stopped
+        samples = max(0, int((end - self._ain_started) * 1000)) & 0xFFFFFFFF
+        record = struct.pack(
+            "<BBHHBIIIH",
+            1,
+            self._ain_mask,
+            1000,
+            self._ain_log_hz,
+            (0x01 if sampling else 0) | (0x02 if recording else 0),
+            samples,
+            0,
+            self._ain_log_lost & 0xFFFFFFFF,
+            2,
+        )
+        return _resp(op, 0, record)
+
+    def _log_analog(self, now: float) -> None:
+        """Write the log samples of the intervals that have ended.
+
+        One STATE record of kind 18 for each active input and interval,
+        with the time the interval started, as the firmware stamps its
+        first conversion; the value is the input at that time, where the
+        firmware logs the mean. While telemetry events are off the samples
+        are dropped. After a long silence only the latest intervals are
+        written, and the others counted as lost, like the firmware's queue.
+        """
+        if not (self._ain_mask and self._ain_log_hz):
+            return
+        period = 1.0 / self._ain_log_hz
+        ended = int((now - self._ain_log_start) / period)
+        first = max(self._ain_log_count, ended - _AIN_LOG_QUEUE)
+        self._ain_log_lost += first - self._ain_log_count
+        self._ain_log_count = ended
+        for interval in range(first, ended):
+            when = self._ain_log_start + interval * period
+            values = self._analog_at(when)
+            stamp = round((when - self._boot_time) * 1e6) & 0xFFFFFFFF
+            for channel in (1, 2):
+                if not self._ain_mask & channel:
+                    continue
+                mv = values[channel - 1]
+                code = (
+                    channel
+                    | (0x80 if self._analog_cal_flags() & channel else 0)
+                    | (0x40 if abs(mv) >= 10000 else 0)
+                )
+                self._record(3, struct.pack("<BBH", 18, code, mv & 0xFFFF), stamp)
+
+    def _set_analog_in_config(self, p: bytes) -> bytes:
+        op = Opcode.SET_ANALOG_IN_CONFIG
+        if len(p) != 3:
+            return _resp(op, 1, "Expected [04 90 active_mask log_hz_lo log_hz_hi]")
+        if self._state == ArenaState.CLOSED_LOOP:
+            return _resp(op, 1, "stop the closed-loop trial first")
+        mask, log_hz = struct.unpack("<BH", p)
+        if mask & ~0x03:
+            return _resp(op, 1, "active mask: bit0 Analog In 1, bit1 Analog In 2")
+        if log_hz not in ANALOG_LOG_RATES_HZ:
+            return _resp(op, 1, "log rate must be 0, 10, 50, 100, 250 or 500 Hz")
+        if mask == 0 and log_hz:
+            return _resp(op, 1, "logging needs an active channel")
+        now = time.monotonic()
+        if mask:
+            self._ain_started = now  # a start begins a new run
+            self._ain_log_start = now  # and drops what was not yet logged
+            self._ain_log_count = 0
+            self._ain_log_lost = 0
+        elif self._ain_mask:
+            self._ain_stopped = now  # a stop keeps the counters
+        self._ain_mask, self._ain_log_hz = mask, log_hz
+        return self._analog_in_config_reply(op)
+
+    def _analog_in_config(self, p: bytes) -> bytes:
+        return self._analog_in_config_reply(Opcode.GET_ANALOG_IN_CONFIG)
 
     def _analog_samples(self, p: bytes) -> bytes:
         op = Opcode.GET_ANALOG_SAMPLES
@@ -2530,6 +2626,8 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.SET_AO_MODE: FakeController._set_ao_mode,
     Opcode.GET_ANALOG_IN: FakeController._analog_in,
     Opcode.GET_ANALOG_IN_RAW: FakeController._analog_in_raw,
+    Opcode.SET_ANALOG_IN_CONFIG: FakeController._set_analog_in_config,
+    Opcode.GET_ANALOG_IN_CONFIG: FakeController._analog_in_config,
     Opcode.GET_ANALOG_SAMPLES: FakeController._analog_samples,
     Opcode.GET_ANALOG_CAL: FakeController._analog_cal,
     Opcode.SET_DIO34: FakeController._set_dio34,

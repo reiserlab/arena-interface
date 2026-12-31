@@ -45,6 +45,7 @@ from .framing import MAX_BINARY_LENGTH, STREAM_FRAME_OPCODE, Response
 from .messages import (
     ActiveRows,
     AnalogCal,
+    AnalogInConfig,
     AnalogInputs,
     AnalogOutStatus,
     AnalogRaw,
@@ -1238,6 +1239,15 @@ class Device:
             raise ValueError(f"frame indices must be 0..{count - 1}; got {bad[:5]}")
         if verify:
             self._gate(m.get_telemetry_block())
+            # The check reads the telemetry log for itself, at the start and
+            # at the end of the run, and drops what is not a frame record.
+            if self.supports(Feature.AI_SAMPLER) and self.io.analog_in_config().log_hz:
+                raise DeviceError(
+                    "the analog inputs are being logged: a playback with "
+                    "verify=True would read their samples and drop them. Switch "
+                    "the logging off, or play with verify=False and count the "
+                    "frame records of the telemetry yourself"
+                )
         if refresh_rate is not None:
             self.refresh_rate = refresh_rate
         refresh = self.refresh_rate
@@ -2203,6 +2213,59 @@ class IO:
     def pwm(self) -> Dio34Pwm:
         """PWM state of Digital IO 3 and 4."""
         return m.decode_dio34_pwm(self._dev._send(m.get_dio34_pwm()).payload)
+
+    def analog_in_config(self) -> AnalogInConfig:
+        """Which analog inputs are sampled and logged, and the sampler's counters.
+
+        Raises:
+            UnsupportedCommand: The firmware has no ``Feature.AI_SAMPLER``.
+        """
+        reply = self._dev._send(m.get_analog_in_config())
+        return m.decode_analog_in_config(reply.payload)
+
+    def set_analog_in_config(
+        self, ain1: bool, ain2: bool, log_hz: int = 0
+    ) -> AnalogInConfig:
+        """Choose the analog inputs that are sampled and logged.
+
+        An active input is sampled 1000 times a second, and with ``log_hz``
+        the mean of each interval goes to the telemetry log as a record of
+        kind ``StateKind.AIN_SAMPLE``: read the records with ``telemetry``
+        and take ``record.analog_sample`` of each. Two inputs at 500 a
+        second fill the log in a few seconds, so keep reading; samples are
+        lost when the log overflows (``telemetry.lost``) and when the
+        controller cannot write them in time (``log_lost`` of the
+        configuration). Firmware with the operating modes samples both
+        inputs from its start: there this chooses only what is logged.
+        A playback with ``verify=True`` is refused while samples are
+        logged: it reads the log for itself.
+
+        The controller does not store this, and it keeps logging after this
+        program has ended, until it restarts: send it after each connection,
+        and switch the logging off (``set_analog_in_config(False, False)``)
+        when the run is done.
+
+        Each call with an active input starts a new run, also one that
+        changes nothing: the controller drops the samples it has not yet
+        written to the log and starts the counters at 0. To leave a running
+        log alone, read ``analog_in_config()`` first and send only what
+        differs.
+
+        Args:
+            ain1: Analog In 1 is active.
+            ain2: Analog In 2 is active.
+            log_hz: 0 (not logged), 10, 50, 100, 250 or 500.
+
+        Returns:
+            The configuration now in force.
+
+        Raises:
+            UnsupportedCommand: The firmware has no ``Feature.AI_SAMPLER``.
+            CommandError: A closed-loop trial runs, or the controller cannot
+                sample.
+        """
+        reply = self._dev._send(m.set_analog_in_config(ain1, ain2, log_hz))
+        return m.decode_analog_in_config(reply.payload)
 
     def i2c_scan(self) -> tuple[int, ...]:
         """7-bit addresses of the devices that answer on the board's I2C jack.

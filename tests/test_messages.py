@@ -439,6 +439,47 @@ def test_decode_analog_in_signed() -> None:
         m.decode_analog_in(payload[:3])
 
 
+def test_analog_in_config_requests() -> None:
+    assert m.set_analog_in_config(True, False).frame == bytes([4, 0x90, 1, 0, 0])
+    assert m.set_analog_in_config(True, True, 500).frame == bytes(
+        [4, 0x90, 3, 0xF4, 0x01]
+    )
+    assert m.set_analog_in_config(False, False).frame == bytes([4, 0x90, 0, 0, 0])
+    assert m.get_analog_in_config().frame == bytes([1, 0x91])
+    for request in (m.set_analog_in_config(False, True, 10), m.get_analog_in_config()):
+        assert request.requires is Feature.AI_SAMPLER
+    for log_hz in (1, 20, 1000, -10, True, 10.0, 10.5, "10"):
+        with pytest.raises(ValueError, match="log_hz"):
+            m.set_analog_in_config(True, True, log_hz)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="active input"):
+        m.set_analog_in_config(False, False, 10)
+    for wrong in ("False", 2, None):
+        with pytest.raises(TypeError, match="ain1"):
+            m.set_analog_in_config(wrong, True)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="ain2"):
+            m.set_analog_in_config(True, wrong)  # type: ignore[arg-type]
+
+
+def test_decode_analog_in_config() -> None:
+    record = struct.pack("<BBHHBIIIH", 1, 0x02, 1000, 250, 0x03, 123_456, 1, 7, 40)
+    assert len(record) == 21
+    assert m.decode_analog_in_config(record) == m.AnalogInConfig(
+        ain1=False,
+        ain2=True,
+        sample_hz=1000,
+        log_hz=250,
+        sampling=True,
+        recording=True,
+        samples=123_456,
+        missed=1,
+        log_lost=7,
+        isr_max_us=40,
+    )
+    for bad in (record[:-1], record + b"\x00", b"\x02" + record[1:]):
+        with pytest.raises(ProtocolError, match="analog input configuration"):
+            m.decode_analog_in_config(bad)
+
+
 def test_decode_analog_in_raw() -> None:
     # As read from a controller with both inputs near 0 V (2026-12-30).
     assert m.decode_analog_in_raw(bytes.fromhex("1a 08 1c 08")) == m.AnalogRaw(
