@@ -3283,6 +3283,22 @@ def test_panel_write_without_a_reply_gets_dark_frames(
     dev.all_off()
 
 
+def test_panel_write_timeout_when_the_controller_stays_silent(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dark frames are an attempt: no answer to the marker, none sent."""
+    monkeypatch.setattr(m, "PANEL_WRITE_TIMEOUT", 0.05)
+    monkeypatch.setattr("arena_interface.transport.MARKER_TIMEOUT", 0.2)
+    ctrl.muted = True
+    with pytest.raises(DeviceTimeout) as lost:
+        dev.panels.set_scan_table(1, 2, 1, _OTHER)
+    notes = "".join(lost.value.__notes__)
+    assert "may hold the setting in part" in notes
+    assert "The dark frames were not sent either" in notes
+    assert ctrl.received[-1] == m.get_firmware_version().frame
+    assert m.all_off().frame not in ctrl.received
+
+
 def test_panel_write_result_is_kept_when_the_dark_frames_fail(
     dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
