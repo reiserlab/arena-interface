@@ -78,6 +78,11 @@ The modules are listed here only to group the reference by topic.
 
 ## Values returned by the device
 
+Several records keep the payload they were decoded from in `raw` (bytes),
+for a tool that shows a byte the record has no field for. Each record says
+whether `raw` takes part in a comparison. `dataclasses.asdict` gives it, so
+write `record.raw.hex()` where the result goes to JSON.
+
 ::: arena_interface.messages
     options:
       show_root_heading: false
@@ -88,6 +93,8 @@ The modules are listed here only to group the reference by topic.
         - FramePosition
         - PatternInfo
         - OperatingModeStatus
+        - OperatingModeSettings
+        - OPERATING_MODES
         - AnalogInputs
         - AnalogRaw
         - AnalogOutStatus

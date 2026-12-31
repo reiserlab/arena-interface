@@ -1670,6 +1670,7 @@ def test_decode_analog_cal() -> None:
     one = struct.pack("<BHhHhHI", 3, 0x8143, 0, 0xC1E4, 5000, 20, 1798675200)
     record = bytes([2, 12, 1, 0x01 | 0x08 | 0x10 | 0x20 | 0x40]) + one + bytes(15)
     cal = m.decode_analog_cal(record)
+    assert cal.raw == record and "raw=" not in repr(cal)
     assert (cal.adc_bits, cal.source) == (12, 1)  # read from the EEPROM
     assert cal.sd_copy_written and cal.one_good_copy and cal.ch2_repeat
     first, second = cal.channels
@@ -2229,3 +2230,69 @@ def test_lacking_names_both_kinds_a_short_span_calibration_needs() -> None:
     )
     assert m.lacking(commit, info(Capability.AI_CAL, short)) is None
     assert m.lacking(m.commit_analog_cal(1), info(Capability.AI_CAL, bytes(4))) is None
+
+
+# -- records: versions, codes and the bytes as they came ----------------------
+
+
+def test_decode_sd_info_refuses_another_version() -> None:
+    payload = bytearray(30)
+    payload[0] = m.SD_INFO_VERSION
+    assert m.decode_sd_info(bytes(payload)).raw == bytes(payload)
+    payload[0] = 2
+    with pytest.raises(ProtocolError, match="SD info record version 2"):
+        m.decode_sd_info(bytes(payload))
+
+
+@pytest.mark.parametrize("code", [0, 3, 16])
+def test_decode_pattern_info_refuses_an_unknown_levels_code(code: int) -> None:
+    payload = struct.pack("<HBBBBBIBB", 6, code, 2, 10, 0, 0, 100, 4, 0)
+    with pytest.raises(ProtocolError, match=f"levels code {code}"):
+        m.decode_pattern_info(payload)
+
+
+@pytest.mark.parametrize(("code", "gray"), [(1, GrayLevel.GS2), (2, GrayLevel.GS16)])
+def test_decode_pattern_info_levels(code: int, gray: GrayLevel) -> None:
+    payload = struct.pack("<HBBBBBIBB", 6, code, 2, 10, 0, 0, 100, 4, 0)
+    info = m.decode_pattern_info(payload)
+    assert info.gray_level is gray and info.raw == payload
+
+
+def test_records_keep_their_bytes_and_do_not_compare_them() -> None:
+    """A tool can show a version byte or a flag byte the record has no field for."""
+    ctrl = testing.FakeController()
+
+    def payload(request: m.Request) -> bytes:
+        return ctrl.feed(request.frame)[3:]
+
+    for request, decode in [
+        (m.get_controller_info(), m.decode_controller_info),
+        (m.get_analog_in(), m.decode_analog_in),
+        (m.get_dio34(), m.decode_dio34),
+        (m.get_sd_info(), m.decode_sd_info),
+        (m.get_health(), m.decode_health),
+    ]:
+        data = payload(request)
+        record = decode(data)
+        assert record.raw == data and data, request.opcode.name
+    # Whether a feature list came, and how long: the payload says.
+    none = m.decode_controller_info(bytes([1, 0xE3]) + bytes(6))
+    empty = m.decode_controller_info(bytes([1, 0xE3]) + bytes(6) + bytes([0]))
+    assert none.features == empty.features and none == empty
+    assert (len(none.raw), len(empty.raw)) == (8, 9)
+    assert "raw" not in repr(none)
+
+
+def test_operating_modes_table_is_what_the_simulated_controller_sets() -> None:
+    ctrl = testing.FakeController()
+    assert set(m.OPERATING_MODES) == set(OperatingMode)
+    for mode, row in m.OPERATING_MODES.items():
+        reply = ctrl.feed(m.set_operating_mode(mode).frame)
+        status = m.decode_operating_mode(reply[3:])
+        assert status.mode is mode
+        assert row == m.OperatingModeSettings(
+            status.panel_display_mode,
+            status.refresh_rate,
+            status.tick_source,
+            status.dark_on_error,
+        )

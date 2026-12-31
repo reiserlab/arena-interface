@@ -1934,6 +1934,8 @@ class PatternInfo:
         old_file: The file was written before the brightness range: it stores
             a duty (a byte above 6). The controller plays it only in a trial
             that names a range.
+        raw: The payload as it came (not compared), for a tool that shows
+            the record's version byte or its flag bytes.
     """
 
     frame_count: int
@@ -1945,6 +1947,7 @@ class PatternInfo:
     file_size: int
     stored_byte: int
     old_file: bool
+    raw: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def brightness_range(self) -> int | None:
@@ -1952,20 +1955,29 @@ class PatternInfo:
         return None if self.old_file else self.stored_byte
 
 
+_GRAY_LEVEL_OF_CODE = {1: GrayLevel.GS2, 2: GrayLevel.GS16}
+
+
 def decode_pattern_info(payload: bytes) -> PatternInfo:
     """Decode a GET_PATTERN_INFO reply.
 
     The reply ends with a flags byte (bit 0: old file). Without it the stored
     byte decides: above the largest range it is a duty.
+
+    Raises:
+        ProtocolError: If the reply is cut, or its levels code is neither 1
+            (2 levels) nor 2 (16 levels).
     """
     c = _Cursor(payload, "pattern info")
     frame_count, gs = c.u16(), c.u8()
     rows, cols, arena_id, observer_id = c.u8(), c.u8(), c.u8(), c.u8()
     file_size, stored = c.u32(), c.u8()
     old_file = bool(c.u8() & 0x01) if c.remaining else stored > RANGE_MAX
+    if gs not in _GRAY_LEVEL_OF_CODE:
+        raise ProtocolError(f"pattern info: levels code {gs}, known are 1 and 2")
     return PatternInfo(
         frame_count=frame_count,
-        gray_level=GrayLevel.GS16 if gs == 2 else GrayLevel.GS2,
+        gray_level=_GRAY_LEVEL_OF_CODE[gs],
         rows=rows,
         cols=cols,
         arena_id=arena_id,
@@ -1973,6 +1985,7 @@ def decode_pattern_info(payload: bytes) -> PatternInfo:
         file_size=file_size,
         stored_byte=stored,
         old_file=old_file,
+        raw=bytes(payload),
     )
 
 
@@ -2020,6 +2033,43 @@ class OperatingModeStatus:
     all_on_range: int
     range_max: int
     board_id: int
+
+
+@dataclass(frozen=True)
+class OperatingModeSettings:
+    """What one operating mode sets (a row of the firmware's ``OperatingMode.h``).
+
+    Attributes:
+        panel_display_mode: How the panels present each frame.
+        refresh_rate: Frames sent to the panels per second.
+        tick_source: What starts a frame: 0 is the controller's own clock.
+        dark_on_error: An error makes the arena dark instead of showing the
+            error glyph.
+    """
+
+    panel_display_mode: PanelDisplayMode
+    refresh_rate: int
+    tick_source: int
+    dark_on_error: bool
+
+
+OPERATING_MODES: Mapping[OperatingMode, OperatingModeSettings] = MappingProxyType(
+    {
+        OperatingMode.STANDARD: OperatingModeSettings(
+            PanelDisplayMode.ONESHOT, 400, 0, False
+        ),
+        OperatingMode.TWO_PHOTON: OperatingModeSettings(
+            PanelDisplayMode.TRIGGERED, 400, 0, True
+        ),
+    }
+)
+"""What each operating mode sets, as the firmware does at SET_OPERATING_MODE.
+
+For judging a GET_OPERATING_MODE record: when ``mode`` is a mode (not
+None, "custom"), the record's panel display mode, refresh rate, tick source
+and ``dark_on_error`` are that mode's row. Copied from the firmware source;
+a controller is the authority.
+"""
 
 
 def decode_operating_mode(payload: bytes) -> OperatingModeStatus:
@@ -2114,6 +2164,8 @@ class AnalogInputs:
         at_end1: Analog In 1 is at an end of the converter's range: the
             voltage is outside what the input can measure.
         at_end2: The same for Analog In 2.
+        raw: The payload as it came (not compared), for a tool that shows
+            the record's version byte or its flag bytes.
     """
 
     ain1_mv: int
@@ -2123,6 +2175,7 @@ class AnalogInputs:
     bits12: bool = False
     at_end1: bool = False
     at_end2: bool = False
+    raw: bytes = field(default=b"", repr=False, compare=False)
 
 
 def decode_analog_in(payload: bytes) -> AnalogInputs:
@@ -2143,6 +2196,7 @@ def decode_analog_in(payload: bytes) -> AnalogInputs:
         bits12=bool(flags & 0x04),
         at_end1=bool(flags & 0x08),
         at_end2=bool(flags & 0x10),
+        raw=bytes(payload),
     )
 
 
@@ -2442,6 +2496,8 @@ class AnalogCal:
         ch2_repeat: The points of Analog In 2 were taken on the other
             converter: repeat its calibration.
         channels: Analog In 1 and Analog In 2.
+        raw: The payload as it came (not compared), for a tool that shows
+            the record's version byte or its flag bytes.
     """
 
     adc_bits: int
@@ -2450,6 +2506,7 @@ class AnalogCal:
     one_good_copy: bool
     ch2_repeat: bool
     channels: tuple[AnalogCalChannel, AnalogCalChannel]
+    raw: bytes = field(default=b"", repr=False, compare=False)
 
 
 def decode_analog_cal(payload: bytes) -> AnalogCal:
@@ -2489,6 +2546,7 @@ def decode_analog_cal(payload: bytes) -> AnalogCal:
         one_good_copy=bool(flags & 0x20),
         ch2_repeat=bool(flags & 0x40),
         channels=(channels[0], channels[1]),
+        raw=bytes(payload),
     )
 
 
@@ -2594,6 +2652,8 @@ class Dio34Status:
         high4: Level of port 4.
         overflow_episodes: Times edges came faster than they can be
             recorded.
+        raw: The payload as it came (not compared), for a tool that shows
+            the record's version byte or its flag bytes.
     """
 
     present: bool
@@ -2604,6 +2664,7 @@ class Dio34Status:
     high3: bool
     high4: bool
     overflow_episodes: int
+    raw: bytes = field(default=b"", repr=False, compare=False)
 
 
 def decode_dio34(payload: bytes) -> Dio34Status:
@@ -2626,6 +2687,7 @@ def decode_dio34(payload: bytes) -> Dio34Status:
         high3=bool(c.u8()),
         high4=bool(c.u8()),
         overflow_episodes=c.u16(),
+        raw=bytes(payload),
     )
 
 
@@ -2718,12 +2780,15 @@ class ControllerInfo:
         mac: Controller MAC address ``"AA:BB:..."``, or None if not reported.
         features: The feature list that follows the MAC address (empty for
             firmware that sends none).
+        raw: The payload as it came (not compared). 2 bytes: no MAC address;
+            8: no feature list; 9 and more: a list, which can be empty.
     """
 
     protocol_version: int
     capabilities: Capability
     mac: str | None
     features: Feature = Feature(0)
+    raw: bytes = field(default=b"", repr=False, compare=False)
 
 
 def decode_controller_info(payload: bytes) -> ControllerInfo:
@@ -2740,12 +2805,14 @@ def decode_controller_info(payload: bytes) -> ControllerInfo:
     c = _Cursor(payload, "controller info")
     version, caps = c.u8(), c.u8()
     if c.remaining == 0:
-        return ControllerInfo(version, Capability(caps), None)
+        return ControllerInfo(version, Capability(caps), None, raw=bytes(payload))
     mac = ":".join(f"{b:02X}" for b in c.raw(6))
     features = 0
     if c.remaining:
         features = int.from_bytes(c.raw(c.u8()), "little")
-    return ControllerInfo(version, Capability(caps), mac, Feature(features))
+    return ControllerInfo(
+        version, Capability(caps), mac, Feature(features), raw=bytes(payload)
+    )
 
 
 @dataclass(frozen=True)
@@ -3578,6 +3645,8 @@ class SdInfo:
         legacy_seek: SD diagnostic switch: legacy seek requested.
         no_same_index_skip: SD diagnostic switch: same-index skip disabled.
         legacy_seek_applied: Legacy seek is in force for the open file.
+        raw: The payload as it came (not compared), for a tool that shows
+            the record's version byte or its flag bytes.
     """
 
     mounted: bool
@@ -3591,6 +3660,7 @@ class SdInfo:
     legacy_seek: bool
     no_same_index_skip: bool
     legacy_seek_applied: bool
+    raw: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def capacity_bytes(self) -> int:
@@ -3613,10 +3683,22 @@ class SdInfo:
         return int.from_bytes(self.cid[9:13], "big")
 
 
+#: Version of the GET_SD_INFO record this library reads.
+SD_INFO_VERSION = 1
+
+
 def decode_sd_info(payload: bytes) -> SdInfo:
-    """Decode a GET_SD_INFO reply (also valid when the status reports no card)."""
+    """Decode a GET_SD_INFO reply (also valid when the status reports no card).
+
+    Raises:
+        ProtocolError: If the record is cut or has another version.
+    """
     c = _Cursor(payload, "SD info")
-    c.u8()  # schema version
+    version = c.u8()
+    if version != SD_INFO_VERSION:
+        raise ProtocolError(
+            f"SD info record version {version}, this library reads {SD_INFO_VERSION}"
+        )
     flags = c.u8()
     card_type, fat_type = c.u8(), c.u8()
     sectors, cluster = c.u32(), c.u32()
@@ -3635,6 +3717,7 @@ def decode_sd_info(payload: bytes) -> SdInfo:
         legacy_seek=bool(diag & 0x01),
         no_same_index_skip=bool(diag & 0x02),
         legacy_seek_applied=bool(diag & 0x04),
+        raw=bytes(payload),
     )
 
 

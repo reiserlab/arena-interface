@@ -34,6 +34,7 @@ from .errors import (
     UnsupportedCommand,
 )
 from .messages import (
+    OPERATING_MODES,
     ActiveRows,
     AnalogCal,
     AnalogCalChannel,
@@ -56,6 +57,7 @@ from .messages import (
     Health,
     HealthLoad,
     MetronomeStatus,
+    OperatingModeSettings,
     OperatingModeStatus,
     PanelDiag,
     PanelEntry,
@@ -178,6 +180,8 @@ __all__ = [
     "NotSent",
     "PanelCheck",
     "OperatingMode",
+    "OPERATING_MODES",
+    "OperatingModeSettings",
     "OperatingModeStatus",
     "PanelDisplayMode",
     "PanelEntry",
