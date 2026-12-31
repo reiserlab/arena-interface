@@ -176,6 +176,11 @@ def _enum(cls: type[IntEnum], value: int, name: str) -> IntEnum:
     if isinstance(value, Enum) and not isinstance(value, cls):
         # A member of another enumeration has a number too, but not this meaning.
         raise ValueError(f"{name} must be one of {choices}; got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int):
+        # True is 1 and 2.0 is 2 for an enumeration: a mistake, not a choice.
+        raise TypeError(
+            f"{name} must be a {cls.__name__} or an int, got {type(value).__name__}"
+        )
     try:
         return cls(value)
     except ValueError:

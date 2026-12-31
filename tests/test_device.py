@@ -691,8 +691,9 @@ def test_operating_mode_rejects_other_values(dev: Device, ctrl: FakeController) 
     sent = len(ctrl.received)
     with pytest.raises(ValueError):
         dev.operating_mode = 2  # type: ignore[assignment]
-    with pytest.raises(ValueError):
-        dev.operating_mode = None  # type: ignore[assignment]
+    for wrong in (None, True, 1.0, "STANDARD"):  # 1.0 and True are 1 for an enum
+        with pytest.raises(TypeError, match="OperatingMode or an int"):
+            dev.operating_mode = wrong  # type: ignore[assignment]
     # A member of another enumeration: PERSIST is 1, as TWO_PHOTON is.
     with pytest.raises(ValueError):
         dev.operating_mode = PanelDisplayMode.PERSIST  # type: ignore[assignment]
