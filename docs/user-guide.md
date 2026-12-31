@@ -240,6 +240,10 @@ manifest = dev.patterns.manifest()         # MANIFEST.bin (text=True: MANIFEST.t
 dev.patterns.format_card()                 # erases everything
 ```
 
+`overwrite=True` removes the old file before the new one is written, so an
+upload that is cut off can cost you the old file. Download it first if it
+is the only copy, and check the upload (`info`, or download and compare).
+
 !!! note
     Ids are positions in alphabetical order, so uploading, renaming and
     deleting can change the ids of other patterns. Every method that takes a
@@ -681,10 +685,11 @@ closed, when a trial ends and when your program ends. `dev.stop()` sets every
 output low (firmware with the brightness range; the PWM commands need that
 firmware). The controller's host timeout is only a last line of defense: it
 sets a PWM duty to 0 when the controller has received nothing from any
-computer for 10 s (`io.set_pwm_timeout()`). Any command renews it, also one
-from a sampling thread, a streamed frame, or another program on the Ethernet
-port, so it catches a computer that is gone, not a program that hangs while
-something else keeps talking. A level set with `set_digital_out` is not
+computer for the host timeout: 10 s after a start, `io.pwm().timeout_s`
+gives the value in force, and `io.set_pwm_timeout(0)` turns the watch off.
+Any command renews it, also one from a sampling thread and a streamed frame,
+so it catches a computer that is gone, not a program that hangs while one of
+its threads keeps talking. A level set with `set_digital_out` is not
 watched at all. A load that can overheat needs its own cutoff.
 
 After a `DeviceTimeout` on a command that sets an output, the output's state
@@ -807,7 +812,8 @@ make no further request before that (the controller refuses it).
 A controller that lost its power (a hard reset, a cable pulled) starts its
 event log anew. After `dev.reconnect()`, call `dev.telemetry.restart()`
 before you read the log again; without it the new records are taken for
-ones already read.
+ones already read. The two calls are not one step: a thread that reads the
+log must be stopped before the reconnect and started after the restart.
 
 Each of these calls is one request on the same link as the display commands,
 and the controller records every command in its telemetry ring. Read them
@@ -913,7 +919,7 @@ display:
 
 ```python
 want = (1000, 2000, 0, 0)
-for n in range(1, 21):
+for n in range(1, 21):  # the 20 panels of a 2 x 10 arena: every panel of yours
     now = dev.panels.trigger_settings(n)
     if not (now.applied and now.table_set and now.rising_edge
             and now.windows == want):

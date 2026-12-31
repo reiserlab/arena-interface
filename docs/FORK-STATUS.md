@@ -1,11 +1,11 @@
 # Fork status
 
 State of `reiserlab/arena-interface` (branch `fw-1.0-update`) against Will Dickson's
-`arena-interface` at `2f0f248`, written 2026-12-30. The goal of the branch: bring the
+`arena-interface` at `2f0f248`, written 2026-12-31. The goal of the branch: bring the
 library up to the G6 controller firmware that is about to become 1.0 (firmware branch
-`claude/fw-modes-range-54bd3d`, commit `27107ae`), so that it can be the lab's one Python
-interface. Nothing here has run against hardware. The code is at commit `6e29257`; this
-note is the commit after it. It is kept out of the built documentation site (`exclude_docs`).
+`claude/fw-modes-range-54bd3d`, commit `27107ae`; the bench controller ran `4e66698`,
+whose source is the same), so that it can be the lab's one Python interface. This note is
+kept out of the built documentation site (`exclude_docs`).
 
 ## What changed against upstream `2f0f248`
 
@@ -28,6 +28,26 @@ One commit per subject, oldest first, so that pieces can be offered upstream:
 | `b957c85` | A trace function is given all traffic as bytes; a port object of the caller is supported |
 | `b99610a` | Staying in step after a failed exchange: a wait for a quiet line after a timeout, `resync()`, and a closed port where the next bytes cannot be understood |
 | `6e29257` | `Device.send_raw`: a command as bytes, the reply as it is (for tests of the controller) |
+| `254b8a4` | This note |
+| `e65e34b` | Host-paced playback stays on time when a wait lasts longer than asked |
+| `7c93b65` | Hardware tests: the playback tests bring their own 100-frame pattern |
+| `13423e2`, `8b26f92` | Build with hatchling; the development environment moves from uv to pixi (`pixi run ci`) |
+| `8e4b9d5` | Raw counts of the analog inputs (0xA5) |
+| `222667c` | Health: the watchdog timer sections (record versions 3 to 5) |
+| `97090d4` | One panel's reply counters and tail record (0xD4, 0xD8 with a panel number) |
+| `2308e2c` | One panel's diagnostics record (0xD6) |
+| `260dff8` | What the analog inputs sample and log (0x90, 0x91) |
+| `1256eef` | Telemetry: a catch-up reads for at most a second |
+| `7a9699f` | I2C jack: write to and read from a device (0xB1) |
+| `0bf9610` | Simulator: analog log stamps evenly spaced |
+| `8430d12` | Request builders: an enumeration value must be a member or an int |
+| `66e3e39` | Recovery from a timeout with a marker request (see "Known limits") |
+| `c92c216` | Active panel rows: set and erase (0xD3) |
+| `13a4fbf` | USB-C power: start, stop and choose the supply (0x9A) |
+| `de89e18` | Analog inputs: take and store the two-point calibration (0xA6) |
+| `346aa9c` | Transport: every command that timed out is remembered when only the quiet line was known |
+| `eeb9c15` | Panel settings: read a page (0xDC), set and erase the scan table (0xDD), the Triggered table (0xDF) and the label (0xD9) |
+| `9698c2a` | Connecting waits 0.3 s before its first request, which lowers the risk that the request completes a command that was cut off |
 
 Decisions that differ from upstream on purpose:
 
@@ -39,18 +59,33 @@ Decisions that differ from upstream on purpose:
   are still read: a 4-byte GET_ANALOG_IN reply and a GET_PATTERN_INFO reply without flags.
 - **Nothing new is sent that a build may lack.** An opcode a build does not know lights
   the error pattern and ends a display, so every command added here names the feature bit,
-  capability or flag it needs. This is about the controller: an identity sweep can still
-  make panels with older panel firmware show their error display. `Device.send_raw` is the
-  one way around the check, for tests of the controller.
+  capability or flag it needs. This is about the controller: an identity sweep, a panel
+  query and a panel write can still make panels with older panel firmware show their error
+  display (PE04), because the controller cannot tell which firmware a panel runs.
+  `Device.send_raw` is the one way around the check, for tests of the controller.
+- **pixi** in place of uv, as in the lab's other repositories (decided 2026-12-30).
 - American spelling.
+
+Changes a caller of the upstream library will notice:
+
+- A value that is no member and no int where an enumeration is expected raises `TypeError`
+  (a bool or a float used to be sent as a choice; other values raised `ValueError`).
+- `show_frame()` without a loaded pattern raises `ValueError` and sends no frame command
+  (the controller's refusal used to come back as `CommandError`). For a pattern that was
+  not opened through this object the library first asks the controller whether one is
+  open (GET_HEALTH, GET_FRAME_POSITION).
+- `resync()` can raise `DeviceTimeout`, and a part of a reply that is never completed
+  closes the connection.
+- `stop()` raises `DeviceTimeout` when it could not be confirmed, also when it was sent.
+- Connecting, and each port that is probed, takes 0.3 s longer.
 
 ## Firmware commands
 
 Covered: 81 commands, which is every command of the firmware's `commands.h` except those
 below. "Covered" means: a function that builds the request, a decoder where the reply is a
 record, a `Device` method, a reply from the simulated controller, and tests against it. It
-does not mean tried on a controller. The 42 commands the bring-up test uses (list of
-2026-12-30) are all covered.
+does not mean tried on a controller (see the next section). The 42 commands the bring-up
+test uses (list of 2026-12-30) are all covered.
 
 Not covered:
 
@@ -61,30 +96,56 @@ Not covered:
 | 0x1B, 0x1C | SET/GET_PANEL_DISPLAY_MODE | names kept, never sent: the operating mode replaced them |
 | 0x06, 0x71, 0x73, 0xC0, 0xC7 | dropped or reserved in the firmware | nothing to cover |
 
-## What was not tested
+## What was tested, and what was not
 
-- **Everything on hardware.** No serial port was opened; the tests marked `hardware` did
-  not run. The tests use the simulated controller of `arena_interface.testing`, which was
-  extended by hand from the firmware source, or scripted ports and bytes written by hand. Where the simulated controller and the
-  firmware differ, the tests do not show it.
-- The shared command and reply bytes (`tests/test_wire_vectors.py`) come from the
-  JavaScript tools and their simulated controller, not from a controller.
-- The measured timing tables in `docs/PROTOCOL.md` are from older firmware.
+On the bench controller (2026-12-30, firmware `4e66698`, 2 x 10 arena, USB serial; logs
+with the session notes, not in the repository):
 
-Checks at the head of the branch: `uv run pytest` (843 passed, 1 skipped, 19 hardware
-tests deselected), `uv run ruff check .`,
-`uv run mypy src` and `uv run mkdocs build --strict` pass.
+- The hardware tests of `tests/test_hardware.py`: 18 passed, 1 skipped (`pixi run` with
+  the port given), on the working tree that was committed a minute later as `8b26f92`;
+  with the analog loopback cable, the 4 analog tests, on the tree that became `8e4b9d5`.
+  The library and the tests changed after both runs; they were not run again.
+- Reads only, by hand: the health record (version 6), the raw analog counts (0xA5), one
+  panel's reply counters and tail record (0xD4, 0xD8).
 
-## Open questions (for Michael)
+Not tried on a controller:
 
-1. **uv or pixi.** The library uses uv; the lab's other repositories use pixi.
-2. **Two simulated controllers.** Python here (`arena_interface.testing`), JavaScript in
-   webDisplayTools. Keep both, or make one the reference and drive it from both sides
-   (the bring-up already talks to the JavaScript one through a Node process).
-3. **Name.** Package `arena_interface`, repository `arena-interface`: keep, or rename for
-   G6.
-4. **What to offer upstream**, and when to tell Will about the fork.
-5. **Places where firmware and JavaScript disagree** (the library follows the firmware;
+- One panel's diagnostics (0xD6), the analog input configuration (0x90, 0x91), the I2C
+  transfer (0xB1), setting the active rows (0xD3), the USB-C power commands (0x9A), the
+  analog calibration (0xA6), and the panel settings (0xDC pages, 0xDD, 0xDF, 0xD9). The
+  commands that write (rows, power, calibration, panel tables and labels) were held back
+  on purpose: they change what the controller or a panel stores.
+- The recovery after a timeout (the marker), and the wait before the first request of a
+  connection. Their tests use scripted ports and the simulated controller with late or
+  missing replies and with commands that were cut off.
+- Python 3.11 (the environment runs one Python version).
+
+The other tests use the simulated controller of `arena_interface.testing`, which was
+extended by hand from the firmware source, or scripted ports and bytes written by hand.
+Where the simulated controller and the firmware differ, the tests do not show it. The
+shared command and reply bytes (`tests/test_wire_vectors.py`) come from the JavaScript
+tools and their simulated controller, not from a controller. The measured timing tables in
+`docs/PROTOCOL.md` are from older firmware.
+
+Checks at the head of the branch: `pixi run ci` (lint, format, types, 1019 tests, the
+hardware tests left out, the documentation build and the wheel) passes.
+
+## Decisions and open questions (for Michael)
+
+Decided on 2026-12-30: this fork is to be the lab's one Python interface; pixi; two
+simulated controllers for now (Python here, JavaScript in webDisplayTools), with one for
+both wanted later.
+
+Open:
+
+1. **One simulated controller.** Make one the reference and drive it from both sides (the
+   bring-up already talks to the JavaScript one through a Node process), or keep two and
+   compare them with shared byte vectors as now.
+2. **Home and name.** Package `arena_interface`, repository `arena-interface`: keep, or
+   move into pyDisplayTools under a G6 name. `[project.urls]` and the README still point
+   at the upstream repository.
+3. **What to offer upstream**, and when (Will has not been told of the fork by this work).
+4. **Places where firmware and JavaScript disagree** (the library follows the firmware;
    read in webDisplayTools at `b8a3c5a`, branch `claude/bringup-lab391`):
     - `pat-encoder.js` writes duty 128 into new patterns, and `decodePatternInfo` calls
       the stored byte `dutyCycle`. The firmware reads it as a range and refuses a pattern
@@ -102,11 +163,44 @@ tests deselected), `uv run ruff check .`,
       simulated controller does not know GET_REFRESH_RATE (0x17), has no manifest files
       for 0x8C, and answers `[02 16 00]` (SET_REFRESH_RATE, one byte short) with "refresh
       rate must not be 0" where the firmware answers "Expected [03 16 hz_lo hz_hi]".
-6. **Library choices to confirm:** range 2 as the default for patterns made by the library;
-   a stored value 1 to 6 cannot be told from an old duty value; `PanelDisplayMode` stays
-   as the type of the panel display mode in the operating-mode record, and can no longer
-   be set by itself; PWM needs both the PWM and the range feature bit (older builds had
-   the two PWM opcodes the other way round).
+5. **A checked way to configure panels.** The library has the single steps (read a page,
+   write a table or a label, one result a panel). A procedure on top of them is not
+   written: read and keep every panel's settings with its chip id, write, read back,
+   report the panels that differ, and put a panel back from the record. The Triggered
+   table needs the read-back before every Triggered display (the user guide has the
+   loop). Worth having before labels and tables are written on real panels.
+6. **Library choices to confirm:** range 2 as the default for patterns made by the
+   library; a stored value 1 to 6 cannot be told from an old duty value; scan mode 0 is
+   named `PanelScanMode.ONE_TYPE` after the panel firmware (the controller's text says
+   "legacy"); the trigger edge has no default in `set_trigger_table`; `PanelDisplayMode`
+   stays as the type of the panel display mode in the operating-mode record, and can no
+   longer be set by itself; PWM needs both the PWM and the range feature bit (older builds
+   had the two PWM opcodes the other way round).
+
+## Firmware follow-ups this work turned up
+
+None of these is fixed here; each would remove a limit listed below.
+
+- A request number in the reply (or an echo command with a nonce) would replace the whole
+  marker recovery.
+- A request held in part is dropped after 250 ms (`SerialManager`), and within that
+  time the next bytes complete it, also into a command that stores something. The library
+  now keeps away for 0.3 s when it connects. That is no proof: `serviceUsb` reads new
+  bytes, and starts its clock anew, before it looks at the time, so a controller that was
+  busy for longer (a step of a panel sweep, 3.4 s) completes the old request with the new
+  bytes. Checking the time before reading would close that; a way for a host to reset the
+  parser, or a check byte over a request, would close the rest.
+- An upload that was cut off takes whatever comes next as the rest of the file (the old
+  file is removed before the new one is written).
+- The reply to a panel query (0xDC, 0xD6) does not name its panel, and the reply to a
+  panel write names only its range.
+- GET_FRAME_POSITION gives the frame count of a pattern that was closed.
+- The analog calibration has no owner and cannot be restored: a commit that carries the
+  counts it expects, and a command that writes points.
+- A boot number in the telemetry reply, so that a host can tell a new log from the old.
+- A failed store of the active rows can leave the new rows for the next start.
+- A panel write (0xDD, 0xDF, 0xD9) and a panel query go to panels whose firmware may lack
+  them; the controller has no record of what a panel's firmware can do.
 
 ## Known limits and follow-ups
 
@@ -120,84 +214,158 @@ Transport and device:
   an LED scan running), and sends the one whose command did not time out itself, so the
   answer cannot be the late reply. If a marker is not answered, the next command sends
   the other one (a controller that was away for a moment never saw the first). What
-  remains: with both markers unanswered every command fails until one is answered or
-  until `reconnect()` (`stop()` is sent all the same, and so is ALL_OFF at closing; a
-  marker sent before such a command proves nothing about it, so another follows); when
-  part of a reply came and the rest does not follow, the connection is closed, because
-  that rest could later be read as replies; firmware that does not report
-  its version has one marker only (GET_CONTROLLER_INFO), and so has a `Transport` given
-  one `marker=`: when no marker can serve, the quiet line is all the library goes by, as
-  before (and that marker stays out of use from then on, since a late reply of its
-  command would pass for its answer), and so it is for a `Transport` without any; a recovery takes 0.3 s and more, in
-  which other threads wait; any command, the marker too, renews the PWM host timeout and
-  ends a block read. The write commands for active rows and the analog calibration also
-  check their own reply against what was asked. A request number in the firmware would
-  still be the better fix.
+  remains:
+    - With both markers unanswered every command fails until the marker sent last is
+      answered (an answer to the earlier one is not enough) or until `reconnect()`.
+      `stop()` is sent all the same, and so is ALL_OFF at closing; a marker sent before
+      such a command proves nothing about it, so another follows.
+    - A stop has no time limit it is sure to keep. After a timeout it waits like any
+      command: up to 3 s for a quiet line, up to 5 s for the marker, and for the lock if
+      another thread holds it. Only when a marker is unanswered is it sent without those
+      waits (0.5 s for its reply). It is not sent when the line never goes quiet or when
+      the connection was closed. A load that must go off needs its own cutoff.
+    - Single bytes that cannot start a reply, and replies too short to be one, are
+      dropped and reading goes on. The connection is closed when part of a reply came and
+      the rest does not follow during a recovery, or when more bytes are held than a reply
+      or a text line can have, because what follows could be read as replies.
+    - Firmware that does not report its version has one marker only
+      (GET_CONTROLLER_INFO), and so has a `Transport` given one `marker=`. When no marker
+      can serve, the quiet line is all the library goes by, as before; that marker then
+      stays out of use, since a late reply of its command would pass for its answer. So
+      it is for a `Transport` without any marker.
+    - A recovery takes 0.3 s and more, in which other threads wait; a `finally` that
+      sends a command waits for it too. Any command, the marker too, renews the PWM host
+      timeout and ends a block read.
+    - Raw file bytes still on their way are not covered. A request the controller holds
+      in part is covered in the usual case only: it drops such a request after 250 ms,
+      and the library sends nothing for 0.3 s before a marker and before the first
+      request of a connection. A controller that is busy for longer than that still takes
+      the next bytes as the rest (see the firmware follow-ups). A reply to a command the
+      library did not send is logged ("skipping stale response"), not raised.
+  The write commands for active rows, the analog calibration and the panel settings also
+  check their own reply against what was asked.
 - The analog calibration has no owner in the controller: it holds one pair of points for
   each input, and a commit stores what is held. The library commits only points it
   sampled on its own connection, but a second connection or program can replace a point
-  between the sample and the commit; the library then sees
-  it only in the record after the commit, when the points are stored. Calibrate with one
-  program connected. A commit that carries the counts it expects would close this in the
-  firmware. A stored calibration cannot be put back (no command writes points).
+  between the sample and the commit; the library then sees it only in the record after the
+  commit, when the points are stored. Calibrate with one program connected. A stored
+  calibration cannot be put back (no command writes points).
 - A controller that lost its power starts its event log anew, and the library cannot tell
   that from a reset: the program must call `telemetry.restart()` after the reconnect and
-  before any read of the log. A boot number in the telemetry reply would let the library
-  do it by itself.
+  before any read of the log, and no other thread may read the log in between (the two
+  calls are not one step). Records of the new run whose numbers are below the old cursor
+  are otherwise skipped as already read.
+- The pattern counts as open or closed as this connection knows it. Another connection
+  that sets the row count the controller already has closes the pattern without this
+  object noticing; `show_frame` is then refused by the controller.
+- `arena_shape` of a closed device is the shape last known. A background player
+  (`start_frames`, `start_images`) is not stopped by `stop()` or by a row change: stop the
+  player first.
+- A panel write (`set_scan_table` and the others) returns also when panels did not take
+  the setting: the result says so for each panel, and a panel that is not `OK` is not
+  known to be as before. Nothing brings back what a panel held: the caller reads and
+  keeps the tables and labels first. After a timeout of the write the library tries to
+  send dark frames (ALL_OFF, after the recovery); when that fails too, the error carries
+  a note and the panels may still show the last frame. What they hold is not known in
+  either case. The reply to a write names its range and
+  nothing else, so when only the quiet line was known after such a timeout (no marker
+  could serve), further writes of that command are refused until the connection is made
+  anew. A write holds the device lock for up to 10 s, and the recovery after it for
+  about 5 s more: a stop from another thread waits. The reply has room for the results
+  of the arenas of today, not for more than about 190 panels. Whether a Triggered table
+  fits a line period is checked nowhere. One program at a time should write to the
+  panels.
+- A panel query and a panel write are sent to whatever panel is there: nothing checks
+  that the panel's firmware has them. `panels.identity(n)` does not check the panel it
+  gets against a sweep.
 - A timeout on a set command leaves the outcome unknown.
 - A write that times out, and a file transfer that breaks off after it was started (not
   one the controller refuses), close the connection: the next bytes could not be
-  understood. Connecting again completes a short command that was cut off, not a stream
-  frame or an upload.
+  understood. Connecting again waits 0.3 s first, at every connection and for every port
+  that is probed, so that a controller that is not busy has dropped a command or stream
+  frame that was cut off; an upload that was cut off is not covered. A failed upload can
+  leave `pattern.temp` on the card.
 - `reconnect()` opens a serial port by name; it does not work for a `Device` built on a
-  port object of the caller.
+  port object of the caller. `reconnect(timeout)` is not a strict deadline.
 - The trace function runs inside the exchange, so a slow one delays a display paced by the
   computer; text between two commands is reported with the next command; ports that are
   only probed are not traced.
 - `Transport.close()` does not wait for an exchange in another thread (as upstream).
 - `Device.send_raw` sends what it is given: nothing checks whether the build has the
   command.
-- `reconnect(timeout)` is not a strict deadline.
-- The telemetry cursor is kept across a power cycle: records of the new run whose numbers
-  are below the old cursor are then skipped as already read.
-- Background playback is not stopped by `Device.stop()`: the player's next frame turns the
-  display on again. Stop the player first.
 - `stop()` raises if Analog Out does not answer; the output then keeps its voltage.
 - A block download holds the device lock for the whole file and has no overall deadline:
-  another thread cannot send Stop until it ends.
+  another thread cannot send Stop until it ends. A telemetry stream holds the lock for
+  each block.
+- Host-paced playback: a stall longer than one period during the pacing wait is made up
+  by the frames that follow; the pacing wait spins for its last part (CPU); verified
+  playback does not say whether every frame was checked.
 
 Commands:
 
 - No reader that follows the analog samples continuously (the caller pages with
   `AnalogSamples.following`); no helper that waits for a panel sweep to finish.
-- Tail and reply records do not page (48 and 63 panels at most).
+- Tail and reply records do not page (48 and 63 panels at most). A summary and a one-panel
+  record are two readings, taken at different times.
 - Direction, period and host timeout of Digital IO 3/4 are shared by both ports; the
   library documents one owner and does not enforce it. The PWM host timeout is not a
-  watchdog for a program that hangs while another program still talks to the controller.
+  watchdog for a program that hangs while another program still talks to the controller:
+  any read renews it.
 - Upload checks the range byte of every row, which is stricter than playback.
 - GET_ACTIVE_ROWS (0xD2) is not in the firmware's list of commands that leave an LED scan
   running; the library does not know about LED scans.
+- Replies to I2C scans and transfers that come late are dropped by the recovery like any
+  other; a scan that is still running holds the next command's reply.
+- Telemetry state kinds 16, 17 and 19 to 22 have no names yet.
+
+Tests and packaging:
+
+- The hardware tests write and delete `zz_hwtest.pat` and `00_hwtest.pat` on the card. A
+  file of the rig with one of those names is overwritten and deleted: the tests do not
+  check whose it is. On an empty card `test_open_loop_trial_with_duration` fails.
+- The source distribution holds `docs/`, this note included (the site leaves it out).
+  Decide before a release whether it should.
+- numpy and pyserial are listed in both the project and the pixi dependencies.
+- The tests connect without the 0.3 s wait (`conftest.py` at the root sets it to 0,
+  except for tests marked `connect_wait` or `hardware`).
+- The decoder, the simulated controller and the tests share one layout of the panel
+  diagnostics record and of the panel settings pages; no record captured from a panel
+  checks it yet.
 
 Reviews: every commit of this branch had a Codex review of the working tree before it was
 made (standard and adversarial pass); what they found was fixed or is listed here. The
+recovery change went through six passes; the fixes of the sixth were checked by tests and
+the full check run, not by a seventh pass. The panel settings change went through two (the
+second found that a late settings page could be taken for another panel's); the fixes of
+the second were checked by tests and the full check run. The wait at connecting went
+through one, and so did this note (it found statements here that promised more than the
+code does: the stop, the markers, the dark frames). What the reviews raised and this
+branch did not change is in this list. The
 reports are local files (`.codex-review/`, not committed), so a fresh clone cannot check
 this; the tests are what a clone can run.
 
-Simulated controller: no edge records (kind 15); loopback samples use the present output
-level; the PWM host timeout is evaluated at the next byte from the host; an SD transfer does
-not refuse 0xD0 and 0x8C; QWIIC is off by default (a board without the jack), and the
-analog calibration capability is too (a test turns it on); the simulated readings in
-millivolts do not follow a stored calibration (they are the voltages a test sets), and a
-simulated calibration sample has no noise; a logged analog sample is
-the input at the start of its interval, not a mean, and samples are counted as lost only
-after 2000 intervals with no byte from the host; a simulated I2C device is a file of 256
-registers (an invention: it answers at once and never stretches a transfer); the simulated panel diagnostics record is built with the layout
-the decoder reads (no record captured from a panel yet); the simulated USB-C negotiation
-follows the firmware's states (the reply is the status of the moment, a further request is
-refused while one runs), but the source has always answered by the next read of the power
-input (`pd_source`: accepts, rejects, silent), and a hard reset does not restart the
-simulated arena (`power_cycle()` does); SET_ACTIVE_ROWS and SET_ANALOG_CAL are not refused
-during an SD transfer.
+Simulated controller: it is never busy, so it drops a command that was cut off on time,
+which a controller does only while its main loop runs; no edge records (kind 15); loopback
+samples use the present output level; the PWM host timeout is evaluated at the next byte
+from the host; an SD transfer does not refuse 0xD0 and 0x8C; QWIIC is off by default (a
+board without the jack), and the analog calibration capability is too (a test turns it
+on); the simulated readings in millivolts do not follow a stored calibration (they are the
+voltages a test sets), and a simulated calibration sample has no noise; a logged analog
+sample is the input at the start of its interval, not a mean, and samples are counted as
+lost only after 2000 intervals with no byte from the host; a simulated I2C device is a
+file of 256 registers (an invention: it answers at once and never stretches a transfer);
+the simulated panel diagnostics record and settings pages are built with the layout the
+decoder reads, and a simulated panel's store, read-back results and configuration checksum
+follow the panel firmware source at `21124ca` (a table is in force before it is stored;
+one failure flag for each record), not a panel; a simulated panel that cannot write its
+flash fails every erase, also with nothing stored; `restart_panels()` also drops the
+controller's identity records, which a controller would not do by itself; a simulated
+panel write takes no time; the simulated USB-C negotiation follows the firmware's states
+(the reply is the status of the moment, a further request is refused while one runs), but
+the source has always answered by the next read of the power input (`pd_source`: accepts,
+rejects, silent), and a hard reset does not restart the simulated arena (`power_cycle()`
+does); SET_ACTIVE_ROWS and SET_ANALOG_CAL are not refused during an SD transfer; summary
+counters and per-panel counters of the reply check are kept apart.
 
 Commits: the I/O commit (`c5bec7d`) covers five command families and could be split before
 it is offered upstream.

@@ -2850,9 +2850,8 @@ class IO:
         from any computer for the host timeout (10 s after a start, see
         ``set_pwm_timeout``). That catches a computer that is gone. It does
         not catch a program that still talks to the controller: any command
-        renews the timeout, also one from a sampling thread, a streamed
-        frame, or another program on the Ethernet port. A load that can
-        overheat needs its own cutoff.
+        renews the timeout, also one from a sampling thread and a streamed
+        frame. A load that can overheat needs its own cutoff.
 
         Args:
             port: 3 or 4, with ``duty``.
