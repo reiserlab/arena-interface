@@ -46,7 +46,7 @@ Decisions that differ from upstream on purpose:
 
 ## Firmware commands
 
-Covered: 77 commands, which is every command of the firmware's `commands.h` except those
+Covered: 81 commands, which is every command of the firmware's `commands.h` except those
 below. "Covered" means: a function that builds the request, a decoder where the reply is a
 record, a `Device` method, a reply from the simulated controller, and tests against it. It
 does not mean tried on a controller. The 42 commands the bring-up test uses (list of
@@ -56,8 +56,6 @@ Not covered:
 
 | Opcode | Command | Why |
 |---|---|---|
-| 0xD9 | SET_PANEL_INFO | not yet done (writes panel labels) |
-| 0xDC, 0xDD, 0xDF | panel bank and trigger windows | not yet done (0xDC reads; 0xDD and 0xDF write panel settings) |
 | 0xD7 | PANEL_RAW | left out: bench builds only |
 | 0xDA, 0xDB | LED scan | left out: provisional, bench only |
 | 0x1B, 0x1C | SET/GET_PANEL_DISPLAY_MODE | names kept, never sent: the operating mode replaced them |

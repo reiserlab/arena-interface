@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import datetime
 import struct
 import threading
 import time
@@ -51,7 +52,14 @@ from arena_interface import device as device_module
 from arena_interface import messages as m
 from arena_interface._crc import crc16_ccitt_false
 from arena_interface.device import IO
-from arena_interface.protocol import GrayLevel, Opcode, PdState, stream_frame_size
+from arena_interface.protocol import (
+    GrayLevel,
+    Opcode,
+    PanelScanMode,
+    PanelWriteResult,
+    PdState,
+    stream_frame_size,
+)
 from arena_interface.testing import FakeController, FakePort, make_test_pattern
 from arena_interface.transport import Transport
 
@@ -2967,3 +2975,348 @@ def test_frame_count_is_asked_again_after_a_change_to_the_card(
     show()
     dev.patterns.format_card()
     assert dev._frame_count is None
+
+
+# -- panel settings -----------------------------------------------------------
+
+_TABLE = (7700, 9900, 16100, 11300)  # the table a panel's firmware starts with
+_OTHER = (5000, 6000, 7000, 8000)
+
+
+def test_panel_settings_are_read_from_the_panel(
+    dev: Device, ctrl: FakeController
+) -> None:
+    scan = dev.panels.scan_settings(3)
+    assert scan.applied and (scan.active_mode, scan.active_windows) == (1, _TABLE)
+    trigger = dev.panels.trigger_settings(3)
+    assert not trigger.table_set and trigger.windows == (2567, 3300, 5367, 3767)
+    label = dev.panels.label(3)
+    assert (label.panel_type, label.serial) == (5, 1003)
+    assert label.date == datetime.date(2026, 12, 19)
+    assert ctrl.received[-3:] == [
+        m.get_panel_bank_windows(3).frame,
+        m.get_panel_bank_windows(3, 1).frame,
+        m.get_panel_bank_windows(3, 2).frame,
+    ]
+    assert ctrl.panel_queries == [3, 3, 3]
+    # What the last sweep read is the same.
+    dev.panels.scan(PanelScan.IDENTITY)
+    assert dev.panels.identity(3).scan == scan
+
+
+def test_panel_settings_of_a_panel_without_a_reply(
+    dev: Device, ctrl: FakeController
+) -> None:
+    """The panel may wait to be read: dark frames follow, as for diagnostics."""
+    ctrl.panels_without_settings = {4}
+    for read in (
+        dev.panels.scan_settings,
+        dev.panels.trigger_settings,
+        dev.panels.label,
+    ):
+        sent = len(ctrl.received)
+        with pytest.raises(CommandError, match="no valid reply"):
+            read(4)
+        assert len(ctrl.received) == sent + 2
+        assert ctrl.received[-1] == m.all_off().frame
+    # Panel firmware with the scan table only: the other pages are refused
+    # by the library, which knows the page by its format.
+    ctrl.panels_without_pages = {5}
+    assert dev.panels.scan_settings(5).active_windows == _TABLE
+    with pytest.raises(ProtocolError, match="does not have this page"):
+        dev.panels.trigger_settings(5)
+    with pytest.raises(ProtocolError, match="does not have this page"):
+        dev.panels.label(5)
+
+
+def test_set_and_erase_panel_tables(dev: Device, ctrl: FakeController) -> None:
+    written = dev.panels.set_scan_table(1, 4, 0, _OTHER)
+    assert written.ok and (written.first, written.last) == (1, 4)
+    assert ctrl.received[-1] == m.set_panel_bank_windows(1, 4, 0, _OTHER).frame
+    scan = dev.panels.scan_settings(2)
+    assert (scan.active_mode, scan.active_windows) == (0, _OTHER)
+    assert scan.stored_windows is None
+    assert dev.panels.set_scan_table(
+        1, 4, PanelScanMode.BANK_WINDOWS, _OTHER, store=True
+    ).ok
+    assert dev.panels.scan_settings(2).stored_windows == _OTHER
+    assert dev.panels.erase_scan_table(1, 4).ok
+    assert dev.panels.scan_settings(2).active_is_build_default
+    # The Triggered table, and the edge that every call sets with it.
+    windows = (1000, 2000, 0, 0)
+    assert dev.panels.set_trigger_table(1, 4, windows, rising_edge=True).ok
+    trigger = dev.panels.trigger_settings(4)
+    assert trigger.table_set and trigger.rising_edge and trigger.windows == windows
+    assert dev.panels.set_trigger_table(1, 4, windows, rising_edge=False).ok
+    assert not dev.panels.trigger_settings(4).rising_edge
+    assert dev.panels.erase_trigger_table(1, 4).ok
+    assert not dev.panels.trigger_settings(4).table_set
+    # Checked before anything is sent.
+    sent = len(ctrl.received)
+    with pytest.raises(ValueError, match="at most 48000"):
+        dev.panels.set_scan_table(1, 4, 1, (20000, 20000, 8000, 1))
+    with pytest.raises(ValueError, match="window"):
+        dev.panels.set_trigger_table(1, 4, (45001, 0, 0, 0), rising_edge=False)
+    with pytest.raises(ValueError, match="four on-times"):
+        dev.panels.set_scan_table(1, 4, 1, (1, 2, 3))
+    with pytest.raises(ValueError, match="last must not be before first"):
+        dev.panels.erase_scan_table(4, 1)
+    with pytest.raises(TypeError, match="store"):
+        dev.panels.set_scan_table(1, 4, 1, _OTHER, store="no")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mode must be one of"):
+        # Another enumeration's 0 is not a scan mode.
+        dev.panels.set_scan_table(1, 4, PanelDisplayMode.ONESHOT, _OTHER)
+    with pytest.raises(TypeError, match="rising_edge"):
+        # Every call sets the edge with the table: say which.
+        dev.panels.set_trigger_table(1, 4, windows)  # type: ignore[call-arg]
+    assert len(ctrl.received) == sent
+    # Refused by the controller: a range beyond the arena, a display that runs.
+    with pytest.raises(CommandError, match="Panel range out of range"):
+        dev.panels.set_scan_table(1, 21, 1, _OTHER)
+    dev.all_on()
+    with pytest.raises(CommandError, match="Stop display") as busy:
+        dev.panels.set_trigger_table(1, 4, windows, rising_edge=False)
+    assert busy.value.status == ErrorCode.DISPLAY_ACTIVE
+    dev.all_off()
+
+
+def test_panel_label(dev: Device, ctrl: FakeController) -> None:
+    date = datetime.date(2027, 1, 5)
+    written = dev.panels.set_label(7, 6, 123456, date)
+    assert written.ok and written.results == (PanelWriteResult.OK,)
+    label = dev.panels.label(7)
+    assert (label.panel_type, label.serial, label.date) == (6, 123456, date)
+    assert dev.panels.set_label(7, 6, 5).ok
+    assert dev.panels.label(7).date is None
+    assert dev.panels.erase_label(7, 8).ok
+    assert not dev.panels.label(8).has_label
+    sent = len(ctrl.received)
+    with pytest.raises(ValueError, match="date"):
+        dev.panels.set_label(7, 6, 5, datetime.date(1999, 12, 31))
+    with pytest.raises(TypeError, match="date"):
+        dev.panels.set_label(7, 6, 5, "2027-01-05")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="serial"):
+        dev.panels.set_label(7, 6, 2**32)
+    assert len(ctrl.received) == sent
+
+
+def test_panel_write_reports_each_panel(dev: Device, ctrl: FakeController) -> None:
+    """The call returns when panels did not take the setting: read the result."""
+    ctrl.panels_without_pages = {2}
+    ctrl.panel_store_fails = {3}
+    written = dev.panels.set_trigger_table(1, 4, _OTHER, rising_edge=False, store=True)
+    assert not written.ok
+    assert written.failed == {
+        2: PanelWriteResult.PANEL_ERROR,
+        3: PanelWriteResult.STORE_FAILED,
+    }
+    assert (
+        ctrl.received[-1]
+        == m.set_panel_trig_windows(1, 4, _OTHER, rising_edge=False, store=True).frame
+    )
+    # A panel that gave no valid reply may wait to be read: dark frames.
+    ctrl.absent_panels = {4}
+    written = dev.panels.set_scan_table(4, 5, 1, _OTHER)
+    assert written.failed == {4: PanelWriteResult.NO_REPLY}
+    assert ctrl.received[-1] == m.all_off().frame
+    # What an identity sweep read of these panels is void after a write.
+    ctrl.absent_panels = ctrl.panels_without_pages = set()
+    dev.panels.scan(PanelScan.IDENTITY)
+    assert dev.panels.identity(1).read
+    dev.panels.erase_scan_table(1, 1)
+    assert dev.panels.identity(1).stale and dev.panels.identity(2).read
+
+
+def test_panel_write_reply_of_an_earlier_write(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late reply for another range is not taken for this write."""
+    ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+    with pytest.raises(DeviceTimeout):
+        dev.send_raw(m.set_panel_bank_windows(1, 2, 1, _OTHER).frame, timeout=0.05)
+    ctrl.response_delay = 0.0
+    # The answer to the marker comes after the late reply, which is dropped.
+    assert dev.panels.set_scan_table(3, 4, 1, _OTHER).ok
+    assert ctrl.received[-2] == m.get_firmware_version().frame
+    # Without a marker the quiet line is all there is to go by. A reply
+    # names its range and nothing else: one that came late for the same
+    # panels would pass for the reply to another write to them. So no
+    # write of the kind is sent until the connection is made anew.
+    dev._transport.marker = dev._transport.marker_alt = None
+    monkeypatch.setattr(m, "PANEL_WRITE_TIMEOUT", 0.05)
+    ctrl.response_delay = 0.6
+    with pytest.raises(DeviceTimeout):
+        dev.panels.set_scan_table(1, 2, 1, _OTHER, store=True)
+    ctrl.response_delay = 0.0
+    monkeypatch.setattr(m, "PANEL_WRITE_TIMEOUT", 2.0)
+    sent = len(ctrl.received)
+    for write in (
+        lambda: dev.panels.erase_scan_table(1, 2),
+        lambda: dev.panels.set_scan_table(3, 4, 1, _OTHER),
+    ):
+        with pytest.raises(DeviceTimeout, match="Nothing was sent: connect again"):
+            write()
+    assert len(ctrl.received) == sent
+    # The other kinds of write, and everything else, go on.
+    assert dev.panels.set_trigger_table(1, 2, _OTHER, rising_edge=False).ok
+    assert dev.panels.scan_settings(1).active_windows == _OTHER
+
+
+def test_panel_query_is_not_sent_while_a_reply_is_in_doubt(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A page of settings does not name its panel: a late one would pass."""
+    dev._transport.marker = dev._transport.marker_alt = None
+    monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 0.05)
+    ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+    with pytest.raises(DeviceTimeout):
+        dev.panels.label(1)
+    ctrl.response_delay = 0.0
+    monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 2.0)
+    sent = len(ctrl.received)
+    for query in (
+        lambda: dev.panels.label(2),
+        lambda: dev.panels.scan_settings(2),
+    ):
+        with pytest.raises(DeviceTimeout, match="Nothing was sent: connect again"):
+            query()
+    assert len(ctrl.received) == sent
+    # Queries of another command go on.
+    assert dev.panels.diagnostics(2) is not None
+
+
+def test_panel_query_after_a_timeout_with_a_marker(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The marker's answer says that the late page was dropped."""
+    monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 0.05)
+    ctrl.response_delay = 0.2
+    with pytest.raises(DeviceTimeout):
+        dev.panels.label(1)
+    ctrl.response_delay = 0.0
+    monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 2.0)
+    assert dev.panels.label(2).serial == 1002
+    assert dev.panels.label(3).serial == 1003
+
+
+def test_panel_write_reply_that_cannot_be_read(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the panels took is not known: a note, and dark frames."""
+    garbled = testing._resp(Opcode.SET_PANEL_BANK_WINDOWS, 0, bytes([1, 2, 5, 0]))
+    monkeypatch.setattr(ctrl, "_write_panels", lambda *args: garbled)
+    with pytest.raises(ProtocolError, match="panel write") as bad:
+        dev.panels.set_scan_table(1, 2, 1, _OTHER)
+    assert "may hold the setting in part" in "".join(bad.value.__notes__)
+    assert ctrl.received[-1] == m.all_off().frame
+
+
+def test_panel_write_reply_for_another_range(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The range of the reply is checked, whatever else guards the write."""
+    dev._transport.marker = dev._transport.marker_alt = None
+    monkeypatch.setattr(dev._transport, "reply_pending", lambda opcode: False)
+    ctrl.response_delay = 0.6  # later than the 0.3 s the library waits
+    with pytest.raises(DeviceTimeout):
+        dev.send_raw(m.set_panel_bank_windows(1, 2, 1, _OTHER).frame, timeout=0.05)
+    with pytest.raises(ProtocolError, match="asked for panels 3 to 4.*1 to 2"):
+        dev.panels.set_scan_table(3, 4, 1, _OTHER)
+    ctrl.response_delay = 0.0
+    time.sleep(0.5)  # the reply to that write comes in
+    dev.resync()
+    assert dev.panels.set_scan_table(5, 6, 1, _OTHER).ok
+
+
+def test_panel_write_without_a_reply_gets_dark_frames(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The controller may have written to some panels, and one may wait."""
+    monkeypatch.setattr(m, "PANEL_WRITE_TIMEOUT", 0.05)
+    ctrl.response_delay = 0.2
+    with pytest.raises(DeviceTimeout) as lost:
+        dev.panels.set_scan_table(1, 2, 1, _OTHER)
+    ctrl.response_delay = 0.0
+    assert "may hold the setting in part" in "".join(lost.value.__notes__)
+    # After the marker, whose answer says that the late reply was dropped.
+    assert ctrl.received[-2:] == [m.get_firmware_version().frame, m.all_off().frame]
+    # A refusal is no reason for dark frames: they would end the display.
+    dev.all_on()
+    with pytest.raises(CommandError, match="Stop display"):
+        dev.panels.set_scan_table(1, 2, 1, _OTHER)
+    assert ctrl.received[-1] != m.all_off().frame
+    assert ctrl._display_running()
+    dev.all_off()
+
+
+def test_panel_write_result_is_kept_when_the_dark_frames_fail(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctrl.absent_panels = {4}
+    send = dev._send
+
+    def no_dark_frames(req: m.Request, **kwargs: Any) -> Any:
+        if req.opcode == Opcode.ALL_OFF:
+            raise DeviceTimeout("no response to 0x00")
+        return send(req, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dev, "_send", no_dark_frames)
+        with pytest.raises(DeviceTimeout, match="0x00") as failed:
+            dev.panels.set_scan_table(3, 5, 1, _OTHER)
+    note = "".join(failed.value.__notes__)
+    assert "The write itself was answered" in note
+    assert "of panels 3 to 5, not as asked: panel 4 NO_REPLY" in note
+
+
+def test_panel_settings_are_not_sent_to_firmware_without_them() -> None:
+    ctrl = FakeController(features=Feature.RANGE | Feature.PANEL_INVENTORY)
+    with Device.open(simulate=ctrl) as dev:
+        sent = len(ctrl.received)
+        for call in (
+            lambda: dev.panels.scan_settings(1),
+            lambda: dev.panels.set_scan_table(1, 1, 1, _OTHER),
+            lambda: dev.panels.erase_scan_table(1, 1),
+        ):
+            with pytest.raises(UnsupportedCommand, match="PANEL_WINDOWS"):
+                call()
+        for call in (
+            lambda: dev.panels.trigger_settings(1),
+            lambda: dev.panels.label(1),
+            lambda: dev.panels.set_trigger_table(1, 1, _OTHER, rising_edge=False),
+            lambda: dev.panels.erase_trigger_table(1, 1),
+            lambda: dev.panels.set_label(1, 5, 1),
+            lambda: dev.panels.erase_label(1, 1),
+        ):
+            with pytest.raises(UnsupportedCommand, match="PANEL_IDENTITY"):
+                call()
+        assert len(ctrl.received) == sent and ctrl.panel_queries == []
+    # A command needs every feature it came with, not the latest alone: a
+    # build that advertises the later one only is not sent it either. The
+    # display that runs is left alone.
+    pages = FakeController(features=Feature.PANEL_INVENTORY | Feature.PANEL_IDENTITY)
+    with Device.open(simulate=pages) as dev:
+        dev.all_on()
+        sent = len(pages.received)
+        for call in (
+            lambda: dev.panels.trigger_settings(1),
+            lambda: dev.panels.label(1),
+        ):
+            with pytest.raises(UnsupportedCommand, match="PANEL_WINDOWS"):
+                call()
+        assert len(pages.received) == sent and pages._display_running()
+    edge = FakeController(
+        features=Feature.PANEL_INVENTORY | Feature.PANEL_WINDOWS | Feature.RANGE
+    )
+    with Device.open(simulate=edge) as dev:
+        dev.all_on()
+        sent = len(edge.received)
+        with pytest.raises(UnsupportedCommand, match="PANEL_IDENTITY"):
+            dev.panels.set_trigger_table(1, 1, _OTHER, rising_edge=True)
+        assert len(edge.received) == sent and edge._display_running()
+    # The trigger edge came with the brightness range.
+    old = Feature.PANEL_INVENTORY | Feature.PANEL_WINDOWS | Feature.PANEL_IDENTITY
+    with Device.open(simulate=FakeController(features=old)) as dev:
+        assert dev.panels.set_trigger_table(1, 1, _OTHER, rising_edge=False).ok
+        with pytest.raises(UnsupportedCommand, match="RANGE"):
+            dev.panels.set_trigger_table(1, 1, _OTHER, rising_edge=True)

@@ -117,6 +117,7 @@ The modules are listed here only to group the reference by topic.
         - PanelTail
         - PanelTailRecord
         - PanelDiag
+        - PanelWrite
         - FirmwareRecord
         - HealthOp
         - IsrId
@@ -133,6 +134,7 @@ The modules are listed here only to group the reference by topic.
         - TrialMode
         - OperatingMode
         - PanelDisplayMode
+        - PanelWriteResult
         - GrayLevel
         - ArenaState
         - DioRole
@@ -147,6 +149,7 @@ The modules are listed here only to group the reference by topic.
         - FirmwareFlag
         - RowsSource
         - PanelScan
+        - PanelScanMode
         - PanelStatus
         - PanelInventoryFlag
         - PanelTailFlag

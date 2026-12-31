@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import io
 import logging
 import struct
@@ -12,7 +13,7 @@ from dataclasses import replace
 
 import pytest
 
-from arena_interface import DeviceDisconnected, DeviceTimeout
+from arena_interface import DeviceDisconnected, DeviceTimeout, ProtocolError
 from arena_interface import messages as m
 from arena_interface._crc import crc16_ccitt_false, crc32
 from arena_interface.framing import Response
@@ -37,6 +38,7 @@ from arena_interface.protocol import (
     PanelInventoryFlag,
     PanelScan,
     PanelStatus,
+    PanelWriteResult,
     PdState,
     RowsSource,
     TrialMode,
@@ -1293,6 +1295,22 @@ def test_programming_a_panel_voids_its_identity_record(link: Transport) -> None:
     assert m.decode_panel_identity(ok(link, m.get_panel_identity(4))).read
 
 
+def test_programming_a_panel_restarts_it(link: Transport) -> None:
+    """The panel starts its new firmware: what was not stored is gone."""
+    ok(link, m.set_firmware_file(_panel_image(bytes(100))))
+    ok(link, m.set_panel_bank_windows(3, 4, 0, _OTHER))
+    stored = m.set_panel_trig_windows(3, 4, _OTHER, rising_edge=True, store=True)
+    ok(link, stored)
+    ok(link, m.program_panel(3))
+    three = _scan_of(link, 3)
+    assert three.active_is_build_default and three.active_windows == _TABLE
+    trigger = _trigger_of(link, 3)
+    assert trigger.rising_edge and trigger.windows == _OTHER  # the stored one
+    assert _label_of(link, 3).serial == 1003
+    # The panel beside it runs on.
+    assert _scan_of(link, 4).active_windows == _OTHER
+
+
 def test_inventory_of_forty_panels_takes_two_pages() -> None:
     ctrl = FakeController(rows=4, cols=10)
     with Transport(FakePort(ctrl)) as link:
@@ -1327,7 +1345,7 @@ def test_identity_sweep(link: Transport, ctrl: FakeController) -> None:
     one = m.decode_panel_identity(ok(link, m.get_panel_identity(1)))
     assert one.asked and one.read and one.sweep_id == 1
     assert one.scan is not None and one.trigger is not None and one.label is not None
-    assert one.scan.active_mode == PanelDisplayMode.ONESHOT  # the Standard mode
+    assert one.scan.active_mode == 1  # bank windows
     assert one.scan.active_is_build_default and one.scan.stored_mode is None
     assert not one.trigger.table_set and not one.trigger.rising_edge
     assert one.label.has_label and one.label.serial == 1001
@@ -2471,3 +2489,456 @@ def test_stop_leaves_the_outputs_on_firmware_without_the_range() -> None:
         ok(link, m.set_digital_out(3, True))
         ok(link, m.stop_display())
         assert m.decode_dio34(ok(link, m.get_dio34())).high3
+
+
+# -- panel settings -----------------------------------------------------------
+
+_TABLE = (7700, 9900, 16100, 11300)  # the table a panel's firmware starts with
+_OTHER = (5000, 6000, 7000, 8000)
+
+
+def _scan_of(link: Transport, panel: int) -> m.PanelScanSettings:
+    return m.decode_panel_scan_settings(ok(link, m.get_panel_bank_windows(panel)))
+
+
+def _trigger_of(link: Transport, panel: int) -> m.PanelTriggerSettings:
+    return m.decode_panel_trigger_settings(ok(link, m.get_panel_bank_windows(panel, 1)))
+
+
+def _label_of(link: Transport, panel: int) -> m.PanelLabel:
+    return m.decode_panel_label(ok(link, m.get_panel_bank_windows(panel, 2)))
+
+
+def test_panel_settings_pages(link: Transport, ctrl: FakeController) -> None:
+    scan = _scan_of(link, 1)
+    assert scan.applied and scan.active_is_build_default and not scan.store_failed
+    assert (scan.active_mode, scan.active_windows) == (1, _TABLE)
+    assert scan.stored_mode is None and scan.stored_windows is None
+    trigger = _trigger_of(link, 1)
+    assert not trigger.table_set and not trigger.rising_edge
+    assert trigger.windows == (2567, 3300, 5367, 3767)  # a third of each window
+    assert trigger.stored_windows is None
+    label = _label_of(link, 1)
+    assert label.has_label and (label.panel_type, label.serial) == (5, 1001)
+    assert label.date == datetime.date(2026, 12, 19) and label.checksum == 0x5790
+    assert label.applied and not label.store_failed
+    assert _label_of(link, 2).chip_id != label.chip_id
+    assert ctrl.panel_queries == [1, 1, 1, 2]
+    # Refused before a panel is asked.
+    for frame in (
+        bytes([0x01, 0xDC]),
+        bytes([0x03, 0xDC, 1, 3]),
+        bytes([0x04, 0xDC, 1, 0, 0]),
+    ):
+        refused = raw(link, frame)
+        assert (refused.status, refused.payload) == (
+            1,
+            b"Expected [02 DC panel] or [03 DC panel page], page 0..2",
+        )
+    for number in (0, 21):
+        refused = raw(link, bytes([0x02, 0xDC, number]))
+        assert (refused.status, refused.payload) == (1, b"Panel number out of range")
+    ok(link, m.all_on())
+    busy = raw(link, m.get_panel_bank_windows(1).frame)
+    assert busy.status == ErrorCode.DISPLAY_ACTIVE
+    assert busy.payload == b"Stop display before addressing a panel"
+    ok(link, m.all_off())
+    assert ctrl.panel_queries == [1, 1, 1, 2]
+
+
+def test_panel_settings_wait_for_a_sweep() -> None:
+    ctrl = FakeController()
+    ctrl.sweep_reads = 2
+    with Transport(FakePort(ctrl)) as link:
+        ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+        for request in (
+            m.get_panel_bank_windows(1),
+            m.set_panel_bank_windows(1, 2, 1, _OTHER),
+            m.set_panel_trig_windows(1, 2, _OTHER, rising_edge=False),
+            m.erase_panel_info(1, 2),
+        ):
+            refused = raw(link, request.frame)
+            assert refused.status == 1
+            assert refused.payload == b"Panel identity sweep in progress"
+        assert ctrl.panel_queries == []
+        while m.decode_panel_identity_summary(ok(link, m.get_panel_identity())).running:
+            pass
+        assert _scan_of(link, 1).applied
+
+
+def test_panel_firmware_without_the_settings(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ctrl.panels_without_settings = {2}
+    ctrl.panels_without_pages = {3}
+    silent = raw(link, m.get_panel_bank_windows(2).frame)
+    assert (silent.status, silent.payload) == (1, b"no valid reply:" + b"00" * 24)
+    # Panel firmware with the scan table only answers every page with page 0.
+    assert _scan_of(link, 3).active_windows == _TABLE
+    for decode, page in (
+        (m.decode_panel_trigger_settings, 1),
+        (m.decode_panel_label, 2),
+    ):
+        with pytest.raises(ProtocolError, match="does not have this page"):
+            decode(ok(link, m.get_panel_bank_windows(3, page)))
+    # The identity sweep finds the same.
+    ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+    two = m.decode_panel_identity(ok(link, m.get_panel_identity(2)))
+    assert two.asked and not two.read and two.scan is None
+    three = m.decode_panel_identity(ok(link, m.get_panel_identity(3)))
+    assert three.asked and three.wrong_format
+    assert three.scan is not None and three.trigger is None and three.label is None
+    # A write to them: no valid reply, and page 0 where another was asked for.
+    written = m.decode_panel_write(
+        ok(link, m.set_panel_trig_windows(1, 3, _OTHER, rising_edge=False))
+    )
+    assert written.results == (
+        PanelWriteResult.OK,
+        PanelWriteResult.NO_REPLY,
+        PanelWriteResult.PANEL_ERROR,
+    )
+    assert written.failed == {
+        2: PanelWriteResult.NO_REPLY,
+        3: PanelWriteResult.PANEL_ERROR,
+    }
+    # The scan table is what such firmware has.
+    assert m.decode_panel_write(ok(link, m.set_panel_bank_windows(3, 3, 0, _OTHER))).ok
+
+
+def test_set_panel_scan_table(link: Transport, ctrl: FakeController) -> None:
+    ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+    request = m.set_panel_bank_windows(1, 3, 1, _OTHER)
+    packed = struct.pack("<4H", *_OTHER)
+    assert request.frame == bytes([0x0D, 0xDD, 1, 3, 0, 1]) + packed
+    written = m.decode_panel_write(ok(link, request))
+    assert written.ok and written.failed == {}
+    assert (written.first, written.last, len(written.results)) == (1, 3, 3)
+    scan = _scan_of(link, 2)
+    assert scan.active_windows == _OTHER and not scan.active_is_build_default
+    assert scan.stored_windows is None and not scan.active_equals_stored
+    # A Triggered table that was never set follows the standard table.
+    assert _trigger_of(link, 2).windows == (1667, 2000, 2333, 2667)
+    # The identity records of the panels written to are void; the others stay.
+    assert m.decode_panel_identity(ok(link, m.get_panel_identity(2))).stale
+    assert m.decode_panel_identity(ok(link, m.get_panel_identity(4))).read
+    # A stored table survives a restart of the panels; one that was only set
+    # does not.
+    stored = m.set_panel_bank_windows(1, 1, 0, _OTHER, store=True)
+    assert stored.frame[2:6] == bytes([1, 1, 1, 0])
+    assert m.decode_panel_write(ok(link, stored)).ok
+    ctrl.restart_panels()
+    one = _scan_of(link, 1)
+    assert (one.active_mode, one.active_windows) == (0, _OTHER)
+    assert one.active_equals_stored
+    assert (one.stored_mode, one.stored_windows) == (0, _OTHER)
+    assert _scan_of(link, 2).active_is_build_default
+    # Erased: the default of the panel's firmware again.
+    erase = m.erase_panel_bank_windows(1, 1)
+    assert erase.frame == bytes([0x0D, 0xDD, 1, 1, 2]) + bytes(9)
+    assert m.decode_panel_write(ok(link, erase)).ok
+    one = _scan_of(link, 1)
+    assert one.active_is_build_default and one.stored_mode is None
+
+
+def test_set_panel_trigger_table(link: Transport, ctrl: FakeController) -> None:
+    windows = (1000, 2000, 0, 0)
+    request = m.set_panel_trig_windows(1, 2, windows, rising_edge=False)
+    assert request.frame == bytes([0x0C, 0xDF, 1, 2, 0]) + struct.pack("<4H", *windows)
+    assert request.requires == Feature.PANEL_IDENTITY
+    rising = m.set_panel_trig_windows(1, 2, windows, rising_edge=True, store=True)
+    assert rising.frame == (
+        bytes([0x0D, 0xDF, 1, 2, 1]) + struct.pack("<4H", *windows) + b"\x01"
+    )
+    assert rising.requires == Feature.PANEL_IDENTITY | Feature.RANGE
+    assert m.decode_panel_write(ok(link, rising)).ok
+    trigger = _trigger_of(link, 1)
+    assert trigger.table_set and trigger.rising_edge and trigger.windows == windows
+    assert trigger.active_equals_stored and trigger.stored_rising_edge
+    assert trigger.stored_windows == windows
+    # Every command sets the edge with the table: without the byte, falling.
+    assert m.decode_panel_write(ok(link, request)).ok
+    trigger = _trigger_of(link, 1)
+    assert not trigger.rising_edge and not trigger.active_equals_stored
+    ctrl.restart_panels()
+    assert _trigger_of(link, 1).rising_edge  # the stored one
+    erase = m.erase_panel_trig_windows(1, 2)
+    assert erase.frame == bytes([0x0C, 0xDF, 1, 2, 2]) + bytes(8)
+    assert m.decode_panel_write(ok(link, erase)).ok
+    trigger = _trigger_of(link, 1)
+    assert not trigger.table_set and not trigger.rising_edge
+    assert trigger.windows == (2567, 3300, 5367, 3767)
+    assert trigger.stored_windows is None
+
+
+def test_set_panel_label(link: Transport, ctrl: FakeController) -> None:
+    date = datetime.date(2027, 1, 5)
+    request = m.set_panel_info(7, 6, 123456, date)
+    days = (date - datetime.date(2000, 1, 1)).days
+    assert request.frame == (
+        bytes([0x0C, 0xD9, 7, 7, 1]) + struct.pack("<HIH", 6, 123456, days)
+    )
+    written = m.decode_panel_write(ok(link, request))
+    assert written.ok and (written.first, written.last) == (7, 7)
+    label = _label_of(link, 7)
+    assert (label.panel_type, label.serial, label.date) == (6, 123456, date)
+    assert _label_of(link, 8).serial == 1008  # the others keep theirs
+    ok(link, m.set_panel_info(7, 6, 5))  # without a date
+    assert _label_of(link, 7).date is None
+    erase = m.erase_panel_info(7, 8)
+    assert erase.frame == bytes([0x0C, 0xD9, 7, 8, 2]) + bytes(8)
+    assert m.decode_panel_write(ok(link, erase)).ok
+    for panel in (7, 8):
+        label = _label_of(link, panel)
+        assert not label.has_label and label.serial is None
+    assert _label_of(link, 9).has_label
+    # A label is for one panel; there is no label that is only set.
+    refused = raw(link, bytes([0x0C, 0xD9, 7, 8, 1]) + bytes(8))
+    assert refused.payload == b"A label is stored on one panel: first must equal last"
+    refused = raw(link, bytes([0x0C, 0xD9, 7, 7, 0]) + bytes(8))
+    assert refused.payload == b"Action must be 1 (store) or 2 (erase)"
+    refused = raw(link, bytes([0x0B, 0xD9, 7, 7, 1]) + bytes(7))
+    assert refused.payload == (
+        b"Expected [0C D9 first last action type u16 serial u32 date u16]"
+    )
+
+
+def test_panel_that_cannot_store(link: Transport, ctrl: FakeController) -> None:
+    ctrl.panel_store_fails = {4}
+    written = m.decode_panel_write(
+        ok(link, m.set_panel_bank_windows(3, 5, 1, _OTHER, store=True))
+    )
+    assert not written.ok and written.failed == {4: PanelWriteResult.STORE_FAILED}
+    # As a panel does it: the table is in force first, then the flash.
+    four = _scan_of(link, 4)
+    assert four.store_failed and four.active_windows == _OTHER
+    assert four.stored_windows is None and not four.active_equals_stored
+    assert not _scan_of(link, 5).store_failed
+    # The flag is that of the standard table's record alone.
+    assert not _trigger_of(link, 4).store_failed
+    assert not _label_of(link, 4).store_failed
+    # Setting without storing needs no flash; the flag of the last store stays.
+    assert m.decode_panel_write(ok(link, m.set_panel_bank_windows(4, 4, 1, _TABLE))).ok
+    four = _scan_of(link, 4)
+    assert four.store_failed and four.active_is_build_default
+    # A label is only ever stored: the old one stays.
+    written = m.decode_panel_write(ok(link, m.set_panel_info(4, 9, 9)))
+    assert written.failed == {4: PanelWriteResult.STORE_FAILED}
+    label = _label_of(link, 4)
+    assert label.store_failed and (label.panel_type, label.serial) == (5, 1004)
+    assert m.decode_panel_write(ok(link, m.erase_panel_info(4, 4))).failed == {
+        4: PanelWriteResult.STORE_FAILED
+    }
+    assert _label_of(link, 4).has_label
+    # A Triggered table whose erase failed: the derived one is in force.
+    ctrl.panel_store_fails = set()
+    stored = m.set_panel_trig_windows(4, 4, _OTHER, rising_edge=True, store=True)
+    assert m.decode_panel_write(ok(link, stored)).ok
+    ctrl.panel_store_fails = {4}
+    assert m.decode_panel_write(ok(link, m.erase_panel_trig_windows(4, 4))).failed == {
+        4: PanelWriteResult.STORE_FAILED
+    }
+    trigger = _trigger_of(link, 4)
+    assert trigger.store_failed and not trigger.table_set
+    assert trigger.stored_windows == _OTHER and trigger.stored_rising_edge
+    # Storing what is stored already writes no flash, and cannot fail.
+    assert m.decode_panel_write(ok(link, stored)).ok
+    assert not _trigger_of(link, 4).store_failed
+    # After a restart the panel has what its flash holds, and no flags.
+    ctrl.restart_panels()
+    four = _scan_of(link, 4)
+    assert not four.store_failed and four.active_is_build_default
+    assert _trigger_of(link, 4).windows == _OTHER
+    assert not _label_of(link, 4).store_failed
+
+
+def test_store_failed_is_the_flag_of_the_last_store(
+    link: Transport, ctrl: FakeController
+) -> None:
+    """The controller looks at the flag first: the result says no more."""
+    ctrl.panel_store_fails = {4}
+    first = m.set_panel_bank_windows(4, 4, 1, _OTHER, store=True)
+    assert m.decode_panel_write(ok(link, first)).failed == {
+        4: PanelWriteResult.STORE_FAILED
+    }
+    # The flash works again, and the next table never reaches the panel:
+    # the flag of the earlier store still stands, and is what is reported.
+    ctrl.panel_store_fails = set()
+    ctrl.panel_writes_lost = {4}
+    other = (1000, 2000, 3000, 4000)
+    second = m.set_panel_bank_windows(4, 4, 1, other, store=True)
+    assert m.decode_panel_write(ok(link, second)).failed == {
+        4: PanelWriteResult.STORE_FAILED
+    }
+    four = _scan_of(link, 4)
+    assert four.active_windows == _OTHER and four.stored_windows is None
+    # A table that is only set is not judged by the flag.
+    assert m.decode_panel_write(
+        ok(link, m.set_panel_bank_windows(4, 4, 1, other))
+    ).failed == {4: PanelWriteResult.DIFFERENT}
+
+
+def test_panel_write_read_back(link: Transport, ctrl: FakeController) -> None:
+    """The results come from what the panel answers when it is read back."""
+    ctrl.panel_writes_lost = {2}
+    ctrl.panels_not_applying = {3}
+    written = m.decode_panel_write(ok(link, m.set_panel_bank_windows(1, 3, 1, _OTHER)))
+    assert written.results == (
+        PanelWriteResult.OK,
+        PanelWriteResult.DIFFERENT,
+        PanelWriteResult.NOT_APPLIED,
+    )
+    assert _scan_of(link, 2).active_windows == _TABLE
+    three = _scan_of(link, 3)
+    assert not three.applied and three.active_windows == _OTHER
+    assert not _label_of(link, 3).applied
+    # A panel that holds what is asked for already is as asked.
+    again = m.decode_panel_write(ok(link, m.set_panel_bank_windows(2, 2, 1, _TABLE)))
+    assert again.ok
+    # The other settings are judged the same way.
+    trig = m.set_panel_trig_windows(1, 3, _OTHER, rising_edge=True, store=True)
+    assert m.decode_panel_write(ok(link, trig)).failed == {
+        2: PanelWriteResult.DIFFERENT,
+        3: PanelWriteResult.NOT_APPLIED,
+    }
+    # A label is not part of the scan: only the panel that lost it differs.
+    assert m.decode_panel_write(ok(link, m.erase_panel_info(1, 3))).failed == {
+        2: PanelWriteResult.DIFFERENT
+    }
+    # The edge is part of what is compared.
+    ctrl.panel_writes_lost = ctrl.panels_not_applying = set()
+    assert m.decode_panel_write(ok(link, trig)).ok
+    falling = m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=False, store=True)
+    assert m.decode_panel_write(ok(link, falling)).ok
+    ctrl.panel_writes_lost = {2}
+    falling = m.set_panel_trig_windows(2, 2, _OTHER, rising_edge=False)
+    assert m.decode_panel_write(ok(link, falling)).failed == {
+        2: PanelWriteResult.DIFFERENT
+    }
+
+
+def test_panel_checksum_and_derived_table(
+    link: Transport, ctrl: FakeController
+) -> None:
+    def expected(mode: int, windows: tuple[int, ...], state: int, trig: tuple) -> int:
+        return crc16_ccitt_false(struct.pack("<B4HB4H", mode, *windows, state, *trig))
+
+    # A bank that is on never gets a Triggered window of 0, which means dark.
+    tiny = (1, 4, 0, 30000)
+    assert m.decode_panel_write(ok(link, m.set_panel_bank_windows(1, 1, 0, tiny))).ok
+    assert _trigger_of(link, 1).windows == (1, 1, 0, 10000)
+    assert _label_of(link, 1).checksum == expected(0, tiny, 0, (1, 1, 0, 10000))
+    # The checksum is of the tables and the edge in force.
+    table = m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=True)
+    assert m.decode_panel_write(ok(link, table)).ok
+    assert _label_of(link, 1).checksum == expected(0, tiny, 3, _OTHER)
+    assert _label_of(link, 2).checksum == 0x5790
+
+
+def test_identity_sweep_counts_the_panels_read_in_full(
+    link: Transport, ctrl: FakeController
+) -> None:
+    ctrl.panels_without_settings = {2}
+    ctrl.panels_without_pages = {3}
+    ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+    summary = m.decode_panel_identity_summary(ok(link, m.get_panel_identity()))
+    assert summary.completed
+    assert (summary.panel_count, summary.panels_read) == (20, 18)
+    # A write voids the records of its panels: they are not counted.
+    assert m.decode_panel_write(ok(link, m.erase_panel_info(5, 6))).ok
+    summary = m.decode_panel_identity_summary(ok(link, m.get_panel_identity()))
+    assert summary.panels_read == 16
+
+
+def test_panel_write_refusals(link: Transport, ctrl: FakeController) -> None:
+    def refused(frame: bytes) -> bytes:
+        reply = raw(link, frame)
+        assert reply.status == 1
+        return reply.payload
+
+    table = struct.pack("<4H", *_OTHER)
+    long_one = struct.pack("<4H", 45001, 0, 0, 0)
+    long_sum = struct.pack("<4H", 20000, 20000, 8000, 1)
+    scan = bytes([0x0D, 0xDD])
+    assert refused(bytes([0x0C, 0xDD, 1, 2, 0, 1]) + table[:7]) == (
+        b"Expected [0D DD first last action mode 4 x u16 ns]"
+    )
+    for first, last in ((0, 2), (3, 2), (1, 21)):
+        assert refused(scan + bytes([first, last, 0, 1]) + table) == (
+            b"Panel range out of range"
+        )
+    assert refused(scan + bytes([1, 2, 3, 1]) + table) == (
+        b"Action must be 0 (RAM), 1 (store) or 2 (erase)"
+    )
+    assert refused(scan + bytes([1, 2, 0, 2]) + table) == (
+        b"Mode must be 0 (legacy) or 1 (bank windows)"
+    )
+    assert refused(scan + bytes([1, 2, 0, 1]) + long_one) == (
+        b"A window is longer than 45000 ns"
+    )
+    assert refused(scan + bytes([1, 2, 1, 1]) + long_sum) == (
+        b"The four windows total more than 48000 ns"
+    )
+    trig = bytes([0x0C, 0xDF])
+    assert refused(bytes([0x0B, 0xDF, 1, 2, 0]) + table[:7]) == (
+        b"Expected [0C DF first last action 4 x u16 ns] or [0D DF ... flags]"
+    )
+    assert refused(bytes([0x0D, 0xDF, 1, 2, 0]) + table + b"\x02") == (
+        b"Trigger flags: bit0 = rising edge, every other bit must be 0"
+    )
+    assert refused(trig + bytes([1, 21, 0]) + table) == b"Panel range out of range"
+    assert refused(trig + bytes([1, 2, 3]) + table) == (
+        b"Action must be 0 (session), 1 (store) or 2 (erase)"
+    )
+    assert refused(trig + bytes([1, 2, 0]) + long_one) == (
+        b"A window is longer than 45000 ns"
+    )
+    assert ctrl.panel_queries == []  # no panel was addressed
+    ok(link, m.all_on())
+    for request in (
+        m.set_panel_bank_windows(1, 2, 1, _OTHER),
+        m.set_panel_trig_windows(1, 2, _OTHER, rising_edge=False),
+        m.set_panel_info(1, 5, 1),
+    ):
+        busy = raw(link, request.frame)
+        assert busy.status == ErrorCode.DISPLAY_ACTIVE
+        assert busy.payload == b"Stop display before addressing a panel"
+    ok(link, m.all_off())
+    assert ctrl.panel_queries == []
+    assert _scan_of(link, 1).active_is_build_default
+
+
+def test_panel_settings_need_their_features() -> None:
+    base = Feature.RANGE | Feature.PANEL_INVENTORY
+    with Transport(FakePort(FakeController(features=base))) as link:
+        for frame in (
+            m.get_panel_bank_windows(1).frame,
+            m.set_panel_bank_windows(1, 1, 1, _OTHER).frame,
+            m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=False).frame,
+            m.erase_panel_info(1, 1).frame,
+        ):
+            assert raw(link, frame).status == ErrorCode.UNKNOWN_CMD
+    # The scan table without the identity pages.
+    ctrl = FakeController(features=base | Feature.PANEL_WINDOWS)
+    with Transport(FakePort(ctrl)) as link:
+        assert _scan_of(link, 1).applied
+        request = m.set_panel_bank_windows(1, 1, 1, _OTHER)
+        assert m.decode_panel_write(ok(link, request)).ok
+        paged = raw(link, m.get_panel_bank_windows(1, 1).frame)
+        assert (paged.status, paged.payload) == (1, b"Expected [02 DC panel]")
+        for frame in (
+            m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=False).frame,
+            m.erase_panel_info(1, 1).frame,
+        ):
+            assert raw(link, frame).status == ErrorCode.UNKNOWN_CMD
+    # The Triggered table without the trigger edge.
+    old = Feature.PANEL_INVENTORY | Feature.PANEL_WINDOWS | Feature.PANEL_IDENTITY
+    with Transport(FakePort(FakeController(features=old))) as link:
+        assert m.decode_panel_write(
+            ok(link, m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=False))
+        ).ok
+        rising = m.set_panel_trig_windows(1, 1, _OTHER, rising_edge=True)
+        flags = raw(link, rising.frame)
+        assert (flags.status, flags.payload) == (
+            1,
+            b"Expected [0C DF first last action 4 x u16 ns]",
+        )

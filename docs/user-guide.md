@@ -867,6 +867,72 @@ could read (`dev.panels.identity(n)`) has it. A panel that gives no valid
 reply raises `CommandError`; the library has then sent the panels dark
 frames, so that the panel does not lose your next message.
 
+A panel keeps three settings of its own, which an identity sweep reads and
+which you can also read from one panel at once: `dev.panels.scan_settings(n)`
+(the scan mode and the on-times of the four LED banks),
+`dev.panels.trigger_settings(n)` (the on-times for Triggered patterns and
+the trigger edge) and `dev.panels.label(n)` (chip id, type, serial number,
+date). The rules of `diagnostics` apply to them.
+
+```python
+if dev.supports(Feature.PANEL_WINDOWS):   # and panels with current firmware
+    dev.stop()
+    before = [dev.panels.scan_settings(n) for n in range(1, 21)]   # keep these
+    print(before[2].active_windows)     # ns, one per LED bank
+    done = dev.panels.set_scan_table(
+        1, 20, PanelScanMode.BANK_WINDOWS, (7700, 9900, 16100, 11300)
+    )
+    if not done.ok:
+        print(done.failed)              # {panel: PanelWriteResult.NO_REPLY, ...}
+```
+
+`set_scan_table`, `set_trigger_table` and `set_label` write to a range of
+panels (a label to one panel); `erase_scan_table`, `erase_trigger_table`
+and `erase_label` take the stored setting away. A table is in force until
+the panel restarts unless you pass `store=True`. The controller reads every
+panel back and reports one result a panel: the call returns also when panels
+did not take the setting, so check `ok` or `failed`. One window is at most
+45000 ns and the four together at most 48000. After a write, what an
+identity sweep read of these panels is void: sweep again.
+
+The scan mode says how the table is used. With
+`PanelScanMode.BANK_WINDOWS`, for panels with four types of LED, each bank
+is lit in its own window. With `PanelScanMode.ONE_TYPE` all columns are lit
+in every window, so an LED is on for the sum of the four.
+
+`set_trigger_table` sets the trigger edge with the table, every time, so
+you say which: `rising_edge=True` or `rising_edge=False`. Whether the table
+fits your microscope is yours to check: the row a trigger starts takes the
+sum of the four windows plus 0.2 µs for each lit bank, 0.7 µs for each dark
+one and 0.07 µs, and starts about 1 µs after the edge; all of it must fit
+the turnaround gap. Set the table while no Triggered pattern is displayed.
+A panel that restarted without a stored table, or whose stored table
+cannot be read, goes back to the derived table and the falling edge and
+lights as if nothing were wrong, so read the panels before every Triggered
+display:
+
+```python
+want = (1000, 2000, 0, 0)
+for n in range(1, 21):
+    now = dev.panels.trigger_settings(n)
+    if not (now.applied and now.table_set and now.rising_edge
+            and now.windows == want):
+        raise RuntimeError(f"panel {n} is not set up for this rig: {now}")
+```
+
+Nothing brings back what a panel held. Read the panels and keep what you
+read (the tables, and above all the labels) before you change or erase a
+setting; a write to twenty panels that goes wrong halfway is put right
+from that record, panel by panel. A panel whose result is not `OK` is not
+known to be as before: `STORE_FAILED` is the panel's report that its last
+store or erase failed (the table is then usually in force, and its flash
+may hold the old record, the new one or neither), and after `NO_REPLY`
+nothing is known. The same holds for every panel of the range when the call
+ends with `DeviceTimeout` or `ProtocolError`. Read such panels before you
+write again. And let one program at a time
+write to the panels: the controller does not tell two writers apart, and
+the reply to a write names its range and nothing else.
+
 The controller looks for the panels by itself after a start, and reads their
 firmware fingerprints one panel at a time while nothing is displayed:
 `inv.settled` is False until both are done. That work waits while a display

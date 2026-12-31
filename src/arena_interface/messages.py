@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
 from typing import TypeVar
@@ -32,6 +33,8 @@ from .protocol import (
     MAX_AO_MV,
     MAX_PATTERN_NAME,
     MAX_TELEMETRY_BYTES,
+    PANEL_WINDOW_MAX_NS,
+    PANEL_WINDOWS_TOTAL_MAX_NS,
     PATTERN_BLOCK_MAX,
     PWM_DUTY_MAX,
     PWM_PERIOD_MAX_US,
@@ -54,8 +57,10 @@ from .protocol import (
     PanelDisplayMode,
     PanelInventoryFlag,
     PanelScan,
+    PanelScanMode,
     PanelStatus,
     PanelTailFlag,
+    PanelWriteResult,
     PdState,
     RowsSource,
     TrialMode,
@@ -77,6 +82,11 @@ PANEL_SCAN_TIMEOUT = 10.0
 #: the panels (after a start, or a sweep): one step of that work can hold a
 #: reply for about 3.4 s.
 PANEL_READ_TIMEOUT = 6.0
+#: Timeout (s) for a command that writes a setting to panels: the
+#: controller sends it, keeps away while the panels write their flash
+#: (0.4 s, and 1.5 s more when a panel does not answer) and reads every
+#: panel back before it replies.
+PANEL_WRITE_TIMEOUT = 10.0
 #: Panels in one page of the panel inventory.
 INVENTORY_PAGE_PANELS = 32
 #: Value of ``ack_seq`` meaning "acknowledge nothing".
@@ -1238,6 +1248,246 @@ def get_panel_diag(panel: int) -> Request:
         _u8(panel, "panel", 1),
         timeout=PANEL_READ_TIMEOUT,
         requires=Feature.PANEL_DIAG,
+    )
+
+
+def get_panel_bank_windows(panel: int, page: int = 0) -> Request:
+    """Ask one panel for a page of its settings (GET_PANEL_BANK_WINDOWS).
+
+    Page 0 is the scan mode and the standard window table, page 1 the
+    Triggered window table and the trigger edge, page 2 the chip id, the
+    label and the configuration checksum.
+
+    The controller asks the panel itself, so the display must be stopped.
+    Only for a panel whose firmware has the query: a panel with older
+    firmware shows its error display (PE04) when asked, and the controller's
+    feature list cannot tell.
+
+    Args:
+        panel: Panel number (the first panel is 1), within the active rows.
+        page: 0, 1 or 2. Pages 1 and 2 need controller firmware with
+            ``Feature.PANEL_IDENTITY`` as well.
+    """
+    number = _u8(panel, "panel", 1)
+    which = _int(page, "page", 0, 2)
+    if which == 0:  # the request without a page byte: every build with the command
+        return _cmd(
+            Opcode.GET_PANEL_BANK_WINDOWS,
+            number,
+            timeout=PANEL_READ_TIMEOUT,
+            requires=Feature.PANEL_WINDOWS,
+        )
+    return _cmd(
+        Opcode.GET_PANEL_BANK_WINDOWS,
+        number + bytes([which]),
+        timeout=PANEL_READ_TIMEOUT,
+        requires=Feature.PANEL_WINDOWS | Feature.PANEL_IDENTITY,
+    )
+
+
+def _panel_range(first: int, last: int) -> bytes:
+    start = _int(first, "first", 1, 0xFF)
+    if _int(last, "last", 1, 0xFF) < start:
+        raise ValueError(f"last must not be before first, got {first}..{last}")
+    return bytes([start, last])
+
+
+def _window_table(windows: Sequence[int]) -> bytes:
+    if isinstance(windows, (str, bytes, bytearray)) or not isinstance(
+        windows, Sequence
+    ):
+        # A set has no order, and a dict would give its keys.
+        raise TypeError(
+            "windows must be a list or tuple of four on-times in ns, got "
+            f"{type(windows).__name__}"
+        )
+    values = tuple(windows)  # read once: what is checked is what is sent
+    if len(values) != 4:
+        raise ValueError("windows must be four on-times in ns")
+    table = b"".join(_u16(ns, "a window", 0, PANEL_WINDOW_MAX_NS) for ns in values)
+    if sum(values) > PANEL_WINDOWS_TOTAL_MAX_NS:
+        raise ValueError(
+            f"the four windows must total at most {PANEL_WINDOWS_TOTAL_MAX_NS} ns, "
+            f"got {sum(values)}"
+        )
+    return table
+
+
+def _store_action(store: bool) -> bytes:
+    if not isinstance(store, bool):  # "False" is a mistake, not a choice
+        raise TypeError(f"store must be True or False, got {store!r}")
+    return b"\x01" if store else b"\x00"
+
+
+def set_panel_bank_windows(
+    first: int,
+    last: int,
+    mode: PanelScanMode | int,
+    windows: Sequence[int],
+    *,
+    store: bool = False,
+) -> Request:
+    """Set the scan mode and standard window table of panels (SET_PANEL_BANK_WINDOWS).
+
+    The controller sends the table to panels ``first`` to ``last``, reads
+    each of them back and replies with one result a panel. A reply with
+    status 0 says that the exchange ran, not that every panel took the
+    table: read the results. The display must be stopped. Only for panels
+    whose firmware has the command (see ``get_panel_bank_windows``).
+
+    Args:
+        first: First panel of the range (the first panel is 1).
+        last: Last panel of the range.
+        mode: The scan mode (``PanelScanMode``): 1 = bank windows, each
+            LED bank lit in its own window; 0 = one LED type, all columns
+            lit in every window.
+        windows: The four windows in ns: one at most 45000, the four
+            together at most 48000.
+        store: Also store the table in the panel, so that it survives a
+            restart of the panel. Without, it is in force until then.
+    """
+    params = (
+        _panel_range(first, last)
+        + _store_action(store)
+        + bytes([_enum(PanelScanMode, mode, "mode")])
+        + _window_table(windows)
+    )
+    return _cmd(
+        Opcode.SET_PANEL_BANK_WINDOWS,
+        params,
+        timeout=PANEL_WRITE_TIMEOUT,
+        requires=Feature.PANEL_WINDOWS,
+    )
+
+
+def erase_panel_bank_windows(first: int, last: int) -> Request:
+    """Erase the stored scan mode and window table of panels (SET_PANEL_BANK_WINDOWS).
+
+    The panels go back to the default of their firmware. Otherwise as
+    ``set_panel_bank_windows``.
+    """
+    return _cmd(
+        Opcode.SET_PANEL_BANK_WINDOWS,
+        _panel_range(first, last) + b"\x02" + bytes(9),
+        timeout=PANEL_WRITE_TIMEOUT,
+        requires=Feature.PANEL_WINDOWS,
+    )
+
+
+def set_panel_trig_windows(
+    first: int,
+    last: int,
+    windows: Sequence[int],
+    *,
+    rising_edge: bool,
+    store: bool = False,
+) -> Request:
+    """Set the Triggered window table of panels (SET_PANEL_TRIG_WINDOWS).
+
+    The table a panel uses for Triggered patterns (line sync of two-photon
+    imaging), and the edge of the trigger it fires on. The controller
+    checks the windows against the scan's limits only: whether they fit the
+    rig's line period is the caller's to check. Replies as
+    ``set_panel_bank_windows``; the display must be stopped.
+
+    Args:
+        first: First panel of the range (the first panel is 1).
+        last: Last panel of the range.
+        windows: On-time of each of the four LED banks in ns; 0 keeps a
+            bank dark. One at most 45000, the four together at most 48000.
+        rising_edge: Fire on the rising edge of the trigger (True) or on
+            the falling edge (False). Every command sets the edge with the
+            table, so there is no default. True needs controller firmware
+            with ``Feature.RANGE`` as well.
+        store: Also store the table and the edge in the panel.
+    """
+    if not isinstance(rising_edge, bool):
+        raise TypeError(f"rising_edge must be True or False, got {rising_edge!r}")
+    params = _panel_range(first, last) + _store_action(store) + _window_table(windows)
+    if not rising_edge:  # the request without a flags byte: the falling edge
+        return _cmd(
+            Opcode.SET_PANEL_TRIG_WINDOWS,
+            params,
+            timeout=PANEL_WRITE_TIMEOUT,
+            requires=Feature.PANEL_IDENTITY,
+        )
+    return _cmd(
+        Opcode.SET_PANEL_TRIG_WINDOWS,
+        params + b"\x01",
+        timeout=PANEL_WRITE_TIMEOUT,
+        requires=Feature.PANEL_IDENTITY | Feature.RANGE,
+    )
+
+
+def erase_panel_trig_windows(first: int, last: int) -> Request:
+    """Erase the stored Triggered table of panels (SET_PANEL_TRIG_WINDOWS).
+
+    The panels go back to a table derived from their standard table (a
+    third of each window) and to the falling edge. Otherwise as
+    ``set_panel_trig_windows``.
+    """
+    return _cmd(
+        Opcode.SET_PANEL_TRIG_WINDOWS,
+        _panel_range(first, last) + b"\x02" + bytes(8),
+        timeout=PANEL_WRITE_TIMEOUT,
+        requires=Feature.PANEL_IDENTITY,
+    )
+
+
+_LABEL_EPOCH = datetime.date(2000, 1, 1)
+
+
+def set_panel_info(
+    panel: int, panel_type: int, serial: int, date: datetime.date | None = None
+) -> Request:
+    """Store a label in one panel (SET_PANEL_INFO).
+
+    A label is written to one panel at a time. Replies as
+    ``set_panel_bank_windows``, with one result; the display must be
+    stopped.
+
+    Args:
+        panel: Panel number (the first panel is 1).
+        panel_type: Panel type, 0-65535.
+        serial: Serial number, 0-4294967295.
+        date: Date of the label, 2000-01-02 or later; None for no date.
+    """
+    number = _u8(panel, "panel", 1)
+    days = 0
+    if date is not None:
+        if not isinstance(date, datetime.date):
+            raise TypeError(f"date must be a date, got {type(date).__name__}")
+        if isinstance(date, datetime.datetime):
+            date = date.date()
+        days = (date - _LABEL_EPOCH).days
+        if not 1 <= days <= 0xFFFF:
+            raise ValueError(f"date must be 2000-01-02 to 2179-06-06, got {date}")
+    params = (
+        number
+        + number
+        + b"\x01"
+        + _u16(panel_type, "panel_type")
+        + _int(serial, "serial", 0, 0xFFFFFFFF).to_bytes(4, "little")
+        + days.to_bytes(2, "little")
+    )
+    return _cmd(
+        Opcode.SET_PANEL_INFO,
+        params,
+        timeout=PANEL_WRITE_TIMEOUT,
+        requires=Feature.PANEL_IDENTITY,
+    )
+
+
+def erase_panel_info(first: int, last: int) -> Request:
+    """Erase the label of panels (SET_PANEL_INFO).
+
+    Replies as ``set_panel_bank_windows``; the display must be stopped.
+    """
+    return _cmd(
+        Opcode.SET_PANEL_INFO,
+        _panel_range(first, last) + b"\x02" + bytes(8),
+        timeout=PANEL_WRITE_TIMEOUT,
+        requires=Feature.PANEL_IDENTITY,
     )
 
 
@@ -3318,7 +3568,7 @@ class PanelScanSettings:
         active_is_build_default: What is in force is the default of the
             panel's firmware.
         store_failed: The panel could not store its settings.
-        active_mode: Scan mode in force.
+        active_mode: Scan mode in force (a ``PanelScanMode`` value).
         active_windows: Window table in force.
         stored_mode: Stored scan mode; None if the panel stores none.
         stored_windows: Stored window table; None if the panel stores none.
@@ -3370,7 +3620,12 @@ class PanelLabel:
         panel_type: Panel type of the label; None without a label.
         serial: Serial number of the label; None without a label.
         date: Date of the label; None without a label or a date.
-        checksum: Checksum of the panel's configuration.
+        checksum: Checksum of the panel's configuration: of the scan mode,
+            the standard table, the Triggered table and the trigger edge
+            that are in force. For a quick comparison of panels; two
+            configurations can share a checksum.
+        applied: The scan runs the configuration the checksum is of.
+        store_failed: The last store or erase of the label failed.
     """
 
     chip_id: str
@@ -3379,6 +3634,8 @@ class PanelLabel:
     serial: int | None
     date: datetime.date | None
     checksum: int
+    applied: bool
+    store_failed: bool
 
 
 def _scan_page(page: bytes) -> PanelScanSettings | None:
@@ -3422,7 +3679,7 @@ def _label_page(page: bytes) -> PanelLabel | None:
     panel_type, serial, days, checksum = struct.unpack_from("<HIHH", page, 10)
     date = None
     if has_label and days:
-        date = datetime.date(2000, 1, 1) + datetime.timedelta(days=days)
+        date = _LABEL_EPOCH + datetime.timedelta(days=days)
     return PanelLabel(
         chip_id=page[2:10].hex().upper(),
         has_label=has_label,
@@ -3430,7 +3687,140 @@ def _label_page(page: bytes) -> PanelLabel | None:
         serial=serial if has_label else None,
         date=date,
         checksum=checksum,
+        applied=bool(page[1] & 0x01),
+        store_failed=bool(page[1] & 0x10),
     )
+
+
+def _settings_page(payload: bytes, page: int) -> bytes:
+    """The page of a GET_PANEL_BANK_WINDOWS reply, after its checks."""
+    if len(payload) != 1 + _PAGE_SIZE:
+        raise ProtocolError(
+            f"panel settings: {len(payload)} bytes, expected {1 + _PAGE_SIZE}"
+        )
+    if payload[0] != 0:
+        raise ProtocolError(
+            f"panel settings: the panel answered with status {payload[0]}"
+        )
+    if payload[1] != page + 1:
+        # Panel firmware without pages answers every page with page 0.
+        raise ProtocolError(
+            f"panel settings: asked for page {page} (format {page + 1}), the panel "
+            f"sent format {payload[1]}: its firmware does not have this page"
+        )
+    return payload[1:]
+
+
+def decode_panel_scan_settings(payload: bytes) -> PanelScanSettings:
+    """Decode page 0 of a GET_PANEL_BANK_WINDOWS reply (21 bytes).
+
+    Raises:
+        ProtocolError: The reply has another length, the panel answered
+            with an error status, or the page has another format.
+    """
+    scan = _scan_page(_settings_page(payload, 0))
+    if scan is None:
+        raise ProtocolError("panel settings: page 0 was not read")
+    return scan
+
+
+def decode_panel_trigger_settings(payload: bytes) -> PanelTriggerSettings:
+    """Decode page 1 of a GET_PANEL_BANK_WINDOWS reply (21 bytes).
+
+    Raises:
+        ProtocolError: The reply has another length, the panel answered
+            with an error status, or the page has another format (panel
+            firmware without pages sends page 0).
+    """
+    trigger = _trigger_page(_settings_page(payload, 1))
+    if trigger is None:
+        raise ProtocolError("panel settings: page 1 was not read")
+    return trigger
+
+
+def decode_panel_label(payload: bytes) -> PanelLabel:
+    """Decode page 2 of a GET_PANEL_BANK_WINDOWS reply (21 bytes).
+
+    Raises:
+        ProtocolError: The reply has another length, the panel answered
+            with an error status, or the page has another format (panel
+            firmware without pages sends page 0).
+    """
+    label = _label_page(_settings_page(payload, 2))
+    if label is None:
+        raise ProtocolError("panel settings: page 2 was not read")
+    return label
+
+
+@dataclass(frozen=True)
+class PanelWrite:
+    """Reply to a command that writes a setting to panels.
+
+    The controller read every panel of the range back and compared.
+
+    Attributes:
+        first: First panel of the range (the first panel is 1).
+        last: Last panel of the range.
+        results: What the controller found for each panel of the range, the
+            first panel first. A value the library does not name is kept as
+            a number.
+    """
+
+    first: int
+    last: int
+    results: tuple[PanelWriteResult | int, ...]
+
+    @property
+    def ok(self) -> bool:
+        """Every panel of the range holds what was asked for."""
+        return all(result == PanelWriteResult.OK for result in self.results)
+
+    @property
+    def failed(self) -> dict[int, PanelWriteResult | int]:
+        """The panels whose result is not ``OK``, each with its result.
+
+        Such a panel is not known to be as asked, and not known to be as
+        before either: a table can be in force and not stored, and after
+        ``NO_REPLY`` nothing is known. Read the panel (``scan_settings`` and
+        the others) before you decide what to do.
+        """
+        return {
+            self.first + i: result
+            for i, result in enumerate(self.results)
+            if result != PanelWriteResult.OK
+        }
+
+
+def decode_panel_write(payload: bytes) -> PanelWrite:
+    """Decode the reply of a command that writes a setting to panels.
+
+    SET_PANEL_BANK_WINDOWS, SET_PANEL_TRIG_WINDOWS and SET_PANEL_INFO reply
+    alike: ``first``, ``last``, the number of panels that are as asked, then one
+    result byte for each panel of the range.
+
+    Raises:
+        ProtocolError: The length does not fit the range the reply names,
+            or its count of good panels does not fit its results.
+    """
+    if len(payload) < 4:
+        raise ProtocolError(f"panel write: {len(payload)} bytes, expected 4 or more")
+    first, last, good = payload[0], payload[1], payload[2]
+    if not 1 <= first <= last or len(payload) != 3 + last - first + 1:
+        raise ProtocolError(
+            f"panel write: {len(payload)} bytes for panels {first} to {last}"
+        )
+    results: list[PanelWriteResult | int] = []
+    for value in payload[3:]:
+        try:
+            results.append(PanelWriteResult(value))
+        except ValueError:
+            results.append(value)
+    if good != results.count(PanelWriteResult.OK):
+        raise ProtocolError(
+            f"panel write: the reply counts {good} good panels, its results "
+            f"have {results.count(PanelWriteResult.OK)}"
+        )
+    return PanelWrite(first=first, last=last, results=tuple(results))
 
 
 @dataclass(frozen=True)

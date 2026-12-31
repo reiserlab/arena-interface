@@ -51,6 +51,8 @@ from .protocol import (
     FRAME_PREFIX_SIZE,
     I2C_READ_MAX,
     MANIFEST_BIN_INDEX,
+    PANEL_WINDOW_MAX_NS,
+    PANEL_WINDOWS_TOTAL_MAX_NS,
     PATTERN_BLOCK_MAX,
     PWM_DUTY_MAX,
     PWM_PERIOD_MAX_US,
@@ -106,6 +108,7 @@ _DEFAULT_FEATURES = (
     | Feature.PANEL_DIAG
     | Feature.PANEL_TAIL
     | Feature.DIO34_PWM
+    | Feature.PANEL_WINDOWS
     | Feature.PANEL_IDENTITY
     | Feature.BOOT_SCAN_FLAG
     | Feature.PATTERN_BLOCK_READ
@@ -228,6 +231,10 @@ _GATES: dict[int, Requirement] = {
     Opcode.SET_PANEL_REPLY_CHECK: Feature.PANEL_REPLY_CHECK,
     Opcode.GET_PANEL_DIAG: Feature.PANEL_DIAG,
     Opcode.GET_PANEL_TAIL: Feature.PANEL_TAIL,
+    Opcode.GET_PANEL_BANK_WINDOWS: Feature.PANEL_WINDOWS,
+    Opcode.SET_PANEL_BANK_WINDOWS: Feature.PANEL_WINDOWS,
+    Opcode.SET_PANEL_TRIG_WINDOWS: Feature.PANEL_IDENTITY,
+    Opcode.SET_PANEL_INFO: Feature.PANEL_IDENTITY,
     Opcode.GET_PATTERN_BLOCK: Feature.PATTERN_BLOCK_READ,
 }
 
@@ -356,6 +363,60 @@ class _CardFiles(dict[str, bytes]):
         self._changed()
 
 
+#: The scan a panel's firmware starts with: bank windows, and its table.
+_SCAN_DEFAULT: tuple[int, tuple[int, ...]] = (1, (7700, 9900, 16100, 11300))
+
+
+def _windows_problem(windows: list[int]) -> str:
+    """Why the controller refuses a window table; empty if it takes it."""
+    if max(windows) > PANEL_WINDOW_MAX_NS:
+        return "A window is longer than 45000 ns"
+    if sum(windows) > PANEL_WINDOWS_TOTAL_MAX_NS:
+        return "The four windows total more than 48000 ns"
+    return ""
+
+
+def _derived_trig(windows: tuple[int, ...]) -> tuple[int, ...]:
+    """The Triggered windows of a panel without a Triggered table.
+
+    A third of each standard window, rounded; a bank that is on never
+    gets 0, which would mean dark.
+    """
+    return tuple(max(1, (2 * ns + 3) // 6) if ns else 0 for ns in windows)
+
+
+@dataclass
+class _PanelConfig:
+    """What one simulated panel holds of its settings.
+
+    A table is ``(mode or trigger flags, four windows in ns)``; the label is
+    ``(type, serial number, days since 2000-01-01)``. The panel keeps three
+    records in its flash: the standard table (page 0), the Triggered table
+    (page 1) and the label (page 2).
+    """
+
+    scan: tuple[int, tuple[int, ...]] = _SCAN_DEFAULT
+    scan_stored: tuple[int, tuple[int, ...]] | None = None
+    trig: tuple[int, tuple[int, ...]] | None = None  # None: from the scan table
+    trig_stored: tuple[int, tuple[int, ...]] | None = None
+    label: tuple[int, int, int] | None = None
+    #: The pages whose last store or erase failed.
+    store_failed: set[int] = field(default_factory=set)
+
+    @property
+    def checksum(self) -> int:
+        """Checksum of the configuration in force, as the panel computes it.
+
+        CRC-16/CCITT-FALSE over the scan mode, the standard windows, a byte
+        of Triggered state (bit 0 a table is set, from bit 1 the trigger
+        flags) and the Triggered windows in force.
+        """
+        mode, windows = self.scan
+        flags, trig = self.trig or (0, _derived_trig(windows))
+        state = (1 if self.trig else 0) | (flags << 1)
+        return crc16_ccitt_false(struct.pack("<B4HB4H", mode, *windows, state, *trig))
+
+
 class FakeController:
     """Simulated controller state and command handling.
 
@@ -426,6 +487,19 @@ class FakeController:
         absent_panels: Numbers of the panels that do not answer (the first
             panel is 1). The controller notices at its next presence scan
             (PANEL_INVENTORY_SCAN, or a start).
+        panels_without_settings: Numbers of the panels whose firmware has
+            no settings query: they give no valid reply to
+            GET_PANEL_BANK_WINDOWS and to the commands that write a setting.
+        panels_without_pages: Numbers of the panels whose firmware answers
+            every page of the settings query with page 0: it has the scan
+            table only, no Triggered table and no label.
+        panel_store_fails: Numbers of the panels that cannot write their
+            flash: a store or an erase fails there. As on a panel, a table
+            that was sent is in force all the same; what is stored stays.
+        panel_writes_lost: Numbers of the panels a write does not reach:
+            they answer the read-back with what they held.
+        panels_not_applying: Numbers of the panels whose scan does not take
+            up a configuration: they hold it and report it as not applied.
         pd_source: How the USB-C source answers in a Power Delivery
             negotiation: ``"accepts"`` (the default), ``"rejects"`` or
             ``"silent"`` (no answer). As on the controller, the negotiation
@@ -504,6 +578,14 @@ class FakeController:
         self.analog_loopback: tuple[float, float] | None = None
         self.analog_out_fault = False
         self.absent_panels: set[int] = set()
+        self.panels_without_settings: set[int] = set()
+        self.panels_without_pages: set[int] = set()
+        self.panel_store_fails: set[int] = set()
+        self.panel_writes_lost: set[int] = set()
+        self.panels_not_applying: set[int] = set()
+        # What each panel holds (the panels are not restarted with the
+        # controller): made when a panel is first asked.
+        self._panel_config: dict[int, _PanelConfig] = {}
         self.sweep_reads = 0
         self.pd_source = "accepts"
         self._panel_crc: dict[int, int] = {}  # firmware each panel runs
@@ -2650,6 +2732,7 @@ class FakeController:
             )
             if p[0] in self._identity:
                 self._identity[p[0]] = bytes([0x48, self._sweep_id]) + bytes(60)
+            self._restart_panel(p[0])  # the panel starts the new image
         return reply
 
     # The panels as a fleet
@@ -2808,19 +2891,17 @@ class FakeController:
         for number, status in self._panel_status.items():
             if status == PanelStatus.ABSENT:
                 continue  # not asked
-            # Page 0: applied, the build's default; mode and standard table.
-            scan = struct.pack(
-                "<3B4HB", 1, 0x09, self._panel_mode, 7700, 9900, 16100, 11300, 0xFF
-            )
-            # Page 1: applied, no table set (derived); falling edge.
-            trig = struct.pack("<3B4HB", 2, 0x09, 0, 2567, 3300, 5367, 3767, 0xFF)
-            # Page 2: a label (type 5, a serial number, 2026-12-19) and checksum.
-            chip = bytes.fromhex("e661385283") + bytes([0, number, 0x25])
-            label = struct.pack(
-                "<2B8sHIHH", 3, 0x03, chip, 5, 1000 + number, 9849, 0x4659
-            )
-            pages = b"".join(page.ljust(20, b"\x00") for page in (scan, trig, label))
-            self._identity[number] = bytes([0x0F, self._sweep_id]) + pages
+            if number in self.absent_panels | self.panels_without_settings:
+                # Asked, and no page read.
+                self._identity[number] = bytes([0x08, self._sweep_id]) + bytes(60)
+                continue
+            pages = [self._panel_page(number, page) for page in range(3)]
+            state = 0x0F
+            if number in self.panels_without_pages:
+                # Page 0 came back three times: one page read, wrong format.
+                state = 0x19
+                pages[1:] = [bytes(20), bytes(20)]
+            self._identity[number] = bytes([state, self._sweep_id]) + b"".join(pages)
 
     def _panel_identity(self, p: bytes) -> bytes:
         op = Opcode.GET_PANEL_IDENTITY
@@ -2840,7 +2921,8 @@ class FakeController:
                 1,
                 (0x01 if self._identity_done else 0) | (0x02 if running else 0),
                 self.panel_count if known else 0,
-                len(self._identity),
+                # The panels all three pages of which were read.
+                sum(1 for record in self._identity.values() if record[0] & 7 == 7),
                 self._sweep_id,
                 1 if running else 0,
                 age & 0xFFFFFFFF,
@@ -2958,6 +3040,286 @@ class FakeController:
         )
         return _resp(op, 0, record)
 
+    # What one panel holds: the scan table, the Triggered table, the label
+
+    def _config(self, number: int) -> _PanelConfig:
+        """The settings of a panel, as its firmware starts with them."""
+        config = self._panel_config.get(number)
+        if config is None:
+            # A label: type 5, a serial number, 2026-12-19.
+            config = _PanelConfig(label=(5, 1000 + number, 9849))
+            self._panel_config[number] = config
+        return config
+
+    def restart_panels(self) -> None:
+        """Switch the panels off and on: what was not stored is lost."""
+        with self.lock:
+            for number in list(self._panel_config):
+                self._restart_panel(number)
+            self._void_identity(1, self._build_panels)
+
+    def _restart_panel(self, number: int) -> None:
+        """One panel starts anew: it has what its flash holds, and no flags."""
+        config = self._panel_config.get(number)
+        if config is not None:
+            config.scan = config.scan_stored or _SCAN_DEFAULT
+            config.trig = config.trig_stored
+            config.store_failed.clear()
+
+    def _panel_page(self, number: int, page: int) -> bytes:
+        """A page of a panel's settings (20 bytes, the format byte first)."""
+        config = self._config(number)
+        if number in self.panels_without_pages:
+            page = 0
+        failed = 0x10 if page in config.store_failed else 0
+        applied = 0 if number in self.panels_not_applying else 0x01
+        if page == 0:
+            mode, windows = config.scan
+            stored = config.scan_stored
+            flags = (
+                applied  # the scan runs the table
+                | (0x02 if stored else 0)
+                | (0x04 if stored == config.scan else 0)
+                | (0x08 if config.scan == _SCAN_DEFAULT else 0)
+                | failed
+            )
+            return struct.pack(
+                "<3B4HB4H",
+                1,
+                flags,
+                mode,
+                *windows,
+                *((stored[0], *stored[1]) if stored else (0xFF, 0, 0, 0, 0)),
+            )
+        if page == 1:
+            # Without a table of its own: a third of the standard table, and
+            # the falling edge.
+            edge, windows = config.trig or (0, _derived_trig(config.scan[1]))
+            stored = config.trig_stored
+            flags = (
+                applied
+                | (0x02 if stored else 0)
+                | (0x04 if stored is not None and stored == config.trig else 0)
+                | (0x08 if config.trig is None else 0)
+                | failed
+            )
+            return struct.pack(
+                "<3B4HB4H",
+                2,
+                flags,
+                edge,
+                *windows,
+                *((stored[0], *stored[1]) if stored else (0xFF, 0, 0, 0, 0)),
+            )
+        chip = bytes.fromhex("e661385283") + bytes([0, number, 0x25])
+        flags = applied | (0x02 if config.label else 0) | failed
+        return struct.pack(
+            "<2B8sHIHH", 3, flags, chip, *(config.label or (0, 0, 0)), config.checksum
+        )
+
+    def _panel_refusal(self, op: int) -> bytes | None:
+        """Why the controller does not address a panel now, if it does not."""
+        if self._display_running():
+            return _resp(
+                op, ErrorCode.DISPLAY_ACTIVE, "Stop display before addressing a panel"
+            )
+        if self._fp_reads_left is not None:
+            return _resp(op, 1, "Panel fingerprint sweep in progress")
+        if self._identity_reads_left is not None:
+            return _resp(op, 1, "Panel identity sweep in progress")
+        return None
+
+    def _void_identity(self, first: int, last: int) -> None:
+        """A command wrote to these panels: their identity records are void."""
+        for number in range(first, last + 1):
+            if number in self._identity:
+                self._identity[number] = bytes([0x48, self._sweep_id]) + bytes(60)
+
+    def _get_panel_bank_windows(self, p: bytes) -> bytes:
+        op = Opcode.GET_PANEL_BANK_WINDOWS
+        pages = Feature.PANEL_IDENTITY in self.features
+        if not pages and len(p) != 1:
+            return _resp(op, 1, "Expected [02 DC panel]")
+        if len(p) not in (1, 2) or (len(p) == 2 and p[1] > 2):
+            return _resp(
+                op, 1, "Expected [02 DC panel] or [03 DC panel page], page 0..2"
+            )
+        number = p[0]
+        if not 1 <= number <= self.panel_count:  # the active rows only
+            return _resp(op, 1, "Panel number out of range")
+        refusal = self._panel_refusal(op)
+        if refusal is not None:
+            return refusal
+        self.panel_queries.append(number)
+        if number in self.absent_panels | self.panels_without_settings:
+            return _resp(op, 1, "no valid reply:" + "00" * 24)
+        page = p[1] if len(p) == 2 else 0
+        return _resp(op, 0, b"\x00" + self._panel_page(number, page))
+
+    def _write_panels(
+        self,
+        op: int,
+        first: int,
+        last: int,
+        action: int,
+        page: int,
+        value: tuple[Any, ...],
+        want: bytes,
+    ) -> bytes:
+        """Send a setting to a range of panels, then read each of them back.
+
+        ``value`` is the table or the label as ``_PanelConfig`` holds it,
+        ``want`` the same as the bytes of the page.
+        """
+        self._void_identity(first, last)
+        deaf = self.absent_panels | self.panels_without_settings
+        for number in range(first, last + 1):
+            self.panel_queries.append(number)
+            if number in deaf | self.panel_writes_lost:
+                continue
+            if page and number in self.panels_without_pages:
+                continue  # firmware with the scan table only
+            self._panel_takes(number, action, page, value)
+        results = [
+            1 if number in deaf else self._read_back(number, action, page, want)
+            for number in range(first, last + 1)
+        ]
+        return _resp(op, 0, bytes([first, last, results.count(0), *results]))
+
+    def _panel_takes(
+        self, number: int, action: int, page: int, value: tuple[Any, ...]
+    ) -> None:
+        """What a panel does with a setting it is sent.
+
+        As the panel firmware: a table is in force at once, and the flash
+        comes after it. So a table whose store failed is in force all the
+        same, and an erase that failed leaves the stored one, with the
+        default in force. A label is only ever stored.
+        """
+        config = self._config(number)
+        new = None if action == 2 else value
+        if page == 0:
+            config.scan = new or _SCAN_DEFAULT
+            stored: tuple[Any, ...] | None = config.scan_stored
+        elif page == 1:
+            config.trig = new
+            stored = config.trig_stored
+        else:
+            stored = config.label
+        if not action:
+            return  # in force until a restart; the flag of the last store stays
+        if action == 1 and stored == new:
+            config.store_failed.discard(page)  # stored already: no flash write
+        elif number in self.panel_store_fails:
+            config.store_failed.add(page)
+        else:
+            config.store_failed.discard(page)
+            if page == 0:
+                config.scan_stored = new
+            elif page == 1:
+                config.trig_stored = new
+            else:
+                config.label = new
+
+    def _read_back(self, number: int, action: int, page: int, want: bytes) -> int:
+        """The result the controller gives a panel: it reads the page back."""
+        reply = self._panel_page(number, page)
+        if reply[0] != page + 1:
+            return 4  # page 0 where another was asked for
+        flags = reply[1]
+        # The flag is that of the last store or erase: it does not judge a
+        # table that was only set.
+        if action and flags & 0x10:
+            return 3
+        stored = bool(flags & 0x02)
+        if page == 2:
+            if action == 2:
+                return 2 if stored else 0
+            return 0 if stored and reply[10:18] == want else 2
+        done = 0 if flags & 0x01 else 5  # 5: the scan does not run it yet
+        if action == 2:
+            # Bit 3: the default of the build (page 0), no table set (page 1).
+            erased = not stored and flags & 0x08 and (page == 0 or reply[2] == 0)
+            return done if erased else 2
+        if (page == 1 and flags & 0x08) or reply[2:11] != want:
+            return 2
+        if action == 1 and not (stored and reply[11:20] == want):
+            return 2
+        return done
+
+    def _set_panel_bank_windows(self, p: bytes) -> bytes:
+        op = Opcode.SET_PANEL_BANK_WINDOWS
+        if len(p) != 12:
+            return _resp(op, 1, "Expected [0D DD first last action mode 4 x u16 ns]")
+        first, last, action, mode, *windows = struct.unpack("<4B4H", p)
+        if first < 1 or last < first or last > self.panel_count:
+            return _resp(op, 1, "Panel range out of range")
+        if action > 2:
+            return _resp(op, 1, "Action must be 0 (RAM), 1 (store) or 2 (erase)")
+        if action != 2:
+            if mode > 1:
+                return _resp(op, 1, "Mode must be 0 (legacy) or 1 (bank windows)")
+            problem = _windows_problem(windows)
+            if problem:
+                return _resp(op, 1, problem)
+        refusal = self._panel_refusal(op)
+        if refusal is not None:
+            return refusal
+        table = (mode, tuple(windows))
+        want = struct.pack("<B4H", mode, *windows)
+        return self._write_panels(op, first, last, action, 0, table, want)
+
+    def _set_panel_trig_windows(self, p: bytes) -> bytes:
+        op = Opcode.SET_PANEL_TRIG_WINDOWS
+        with_flags = len(p) == 12 and Feature.RANGE in self.features
+        if len(p) != 11 and not with_flags:
+            return _resp(
+                op,
+                1,
+                "Expected [0C DF first last action 4 x u16 ns] or [0D DF ... flags]"
+                if Feature.RANGE in self.features
+                else "Expected [0C DF first last action 4 x u16 ns]",
+            )
+        first, last, action, *windows = struct.unpack("<3B4H", p[:11])
+        flags = p[11] if with_flags else 0
+        if flags & ~0x01:
+            return _resp(
+                op, 1, "Trigger flags: bit0 = rising edge, every other bit must be 0"
+            )
+        if first < 1 or last < first or last > self.panel_count:
+            return _resp(op, 1, "Panel range out of range")
+        if action > 2:
+            return _resp(op, 1, "Action must be 0 (session), 1 (store) or 2 (erase)")
+        if action != 2:
+            problem = _windows_problem(windows)
+            if problem:
+                return _resp(op, 1, problem)
+        refusal = self._panel_refusal(op)
+        if refusal is not None:
+            return refusal
+        table = (flags, tuple(windows))
+        want = struct.pack("<B4H", flags, *windows)
+        return self._write_panels(op, first, last, action, 1, table, want)
+
+    def _set_panel_info(self, p: bytes) -> bytes:
+        op = Opcode.SET_PANEL_INFO
+        if len(p) != 11:
+            return _resp(
+                op, 1, "Expected [0C D9 first last action type u16 serial u32 date u16]"
+            )
+        first, last, action, *label = struct.unpack("<3BHIH", p)
+        if first < 1 or last < first or last > self.panel_count:
+            return _resp(op, 1, "Panel range out of range")
+        if action not in (1, 2):
+            return _resp(op, 1, "Action must be 1 (store) or 2 (erase)")
+        if action == 1 and last != first:
+            return _resp(op, 1, "A label is stored on one panel: first must equal last")
+        refusal = self._panel_refusal(op)
+        if refusal is not None:
+            return refusal
+        want = struct.pack("<HIH", *label)
+        return self._write_panels(op, first, last, action, 2, tuple(label), want)
+
     def _panel_diag(self, p: bytes) -> bytes:
         op = Opcode.GET_PANEL_DIAG
         if len(p) != 1:
@@ -3051,6 +3413,10 @@ _HANDLERS: dict[int, Callable[[FakeController, bytes], bytes]] = {
     Opcode.GET_PANEL_REPLY_STATS: FakeController._reply_stats,
     Opcode.SET_PANEL_REPLY_CHECK: FakeController._set_reply_check,
     Opcode.GET_PANEL_DIAG: FakeController._panel_diag,
+    Opcode.GET_PANEL_BANK_WINDOWS: FakeController._get_panel_bank_windows,
+    Opcode.SET_PANEL_BANK_WINDOWS: FakeController._set_panel_bank_windows,
+    Opcode.SET_PANEL_TRIG_WINDOWS: FakeController._set_panel_trig_windows,
+    Opcode.SET_PANEL_INFO: FakeController._set_panel_info,
     Opcode.GET_PANEL_TAIL: FakeController._panel_tail,
     Opcode.GET_METRONOME: FakeController._metronome,
     Opcode.SET_POWER_INPUT: FakeController._set_power_input,

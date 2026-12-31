@@ -71,6 +71,10 @@ I2C_WRITE_MAX = 45
 I2C_READ_MAX = 64
 #: Most 1 ms samples in one GET_ANALOG_SAMPLES reply.
 ANALOG_SAMPLES_MAX = 26
+#: Longest on-time of one bank in a panel's window table, in ns.
+PANEL_WINDOW_MAX_NS = 45000
+#: Longest sum of the four on-times of a panel's window table, in ns.
+PANEL_WINDOWS_TOTAL_MAX_NS = 48000
 #: Widest band around 0 V that closed-loop control can read as 0, in
 #: millivolts (SET_ANALOG_CAL).
 ANALOG_DEADBAND_MAX_MV = 2000
@@ -167,7 +171,11 @@ class Opcode(IntEnum):
     SET_PANEL_REPLY_CHECK = 0xD5
     GET_PANEL_DIAG = 0xD6
     GET_PANEL_TAIL = 0xD8
+    SET_PANEL_INFO = 0xD9
+    GET_PANEL_BANK_WINDOWS = 0xDC
+    SET_PANEL_BANK_WINDOWS = 0xDD
     GET_PANEL_IDENTITY = 0xDE
+    SET_PANEL_TRIG_WINDOWS = 0xDF
     SET_FIRMWARE_FILE = 0xE0
     GET_FIRMWARE_INFO = 0xE3
     ALL_ON = 0xFF
@@ -383,6 +391,43 @@ class AnalogCalMethod(IntEnum):
     least 3 V apart, and a wider limit for the gain."""
 
 
+class PanelScanMode(IntEnum):
+    """How a panel's scan lights the four LED banks."""
+
+    ONE_TYPE = 0
+    """For a panel with one type of LED: all columns are lit in each of the
+    four windows, so an LED is on for the sum of the table."""
+    BANK_WINDOWS = 1
+    """For a panel with four types of LED: the columns of each bank are lit
+    in that bank's window, so each type is on for its own time."""
+
+
+class PanelWriteResult(IntEnum):
+    """What the controller found when it read a panel back after a write.
+
+    Only ``OK`` says that the panel is as asked. The others do not say that
+    nothing changed: a table can be in force and not stored.
+    """
+
+    OK = 0
+    """The panel holds what was asked for."""
+    NO_REPLY = 1
+    """No valid reply: no panel there, or panel firmware without the
+    command. What the panel holds is not known."""
+    DIFFERENT = 2
+    """The panel answered, and holds something else than was asked for."""
+    STORE_FAILED = 3
+    """The panel reports that its last store or erase failed. The controller
+    compared nothing else then: a table that was sent is usually in force,
+    but that and what the flash holds are known only from reading the
+    panel."""
+    PANEL_ERROR = 4
+    """The panel answered with an error status or another page format:
+    panel firmware without the command."""
+    NOT_APPLIED = 5
+    """The panel holds the table, and its scan does not run it yet."""
+
+
 class AoLutMode(IntEnum):
     """How an analog-output lookup table advances."""
 
@@ -453,9 +498,11 @@ class Feature(IntFlag):
     the two ports.
     """
     PANEL_WINDOWS = 1 << 10
-    """GET/SET_PANEL_BANK_WINDOWS (0xDC, 0xDD)."""
+    """GET/SET_PANEL_BANK_WINDOWS (0xDC page 0, 0xDD)."""
     PANEL_IDENTITY = 1 << 11
-    """GET_PANEL_IDENTITY (0xDE), the identity sweep, 0xD9 and 0xDF."""
+    """GET_PANEL_IDENTITY (0xDE), the identity sweep, pages 1 and 2 of
+    GET_PANEL_BANK_WINDOWS (0xDC), SET_PANEL_INFO (0xD9) and
+    SET_PANEL_TRIG_WINDOWS (0xDF)."""
     BOOT_SCAN_FLAG = 1 << 12
     """The panel inventory reports a start-up scan that is still pending."""
     PATTERN_BLOCK_READ = 1 << 13

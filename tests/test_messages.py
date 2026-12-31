@@ -1,6 +1,7 @@
 import dataclasses
 import datetime
 import struct
+from collections.abc import Callable
 
 import pytest
 
@@ -28,8 +29,10 @@ from arena_interface.protocol import (
     PanelDisplayMode,
     PanelInventoryFlag,
     PanelScan,
+    PanelScanMode,
     PanelStatus,
     PanelTailFlag,
+    PanelWriteResult,
     PdState,
     RowsSource,
     TrialMode,
@@ -1734,3 +1737,139 @@ def test_decode_i2c_scan() -> None:
         m.decode_i2c_scan(bytes([2, 0x44]))
     with pytest.raises(ProtocolError, match="do not fit"):
         m.decode_i2c_scan(bytes([1, 0x44, 0x6A]))
+
+
+def test_panel_settings_requests() -> None:
+    assert m.get_panel_bank_windows(3).frame == bytes([0x02, 0xDC, 3])
+    assert m.get_panel_bank_windows(3).requires == Feature.PANEL_WINDOWS
+    assert m.get_panel_bank_windows(3, 2).frame == bytes([0x03, 0xDC, 3, 2])
+    # The pages came later than the command: a build must have both.
+    for page in (1, 2):
+        assert m.get_panel_bank_windows(3, page).requires == (
+            Feature.PANEL_WINDOWS | Feature.PANEL_IDENTITY
+        )
+    assert m.get_panel_bank_windows(3).timeout == m.PANEL_READ_TIMEOUT
+    table = (5000, 6000, 7000, 8000)
+    packed = struct.pack("<4H", *table)
+    request = m.set_panel_bank_windows(1, 20, 1, table, store=True)
+    assert request.frame == bytes([0x0D, 0xDD, 1, 20, 1, 1]) + packed
+    assert request.timeout == m.PANEL_WRITE_TIMEOUT
+    assert request.requires == Feature.PANEL_WINDOWS
+    named = m.set_panel_bank_windows(
+        1, 20, PanelScanMode.BANK_WINDOWS, table, store=True
+    )
+    assert named.frame == request.frame
+    with pytest.raises(ValueError, match="mode must be one of ONE_TYPE=0"):
+        # Another enumeration's 0 is not a scan mode.
+        m.set_panel_bank_windows(1, 20, PanelDisplayMode.ONESHOT, table)
+    erase = m.erase_panel_bank_windows(2, 3)
+    assert erase.frame == bytes([0x0D, 0xDD, 2, 3, 2]) + bytes(9)
+    assert m.set_panel_trig_windows(1, 2, table, rising_edge=False).frame == (
+        bytes([0x0C, 0xDF, 1, 2, 0]) + packed
+    )
+    edge = m.set_panel_trig_windows(1, 2, table, rising_edge=True)
+    assert edge.frame == bytes([0x0D, 0xDF, 1, 2, 0]) + packed + b"\x01"
+    # The command came with the identity pages, the edge with the range.
+    assert edge.requires == Feature.PANEL_IDENTITY | Feature.RANGE
+    with pytest.raises(TypeError, match="rising_edge"):
+        # Every command sets the edge: there is no default to forget.
+        m.set_panel_trig_windows(1, 2, table)  # type: ignore[call-arg]
+    erase = m.erase_panel_trig_windows(1, 2)
+    assert erase.frame == bytes([0x0C, 0xDF, 1, 2, 2]) + bytes(8)
+    day = datetime.date(2000, 1, 2)
+    assert m.set_panel_info(9, 0xFFFF, 0xFFFFFFFF, day).frame == (
+        bytes([0x0C, 0xD9, 9, 9, 1]) + b"\xff\xff" + b"\xff\xff\xff\xff" + b"\x01\x00"
+    )
+    assert m.set_panel_info(9, 1, 2).frame[-2:] == b"\x00\x00"  # no date
+    stamp = datetime.datetime(2027, 1, 5, 12, 30)
+    assert m.set_panel_info(9, 1, 2, stamp) == m.set_panel_info(9, 1, 2, stamp.date())
+    assert m.erase_panel_info(1, 20).frame == bytes([0x0C, 0xD9, 1, 20, 2]) + bytes(8)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: m.get_panel_bank_windows(0),
+        lambda: m.get_panel_bank_windows(1, 3),
+        lambda: m.get_panel_bank_windows(1, True),
+        lambda: m.set_panel_bank_windows(0, 1, 1, (1, 2, 3, 4)),
+        lambda: m.set_panel_bank_windows(2, 1, 1, (1, 2, 3, 4)),
+        lambda: m.set_panel_bank_windows(1, 256, 1, (1, 2, 3, 4)),
+        lambda: m.set_panel_bank_windows(1, 2, 2, (1, 2, 3, 4)),
+        lambda: m.set_panel_bank_windows(1, 2, 1, (1, 2, 3)),
+        lambda: m.set_panel_bank_windows(1, 2, 1, (1, 2, 3, 4, 5)),
+        lambda: m.set_panel_bank_windows(1, 2, 1, (45001, 0, 0, 0)),
+        lambda: m.set_panel_bank_windows(1, 2, 1, (-1, 0, 0, 0)),
+        lambda: m.set_panel_bank_windows(1, 2, 1, (12000, 12000, 12000, 12001)),
+        lambda: m.set_panel_bank_windows(1, 2, 1, (1.0, 2, 3, 4)),
+        lambda: m.set_panel_bank_windows(1, 2, 1, b"\x01\x02\x03\x04"),
+        lambda: m.set_panel_bank_windows(1, 2, 1, (1, 2, 3, 4), store=1),
+        # A dict would give its keys, and a set has no order.
+        lambda: m.set_panel_bank_windows(1, 2, 1, {0: 9, 1: 9, 2: 9, 3: 9}),
+        lambda: m.set_panel_bank_windows(1, 2, 1, {1, 2, 3, 4}),
+        lambda: m.set_panel_trig_windows(
+            1, 2, {0: 9, 1: 9, 2: 9, 3: 9}, rising_edge=False
+        ),
+        lambda: m.set_panel_trig_windows(1, 2, iter((1, 2, 3, 4)), rising_edge=False),
+        lambda: m.set_panel_trig_windows(1, 2, (1, 2, 3, 4), rising_edge=1),
+        lambda: m.set_panel_trig_windows(
+            1, 2, (1, 2, 3, 4), rising_edge=False, store="yes"
+        ),
+        lambda: m.erase_panel_trig_windows(3, 2),
+        lambda: m.set_panel_info(0, 1, 1),
+        lambda: m.set_panel_info(1, 65536, 1),
+        lambda: m.set_panel_info(1, 1, -1),
+        lambda: m.set_panel_info(1, 1, 1, datetime.date(2000, 1, 1)),
+        lambda: m.set_panel_info(1, 1, 1, datetime.date(2180, 1, 1)),
+        lambda: m.set_panel_info(1, 1, 1, "2027-01-05"),
+        lambda: m.erase_panel_info(1, 0),
+    ],
+)
+def test_panel_settings_requests_refuse_bad_values(build: Callable[[], object]) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        build()
+
+
+def test_decode_panel_settings_pages() -> None:
+    scan = b"\x00" + struct.pack("<3B4HB4H", 1, 0x07, 1, 1, 2, 3, 4, 1, 1, 2, 3, 4)
+    settings = m.decode_panel_scan_settings(scan)
+    assert settings.applied and settings.active_equals_stored
+    assert not settings.active_is_build_default and not settings.store_failed
+    assert settings.active_windows == settings.stored_windows == (1, 2, 3, 4)
+    trigger = m.decode_panel_trigger_settings(
+        b"\x00" + struct.pack("<3B4HB4H", 2, 0x09, 0, 5, 6, 7, 8, 0xFF, 0, 0, 0, 0)
+    )
+    assert not trigger.table_set and trigger.windows == (5, 6, 7, 8)
+    assert trigger.stored_rising_edge is None and trigger.stored_windows is None
+    chip = bytes(range(8))
+    label = m.decode_panel_label(
+        b"\x00" + struct.pack("<2B8sHIHH", 3, 0x03, chip, 5, 77, 1, 0xBEEF)
+    )
+    assert label.chip_id == chip.hex() and label.has_label
+    assert (label.panel_type, label.serial, label.checksum) == (5, 77, 0xBEEF)
+    assert label.date == datetime.date(2000, 1, 2)
+    # The checks: the length, the panel's status, the page's format.
+    with pytest.raises(ProtocolError, match="20 bytes, expected 21"):
+        m.decode_panel_scan_settings(scan[:-1])
+    with pytest.raises(ProtocolError, match="status 2"):
+        m.decode_panel_scan_settings(b"\x02" + scan[1:])
+    for decode in (m.decode_panel_trigger_settings, m.decode_panel_label):
+        with pytest.raises(ProtocolError, match="does not have this page"):
+            decode(scan)  # page 0, as panel firmware without pages sends
+
+
+def test_decode_panel_write() -> None:
+    written = m.decode_panel_write(bytes([3, 6, 2, 0, 1, 0, 9]))
+    assert (written.first, written.last) == (3, 6) and not written.ok
+    assert written.results == (PanelWriteResult.OK, PanelWriteResult.NO_REPLY, 0, 9)
+    assert written.failed == {4: PanelWriteResult.NO_REPLY, 6: 9}
+    assert m.decode_panel_write(bytes([5, 5, 1, 0])).ok
+    for bad in (
+        bytes([1, 2, 2]),  # no results
+        bytes([1, 2, 1, 0]),  # one result for two panels
+        bytes([2, 1, 0, 1]),  # the range the wrong way round
+        bytes([0, 0, 1, 0]),  # no panel 0
+        bytes([1, 2, 1, 0, 0]),  # the count does not fit
+    ):
+        with pytest.raises(ProtocolError):
+            m.decode_panel_write(bad)

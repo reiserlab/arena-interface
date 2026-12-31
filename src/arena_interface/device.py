@@ -19,6 +19,7 @@ not atomic; use your own lock if another thread must not interleave.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import logging
 import threading
 import time
@@ -68,10 +69,14 @@ from .messages import (
     PanelIdentity,
     PanelIdentitySummary,
     PanelInventory,
+    PanelLabel,
     PanelReplyCounts,
     PanelReplyStats,
+    PanelScanSettings,
     PanelTailRecord,
     PanelTailTable,
+    PanelTriggerSettings,
+    PanelWrite,
     PatternBlock,
     PatternInfo,
     PowerInputStatus,
@@ -107,6 +112,8 @@ from .protocol import (
     Opcode,
     OperatingMode,
     PanelScan,
+    PanelScanMode,
+    PanelWriteResult,
     RowsSource,
     TrialMode,
     stream_frame_size,
@@ -165,6 +172,18 @@ _MARKER_HEALTH = m.get_health().frame
 CLOSE_TIMEOUT = 0.5
 #: Times a file is read again in blocks when the card's files changed meanwhile.
 BLOCK_READ_TRIES = 3
+
+
+def _write_summary(written: PanelWrite) -> str:
+    """The result of a panel write in a line, for a message."""
+    if written.ok:
+        return f"panels {written.first} to {written.last} are as asked"
+    failed = ", ".join(
+        f"panel {number} "
+        + (result.name if isinstance(result, PanelWriteResult) else str(result))
+        for number, result in written.failed.items()
+    )
+    return f"of panels {written.first} to {written.last}, not as asked: {failed}"
 
 
 def _describe(requirement: Requirement) -> str:
@@ -3415,23 +3434,326 @@ class Panels:
                 the controller is working through the panels, there is no
                 such panel, or the panel gave no valid reply.
         """
-        request = m.get_panel_diag(panel_number)
+        reply = self._ask_panel(m.get_panel_diag(panel_number))
+        return m.decode_panel_diag(reply.payload)
+
+    def _ask_panel(self, request: m.Request) -> Response:
+        """Send a query that the controller passes on to one panel.
+
+        After no valid reply of the panel, and after no reply of the
+        controller to the query, the panels get dark frames before the
+        error is raised (see ``diagnostics``).
+        """
         with self._dev._lock:
             self._dev._gate(request)
             # The recovery after an earlier timeout first, and outside the
             # handler below: when it fails, the query was not sent, and the
             # display that may run is left alone.
             self._dev._recover()
+            self._no_reply_in_doubt(request)
             try:
-                reply = self._dev._send(request)
+                return self._dev._send(request)
             except (CommandError, DeviceTimeout) as err:
                 if isinstance(err, DeviceTimeout) or "no valid reply" in err.message:
-                    try:
-                        self._dev._send(m.all_off())
-                    except DeviceError as second:
-                        err.add_note(f"The dark frames were not sent either: {second}")
+                    self._dark_frames(err)
                 raise
-        return m.decode_panel_diag(reply.payload)
+
+    def _no_reply_in_doubt(self, request: m.Request) -> None:
+        """Refuse a request when the reply to an earlier one may still come.
+
+        For the requests whose reply does not say which panels it is for (a
+        page of settings, a diagnostics record), or says it and nothing
+        more (a write): such a reply, late, would pass for the reply to
+        this request. After a timeout the answer to a marker rules that
+        out; this is for the case that only the quiet line was known. Call
+        with the lock, after ``_recover``.
+        """
+        if self._dev._transport.reply_pending(request.opcode):
+            raise DeviceTimeout(
+                f"{request.opcode.name}: an earlier request of this command "
+                "timed out, and its reply may still come; it could not be "
+                "told from the reply to this one. Nothing was sent: "
+                "connect again first"
+            )
+
+    def _dark_frames(self, err: DeviceError) -> None:
+        """Send the panels dark frames after ``err``, which the caller raises.
+
+        A panel that was asked and gave no valid reply may still wait to be
+        read, and would lose the next message sent to it. A failure of the
+        dark frames becomes a note on ``err``.
+        """
+        try:
+            self._dev._send(m.all_off())
+        except DeviceError as second:
+            err.add_note(f"The dark frames were not sent either: {second}")
+
+    def scan_settings(self, panel_number: int) -> PanelScanSettings:
+        """Ask one panel for its scan mode and standard window table.
+
+        What ``identity(panel_number).scan`` holds from the last sweep,
+        read from the panel now. The rules of ``diagnostics`` apply: stop
+        the display first, only a panel whose firmware has the query, and
+        dark frames follow a panel that gives no valid reply.
+
+        Args:
+            panel_number: The panel; the first panel is 1. Within the rows
+                the controller drives.
+
+        Raises:
+            UnsupportedCommand: The firmware has no ``Feature.PANEL_WINDOWS``.
+            CommandError: The display runs (``ErrorCode.DISPLAY_ACTIVE``),
+                the controller is working through the panels, there is no
+                such panel, or the panel gave no valid reply.
+            ProtocolError: The panel answered with an error status.
+        """
+        reply = self._ask_panel(m.get_panel_bank_windows(panel_number))
+        return m.decode_panel_scan_settings(reply.payload)
+
+    def trigger_settings(self, panel_number: int) -> PanelTriggerSettings:
+        """Ask one panel for its Triggered window table and trigger edge.
+
+        As ``scan_settings``, for what ``identity(panel_number).trigger``
+        holds from the last sweep.
+
+        Raises:
+            UnsupportedCommand: The firmware has no ``Feature.PANEL_IDENTITY``.
+            CommandError: As ``scan_settings``.
+            ProtocolError: The panel answered with an error status, or with
+                another page: its firmware does not have this one.
+        """
+        reply = self._ask_panel(m.get_panel_bank_windows(panel_number, 1))
+        return m.decode_panel_trigger_settings(reply.payload)
+
+    def label(self, panel_number: int) -> PanelLabel:
+        """Ask one panel for its chip id, label and configuration checksum.
+
+        As ``scan_settings``, for what ``identity(panel_number).label``
+        holds from the last sweep.
+
+        Raises:
+            UnsupportedCommand: The firmware has no ``Feature.PANEL_IDENTITY``.
+            CommandError: As ``scan_settings``.
+            ProtocolError: The panel answered with an error status, or with
+                another page: its firmware does not have this one.
+        """
+        reply = self._ask_panel(m.get_panel_bank_windows(panel_number, 2))
+        return m.decode_panel_label(reply.payload)
+
+    def _write_panels(self, request: m.Request, first: int, last: int) -> PanelWrite:
+        """Send a command that writes a setting to a range of panels."""
+        with self._dev._lock:
+            self._dev._gate(request)
+            self._dev._recover()  # so that a failure below is the write's own
+            # The reply to a write names its range and nothing else: for
+            # the same panels a late one would pass for the reply to this
+            # write, whatever this one asks for.
+            self._no_reply_in_doubt(request)
+            try:
+                reply = self._dev._send(request)
+            except DeviceTimeout as err:
+                # The controller may have written to some of the panels, and
+                # a panel may wait to be read.
+                err.add_note(
+                    "The panels may hold the setting in part: read them "
+                    "before you write again."
+                )
+                self._dark_frames(err)
+                raise
+            try:
+                written = m.decode_panel_write(reply.payload)
+                if (written.first, written.last) != (first, last):
+                    raise ProtocolError(
+                        f"panel write: asked for panels {first} to {last}, the "
+                        f"reply is for {written.first} to {written.last}"
+                    )
+            except ProtocolError as err:
+                # The reply of an earlier write, or one that cannot be read.
+                # The reply to this one may still come: not for the next
+                # command. What the panels took is not known.
+                self._dev._drop_late()
+                err.add_note(
+                    "The panels may hold the setting in part: read them "
+                    "before you write again."
+                )
+                self._dark_frames(err)
+                raise
+            if PanelWriteResult.NO_REPLY in written.results:
+                # A panel that gave no valid reply may still wait to be
+                # read, and would lose the next message sent to it.
+                try:
+                    self._dev._send(m.all_off())
+                except DeviceError as err:
+                    # The write was answered: its result goes with the error.
+                    err.add_note(
+                        "The dark frames after a panel write were not sent. "
+                        f"The write itself was answered: {_write_summary(written)}"
+                    )
+                    raise
+        return written
+
+    def set_scan_table(
+        self,
+        first: int,
+        last: int,
+        mode: PanelScanMode | int,
+        windows: Sequence[int],
+        *,
+        store: bool = False,
+    ) -> PanelWrite:
+        """Set the scan mode and standard window table of a range of panels.
+
+        The controller sends the table to each panel, reads the panel back
+        and compares. The call returns also when panels did not take the
+        table: check ``ok`` of the result, or ``failed`` for the panels and
+        the reasons. A panel that is not ``OK`` is not known to be as
+        before: read it (``scan_settings``). The same holds for every panel
+        of the range after a ``DeviceTimeout`` of this call.
+
+        Nothing brings back what a panel held: read the panels and keep
+        what you read before you change or erase a setting you may want
+        again. Let one program at a time write to the panels: the
+        controller does not tell two writers apart.
+
+        Stop the display first; the controller also refuses while it works
+        through the panels after a scan. Only for panels whose firmware has
+        the command: a panel with older firmware shows its error display
+        (PE04), and its result is ``NO_REPLY``. After a ``NO_REPLY`` this
+        method sends the panels dark frames, as ``diagnostics`` does. What
+        the controller knew of these panels from an identity sweep is void
+        afterwards: sweep again (``scan(PanelScan.IDENTITY)``).
+
+        Args:
+            first: First panel of the range; the first panel is 1.
+            last: Last panel of the range.
+            mode: ``PanelScanMode.BANK_WINDOWS`` (1) for a panel with four
+                types of LED: each bank is lit in its own window.
+                ``PanelScanMode.ONE_TYPE`` (0) for a panel with one type:
+                all columns are lit in every window, so an LED is on for
+                the sum of the four.
+            windows: The four windows in ns (in bank-window mode the
+                on-time of each LED bank): one at most 45000, the four
+                together at most 48000.
+            store: Also store the table in the panel, so that it survives a
+                restart of the panel. Without, it is in force until then.
+
+        Raises:
+            UnsupportedCommand: The firmware has no ``Feature.PANEL_WINDOWS``.
+            CommandError: The display runs (``ErrorCode.DISPLAY_ACTIVE``),
+                the controller is working through the panels, or the range
+                is not within the rows the controller drives.
+            DeviceTimeout: No reply came (the panels then get dark frames,
+                and may hold the table in part), or a reply to an earlier
+                write of this kind may still come and nothing was sent:
+                connect again then.
+            ProtocolError: The reply is not one to this write. As after a
+                timeout.
+        """
+        request = m.set_panel_bank_windows(first, last, mode, windows, store=store)
+        return self._write_panels(request, first, last)
+
+    def erase_scan_table(self, first: int, last: int) -> PanelWrite:
+        """Erase the stored scan mode and window table of a range of panels.
+
+        The panels go back to the default of their firmware. As
+        ``set_scan_table`` in everything else.
+        """
+        return self._write_panels(m.erase_panel_bank_windows(first, last), first, last)
+
+    def set_trigger_table(
+        self,
+        first: int,
+        last: int,
+        windows: Sequence[int],
+        *,
+        rising_edge: bool,
+        store: bool = False,
+    ) -> PanelWrite:
+        """Set the Triggered window table and trigger edge of a range of panels.
+
+        The table a panel uses for Triggered patterns (line sync of
+        two-photon imaging). The controller checks the windows against the
+        scan's limits only: whether they fit the rig is yours to check. The
+        row a trigger starts is longer than the sum of the four windows: by
+        0.2 us for each bank that is lit, 0.7 us for each dark one and 0.07
+        us, and the panel starts it about 1 us after the edge. Check that
+        against the scanner's turnaround gap and the line period.
+
+        Set the table with no Triggered pattern on the display. A panel
+        that restarted, or whose stored table cannot be read, runs the
+        derived table and the falling edge again and lights as if nothing
+        were wrong. So before every Triggered display read
+        ``trigger_settings`` of every panel and see ``applied``, the edge
+        and the windows you expect (``label(n).checksum`` is the short
+        form). Panel firmware from before the edge could be set shows an
+        error display (PE05) on ``rising_edge=True`` and stays on the
+        falling edge: the read shows that too. As ``set_scan_table`` in
+        everything else.
+
+        Args:
+            first: First panel of the range; the first panel is 1.
+            last: Last panel of the range.
+            windows: On-time of each of the four LED banks in ns; 0 keeps a
+                bank dark. One at most 45000, the four together at most
+                48000.
+            rising_edge: Fire on the rising edge of the trigger (True) or
+                on the falling edge (False). Every call sets the edge with
+                the table, so there is no default: say which.
+            store: Also store the table and the edge in the panel.
+
+        Raises:
+            UnsupportedCommand: The firmware has no
+                ``Feature.PANEL_IDENTITY``, or ``rising_edge`` is True and
+                it has no ``Feature.RANGE``.
+            CommandError: As ``set_scan_table``.
+            DeviceTimeout: As ``set_scan_table``.
+        """
+        request = m.set_panel_trig_windows(
+            first, last, windows, rising_edge=rising_edge, store=store
+        )
+        return self._write_panels(request, first, last)
+
+    def erase_trigger_table(self, first: int, last: int) -> PanelWrite:
+        """Erase the stored Triggered table of a range of panels.
+
+        The panels go back to a table derived from their standard table and
+        to the falling edge. As ``set_scan_table`` in everything else.
+        """
+        return self._write_panels(m.erase_panel_trig_windows(first, last), first, last)
+
+    def set_label(
+        self,
+        panel_number: int,
+        panel_type: int,
+        serial: int,
+        date: datetime.date | None = None,
+    ) -> PanelWrite:
+        """Store a label in one panel: its type, serial number and date.
+
+        One panel at a time. As ``set_scan_table`` in everything else; the
+        result has one entry.
+
+        Args:
+            panel_number: The panel; the first panel is 1.
+            panel_type: Panel type, 0-65535.
+            serial: Serial number, 0-4294967295.
+            date: Date of the label; None for no date.
+
+        Raises:
+            UnsupportedCommand: The firmware has no ``Feature.PANEL_IDENTITY``.
+            CommandError: As ``set_scan_table``.
+        """
+        request = m.set_panel_info(panel_number, panel_type, serial, date)
+        return self._write_panels(request, panel_number, panel_number)
+
+    def erase_label(self, first: int, last: int) -> PanelWrite:
+        """Erase the label of a range of panels.
+
+        A label that was erased is gone: read the labels (``label``) and
+        keep them first if the panels may need them again. As
+        ``set_scan_table`` in everything else.
+        """
+        return self._write_panels(m.erase_panel_info(first, last), first, last)
 
     def _same_panel(self, got: int, asked: int, what: str) -> None:
         """A one-panel reply names its panel: refuse one for another panel.
