@@ -786,8 +786,13 @@ Tests and packaging:
   diagnostics record and of the panel settings pages; no record captured from a panel
   checks it yet.
 
-Reviews: every commit of this branch had a Codex review of the working tree before it was
-made (standard and adversarial pass); what they found was fixed or is listed here. The
+Reviews: every commit of this branch up to `eb63023` had a Codex review of the working
+tree before it was made (standard and adversarial pass); what they found was fixed or is
+listed here. The five commits after it (`a923efb`, `5060bfe`, `685e5f5`, `79599b3`,
+`e7e6f5e`) had none: Codex reviews were on hold from 2026-12-31 13:10. In its place each
+had a written analysis by its author, and the stop change (`a923efb`) one independent
+read with a stress script, whose findings (all minor) were taken; an earlier Codex pass
+had reviewed the first design of that change only. A Codex round for the five is owed. The
 recovery change went through six passes; the fixes of the sixth were checked by tests and
 the full check run, not by a seventh pass. The panel settings change went through two (the
 second found that a late settings page could be taken for another panel's); the fixes of
