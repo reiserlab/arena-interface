@@ -39,6 +39,9 @@ __all__ = ["EventStream", "Sample", "Sampler", "Telemetry", "TelemetryEvent"]
 
 _log = logging.getLogger(__name__)
 _T = TypeVar("_T")
+#: Longest time, in seconds, that one catch-up reads the telemetry log with
+#: the device held.
+CATCH_UP_S = 1.0
 _WRAP = 2**32
 _WRAP_S = _WRAP / 1e6  # the controller's microsecond clock wraps every ~71.6 min
 # The firmware stamps a command record with its receipt time but appends it
@@ -135,7 +138,12 @@ class Telemetry:
         )
 
     def drain(self) -> list[TelemetryEvent]:
-        """Return every waiting event and acknowledge them all."""
+        """Return every waiting event and acknowledge them all.
+
+        A controller that writes records as fast as they can be read (analog
+        inputs logged at a high rate, on a slow connection) is read for
+        about a second: call again for the rest.
+        """
         with self._dev._lock:
             self._catch_up()
             if self._fetched_seq is not None:
@@ -241,13 +249,19 @@ class Telemetry:
             self._backlog[i] = TelemetryEvent(t, self._backlog[i].record)
 
     def _catch_up(self) -> None:
-        """Fetch every record waiting in the ring into the backlog."""
+        """Fetch the records waiting in the ring into the backlog.
+
+        Reads for at most ``CATCH_UP_S``: the device is held meanwhile, and
+        a controller that writes records as fast as they are read would
+        otherwise keep every other command waiting for good.
+        """
+        deadline = time.monotonic() + CATCH_UP_S
         while True:
             block, host = self._read_raw()
             if block.last_seq is not None:
                 # Page forward: the next read acknowledges this block.
                 self._accept([(block, host)])
-            if not block.more:
+            if not block.more or time.monotonic() >= deadline:
                 break
         # Re-time all fetched records now that the latest reset is known.
         if any(_is_boot(e.record) for e in self._backlog):

@@ -19,6 +19,7 @@ from arena_interface import (
     StateKind,
     StateRecord,
     TelemetryBlock,
+    streaming,
 )
 from arena_interface.protocol import Opcode
 from arena_interface.streaming import Telemetry
@@ -109,6 +110,35 @@ def test_breaking_out_loses_and_repeats_nothing(dev: Device) -> None:
     seqs = _seqs(first) + _seqs(rest)
     assert len(seqs) == 30
     assert seqs == list(range(seqs[0], seqs[0] + 30))
+
+
+def test_reading_gives_way_when_records_come_as_fast_as_they_are_read(
+    dev: Device, ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two inputs logged 500 times a second, on a slow line: 1000 records a second."""
+    monkeypatch.setattr(streaming, "CATCH_UP_S", 0.1)
+    dev.io.set_analog_in_config(True, True, log_hz=500)
+    ctrl.response_delay = 0.02  # a block of 12 records every 20 ms: 600 a second
+    time.sleep(0.05)
+    start = time.monotonic()
+    first = dev.telemetry.drain()
+    assert time.monotonic() - start < 0.5  # not for as long as the logging lasts
+    assert first
+    count = 0
+    for _event in dev.telemetry.events(duration=0.1):
+        count += 1
+    assert time.monotonic() - start < 1.0 and count
+    dev.stop()  # other commands get their turn
+    ctrl.response_delay = 0.0
+    dev.io.set_analog_in_config(False, False)
+    rest = dev.telemetry.drain()
+    samples = [
+        e.record.analog_sample
+        for e in rest
+        if isinstance(e.record, StateRecord) and e.record.analog_sample
+    ]
+    assert samples and dev.telemetry.lost == 0
+    assert dev.telemetry.drain() == []
 
 
 def test_lost_records_are_counted(
