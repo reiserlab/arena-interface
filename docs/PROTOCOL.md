@@ -359,8 +359,8 @@ controller holds" address no panel and are allowed while the display runs.
 | Op | Name | Request | Reply payload | Notes |
 |---|---|---|---|---|
 | E3 | GET_FIRMWARE_INFO | `E3` | 32 B footer: `magic[8], version[16], crc32:u32, size:u32` | Status 1 if no image. |
-| C8 | G6_PROGRAM_PANEL | `C8 panel_number` | ASCII result message | 1-based panel number. Requires ALL_OFF. Blocks for several seconds. Turns every output off before it begins, as 0x30 does (firmware `b51c72e` and later, wire format 2); status 1 "Not started: Analog Out did not answer (I2C)" if the converter fails, and the command does not begin. |
-| C9 | G6_VERIFY_PANEL | `C9 panel_number` | ASCII result message | Status 0 = CRC match. Requires ALL_OFF. Turns every output off before it begins, as 0x30 does (firmware `b51c72e` and later, wire format 2); status 1 "Not started: Analog Out did not answer (I2C)" if the converter fails, and the command does not begin. |
+| C8 | G6_PROGRAM_PANEL | `C8 panel_number` | Result message (ASCII, but the text for a panel that does not answer holds a UTF-8 dash) | 1-based panel number. Requires ALL_OFF, and no identity sweep running (status 1 "Panel identity sweep in progress"). The panel takes the image only when its bytes have the footer's CRC ("staged CRC mismatch"). Blocks for several seconds. Turns every output off before it begins, as 0x30 does (firmware `b51c72e` and later, wire format 2); status 1 "Not started: Analog Out did not answer (I2C)" if the converter fails, and the command does not begin. |
+| C9 | G6_VERIFY_PANEL | `C9 panel_number` | ASCII result message | Status 0 = CRC match: the CRC-32 the panel computes over its running firmware, for the length in the stored image's footer, equals the footer's. Status 1 for a difference and also when nothing could be compared (no image, a file without a valid footer, no reply from the panel); the text says which. Requires ALL_OFF. Turns every output off before it begins, as 0x30 does (firmware `b51c72e` and later, wire format 2); status 1 "Not started: Analog Out did not answer (I2C)" if the converter fails, and the command does not begin. |
 
 ### Reserved / rejected opcodes
 

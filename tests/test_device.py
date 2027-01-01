@@ -54,7 +54,7 @@ from arena_interface import (
 )
 from arena_interface import device as device_module
 from arena_interface import messages as m
-from arena_interface._crc import crc16_ccitt_false
+from arena_interface._crc import crc16_ccitt_false, crc32
 from arena_interface.device import IO
 from arena_interface.frame import (
     MAX_COMMAND_LENGTH,
@@ -2371,14 +2371,45 @@ def test_sd_info_without_card() -> None:
 # -- panel firmware ---------------------------------------------------------
 
 
+def _panel_image(app: bytes, version: bytes = b"v2") -> bytes:
+    """A panel firmware file: the image and its 32-byte footer."""
+    footer = b"G6PANFW\0" + version.ljust(16, b"\0")
+    return app + footer + struct.pack("<II", crc32(app), len(app))
+
+
 def test_panel_firmware(dev: Device, ctrl: FakeController) -> None:
     assert dev.panel_firmware.info() is None
-    image = bytes(4096) + b"G6PANEL\0" + b"v2".ljust(16, b"\0") + bytes(8)
-    dev.panel_firmware.upload(image)
-    assert dev.panel_firmware.info().version == "v2"
-    assert "OK" in dev.panel_firmware.program(1)
-    assert dev.panel_firmware.verify(1).matches
-    assert not dev.panel_firmware.verify(20 + 1).matches
+    # Without an image nothing can be compared: not a match, and the text says why.
+    none = dev.panel_firmware.verify(1)
+    assert (none.matches, none.message) == (False, "no firmware on SD")
+    app = bytes(4096)
+    dev.panel_firmware.upload(_panel_image(app))
+    info = dev.panel_firmware.info()
+    assert (info.version, info.crc32, info.size) == ("v2", crc32(app), len(app))
+    # The panel runs other firmware until it is programmed.
+    before = dev.panel_firmware.verify(1)
+    assert not before.matches and "MISMATCH" in before.message
+    assert "flashed via OTA (4096 bytes)" in dev.panel_firmware.program(1)
+    after = dev.panel_firmware.verify(1)
+    assert after.matches and f"CRC=0x{crc32(app):08X}" in after.message
+    assert not dev.panel_firmware.verify(2).matches  # not programmed
+    none = dev.panel_firmware.verify(20 + 1)
+    assert (none.matches, none.message) == (False, "panel numbers are 1-based (1..N)")
+    # A file without the footer is not an image: nothing is programmed.
+    dev.panel_firmware.upload(app + b"G6PANEL\0" + bytes(24))
+    with pytest.raises(CommandError, match="bad footer magic"):
+        dev.panel_firmware.program(2)
+    refused = dev.panel_firmware.verify(1)
+    assert (refused.matches, refused.message) == (False, "bad footer magic")
+    dev.panel_firmware.upload(_panel_image(app))
+    # A panel that does not answer is not a match either.
+    ctrl.absent_panels = {5}
+    silent = dev.panel_firmware.verify(5)
+    assert not silent.matches and silent.message.startswith("ISP_ENTER: no valid")
+    # The firmware's text for this one holds a dash that is not ASCII.
+    with pytest.raises(CommandError, match="no valid reply \u2014 is the panel"):
+        dev.panel_firmware.program(5)
+    ctrl.absent_panels = set()
     # A check that did not begin is an error, not a panel that differs.
     ctrl.analog_out_fault = True
     with pytest.raises(CommandError, match="Not started: Analog Out"):

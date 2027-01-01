@@ -1015,7 +1015,24 @@ current only while frames are sent.
 
 `dev.panel_firmware` stores a panel firmware image on the SD card, then
 programs and verifies panels one at a time, by panel number (the first panel
-is 1, as on the panel map). The display must be off.
+is 1, as on the panel map). The display must be off. The file to upload is
+the image followed by a footer of 32 bytes: the magic `G6PANFW`, a version
+text of 16 bytes, and the CRC-32 and the size of the image. The controller
+programs and verifies with such a file only ("bad footer magic" or "footer
+size mismatch" otherwise). `verify(n)` asks the panel for the CRC-32 of the
+firmware it runs, over the length in the stored file's footer, and compares
+it with the CRC in that footer; the bytes of the stored file are not read for
+it. `matches` is False also when nothing could be compared (no image, a file
+without the footer, a panel that does not answer), and `message` holds the
+controller's text. `program(n)` sends the image to the panel, which takes it
+only when its CRC is the footer's ("staged CRC mismatch" otherwise). So
+check a file before you upload it (the CRC-32 of the image against its
+footer, as `examples/16_panel_firmware.py` does). A match says that the
+panel's firmware has the footer's CRC over the length the footer names: a
+panel that runs a longer image with the same beginning matches too. By the
+source of the panel's updater (read, not measured) it writes only the
+sectors of its firmware that differ from the image, so programming a panel
+with the image it already runs writes none of them.
 
 ## Errors
 

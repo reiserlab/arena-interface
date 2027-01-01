@@ -264,7 +264,8 @@ class Response:
     Attributes:
         status: Status byte; 0 means success.
         opcode: Opcode of the request this answers.
-        payload: Bytes after the status byte; binary data or an ASCII message.
+        payload: Bytes after the status byte; binary data or a message
+            (ASCII, but for a dash in one of the firmware's texts).
         request: The number of the request this answers, 1..255.
     """
 
@@ -297,8 +298,11 @@ class Response:
 
     @property
     def text(self) -> str:
-        """The payload decoded as an ASCII message (invalid bytes replaced)."""
-        return self.payload.decode("ascii", errors="replace")
+        """The payload decoded as a message: UTF-8, invalid bytes replaced.
+
+        The firmware's messages are ASCII but for a dash in one or two.
+        """
+        return self.payload.decode("utf-8", errors="replace")
 
     @property
     def frame(self) -> bytes:

@@ -1299,12 +1299,12 @@ def test_decode_sd_diag() -> None:
 
 def test_decode_firmware_info() -> None:
     payload = (
-        b"G6PANEL\0"
+        b"G6PANFW\0"
         + b"v1.4.2".ljust(16, b"\0")
         + struct.pack("<II", 0xDEADBEEF, 65536)
     )
     info = m.decode_firmware_info(payload)
-    assert info == m.FirmwareImageInfo("G6PANEL", "v1.4.2", 0xDEADBEEF, 65536)
+    assert info == m.FirmwareImageInfo("G6PANFW", "v1.4.2", 0xDEADBEEF, 65536)
 
 
 # -- the panels as a fleet ---------------------------------------------------
@@ -2530,7 +2530,7 @@ def test_a_decoder_raises_protocol_error_and_nothing_else() -> None:
         *_simulated_replies(testing.FakeController()).values(),
         *shared,
         # No simulated controller answers this one without an upload.
-        b"G6PANEL\0" + b"v1.4.2".ljust(16, b"\0") + bytes(8),
+        b"G6PANFW\0" + b"v1.4.2".ljust(16, b"\0") + bytes(8),
     ]
     rng = random.Random(391)
     cases = set()

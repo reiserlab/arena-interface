@@ -79,7 +79,11 @@ the panel already held.
 (stream 674 + verify 55 + commit 2024 + boot 753 ms, 566 pages)") and `verify` said
 the same again. With one image before and after, the two verifies cannot show that
 the flash was written anew; that the panel took the update shows in its restart (its
-own count of messages went from 1160429 to 24). Analog Out was set to 1 V before the
+own count of messages went from 1160429 to 24). By the source of the panel's updater
+(Arduino-Pico `ota.c`, read afterwards, not measured) it writes only the sectors that
+differ from the image, so in this run it most likely wrote nothing to the panel's
+flash: the run shows the path to the panel and back, not a changed image. Analog Out
+was set to 1 V before the
 first verify and before the program (Analog In read 1180 to 1189 mV) and read 0 mV
 after each (148 to 156 mV), each time before the next command went to a panel. After
 `panels.scan(PanelScan.FINGERPRINT)`, once the inventory was settled, it named the ten
@@ -233,9 +237,25 @@ Limits and open points of the branch:
   (the fourth run above), after verifying a panel and after programming one (the fifth
   run). Not seen: when it goes off, the digital outputs, a format, and a command that
   does not begin.
-- The simulated controller's `panel_firmware.verify` says that the panel runs the
-  stored image whenever an image is stored: it does not compare the two. A test on it
-  cannot tell a match from a difference; the inventory of the simulated controller can.
+- The simulated controller's `panel_firmware.verify` compares, as the firmware does,
+  the CRC of what a panel runs over the length in the stored file's footer with the
+  CRC in that footer (since the commit after `51370b3`; before, it said "OK" whenever
+  a file was stored). It keeps the flash of every panel it programmed, written in
+  sectors of 4096 bytes as the panel's updater does (a shorter image keeps the end of
+  a longer one behind it), so its inventory and its verify agree for any stored
+  file; a panel it never programmed has one fixed fingerprint for every length. It
+  programs only a file whose bytes have the footer's CRC ("staged CRC mismatch"),
+  programs and verifies only with a valid footer, a card and a panel that answers,
+  with the firmware's texts, refuses a program while an identity sweep runs, and
+  drops a panel's identity record when a program begins, as the firmware does. Not
+  modeled: what a panel held before it was programmed here (it reads 0xFF, as does
+  the rest of an image's last sector), the time a flash takes, a flash that fails
+  halfway (no receipt, no restart), a panel that stops answering during a
+  fingerprint sweep, and the panel's limit of 2 MiB on an image. `verify` gives
+  `matches=False` for a difference and for a check that could not be made alike: the
+  firmware answers both with status 1, and only the text tells them apart.
+- A reply's text is read as UTF-8 (one of the firmware's messages holds a dash that
+  is not ASCII); bytes that are not valid UTF-8 read as the replacement character.
 - `tests/data/wire_vectors.json` (shared with the JavaScript tools) is still in the
   earlier form; the test compares what the envelope carries. Capture it again when the
   JavaScript tools speak the frame.

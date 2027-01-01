@@ -143,6 +143,8 @@ _ROOT_FILES = ("MANIFEST.bin", "MANIFEST.txt")
 _PANEL_FIRMWARE_CRC = 0x0A120004
 #: Bytes a fingerprint covers when the controller holds no panel image.
 _FINGERPRINT_PREFIX_BYTES = 65536
+#: Bytes the panel's updater erases and writes at a time.
+_FLASH_SECTOR = 4096
 #: Fewest bytes of the feature list in the GET_CONTROLLER_INFO reply (more are
 #: sent when a higher bit is set).
 _FEATURE_BYTES = 4
@@ -343,7 +345,7 @@ class _Reply(NamedTuple):
 
 def _resp(opcode: int, status: int = 0, payload: bytes | str = b"") -> _Reply:
     if isinstance(payload, str):
-        payload = payload.encode("ascii")
+        payload = payload.encode()  # UTF-8: one of the firmware's texts has a dash
     return _Reply(int(opcode), int(status), bytes(payload))
 
 
@@ -629,7 +631,7 @@ class FakeController:
         self._panel_config: dict[int, _PanelConfig] = {}
         self.sweep_reads = 0
         self.pd_source = "accepts"
-        self._panel_crc: dict[int, int] = {}  # firmware each panel runs
+        self._panel_flash: dict[int, bytes] = {}  # flash of each programmed panel
         self._ain_cal = [list(_AIN_CAL_STORED), list(_AIN_CAL_STORED)]
         self._ain_cal_saved = True  # a record is in the EEPROM
         self.dio_inputs: list[bool] = [False, False]
@@ -2796,43 +2798,120 @@ class FakeController:
 
     def _firmware_info(self, p: bytes) -> _Reply:
         op = Opcode.GET_FIRMWARE_INFO
-        if self.firmware_image is None:
+        if self.firmware_image is None or not self.sd_card:
             return _resp(op, 1, "No firmware image present")
         if len(self.firmware_image) < _FOOTER_SIZE:
             return _resp(op, 1, "Firmware image too small")
         return _resp(op, 0, self.firmware_image[-_FOOTER_SIZE:])
 
-    def _panel_isp(self, op: int, p: bytes, verb: str) -> _Reply:
+    def _panel_isp(self, op: int, p: bytes, verb: str) -> _Reply | None:
+        """What programming and verifying a panel check first, as the firmware.
+
+        Returns the refusal, or None when the outputs are off and the command
+        goes on to the image and the panel.
+        """
         if self._display_running():
             return _resp(
                 op, ErrorCode.DISPLAY_ACTIVE, f"Stop display before {verb} a panel"
             )
+        if op == Opcode.PROGRAM_PANEL and self._identity_reads_left is not None:
+            # A new image between two pages would mix two firmwares in a record.
+            return _resp(op, 1, "Panel identity sweep in progress")
         if len(p) != 1:
             return _resp(op, 1, f"Expected [02 {op:02X} panel_number]")
-        number = p[0]
-        if number < 1:
+        if not 1 <= p[0] <= self.panel_count:
             return _resp(op, 1, "panel numbers are 1-based (1..N)")
-        if number > self.panel_count:
-            return _resp(op, 1, f"panel {number}: no such panel (simulated)")
-        if (refused := self._outputs_off_before(op)) is not None:
-            return refused
-        if self.firmware_image is None:
-            return _resp(op, 1, "no /firmware/panel.bin (simulated)")
-        return _resp(op, 0, f"panel {number}: {verb} OK (simulated)")
+        return self._outputs_off_before(op)
+
+    def _image_footer(self) -> tuple[int, int] | str:
+        """CRC and size of the stored panel image, from its 32-byte footer.
+
+        Or the firmware's text for a file that is not an image. The bytes of
+        the image are not looked at here.
+        """
+        image = self.firmware_image
+        if image is None or not self.sd_card:
+            return "no firmware on SD"
+        if len(image) <= _FOOTER_SIZE:
+            return "firmware too small"
+        footer = image[-_FOOTER_SIZE:]
+        if footer[:7] != b"G6PANFW":
+            return "bad footer magic"
+        image_crc, size = struct.unpack_from("<II", footer, 24)
+        if size != len(image) - _FOOTER_SIZE:
+            return "footer size mismatch"
+        return image_crc, size
+
+    def _running_crc(self, number: int, length: int) -> int:
+        """CRC-32 the panel computes over the first ``length`` bytes of its flash.
+
+        A panel that was programmed here holds what ``_flash_after`` left.
+        Flash nothing was written to reads 0xFF: what a panel held before the
+        simulation programmed it is not modeled. The firmware of a panel that
+        was never programmed here is not known at all: it gives one fixed
+        value for every length.
+        """
+        flash = self._panel_flash.get(number)
+        if flash is None:
+            return _PANEL_FIRMWARE_CRC
+        return crc32(flash[:length].ljust(length, b"\xff"))
+
+    @staticmethod
+    def _flash_after(flash: bytes, app: bytes) -> bytes:
+        """A panel's flash after an update with ``app``.
+
+        The panel's updater writes the sectors of 4096 bytes the image
+        covers and leaves the flash after them as it was, so a shorter image
+        keeps the end of a longer one behind it. The rest of the last sector
+        reads 0xFF here (on a panel it holds what the updater's buffer held).
+        """
+        covered = -(-len(app) // _FLASH_SECTOR) * _FLASH_SECTOR
+        return app.ljust(covered, b"\xff") + flash[covered:]
 
     def _program(self, p: bytes) -> _Reply:
-        reply = self._panel_isp(Opcode.PROGRAM_PANEL, p, "flashing")
-        if reply.status == 0 and self.firmware_image is not None:
-            reference = self._reference()
-            # The panel runs the image now. The inventory keeps what its last
-            # sweep found; the panel's identity record is void.
-            self._panel_crc[p[0]] = (
-                reference[0] if reference else crc32(self.firmware_image)
+        op = Opcode.PROGRAM_PANEL
+        if (refused := self._panel_isp(op, p, "flashing")) is not None:
+            return refused
+        number = p[0]
+        # As the firmware: the panel's identity record is void from here on,
+        # also when the flash does not happen.
+        self._void_identity(number, number)
+        footer = self._image_footer()
+        if isinstance(footer, str):
+            return _resp(op, 1, footer)
+        if number in self.absent_panels:
+            # The firmware's text holds a dash that is not ASCII.
+            return _resp(
+                op,
+                1,
+                "ISP_ENTER: no valid reply \u2014 is the panel at this index running "
+                "this ISP firmware? (also check wiring/CIPO)",
             )
-            if p[0] in self._identity:
-                self._identity[p[0]] = bytes([0x48, self._sweep_id]) + bytes(60)
-            self._restart_panel(p[0])  # the panel starts the new image
-        return reply
+        # The panel checks the bytes it was sent against the footer's CRC
+        # before it takes them.
+        assert self.firmware_image is not None
+        app = self.firmware_image[:-_FOOTER_SIZE]
+        staged = crc32(app)
+        if staged != footer[0]:
+            return _resp(
+                op,
+                1,
+                f"staged CRC mismatch: panel=0x{staged:08X} "
+                f"expected=0x{footer[0]:08X} (len={footer[1]})",
+            )
+        # The panel runs the image now. The inventory keeps what its last
+        # sweep found.
+        self._panel_flash[number] = self._flash_after(
+            self._panel_flash.get(number, b""), app
+        )
+        self._restart_panel(number)  # the panel starts the new image
+        pages = -(-len(app) // 256)
+        return _resp(
+            op,
+            0,
+            f"panel {number} flashed via OTA ({len(app)} bytes) in 0.0 s "
+            f"(stream 0 + verify 0 + commit 0 + boot 0 ms, {pages} pages)",
+        )
 
     # The panels as a fleet
 
@@ -2846,14 +2925,8 @@ class FakeController:
         None without an image, or with one whose footer is not valid: then a
         fingerprint covers a fixed number of bytes and compares with nothing.
         """
-        image = self.firmware_image
-        if image is None or len(image) <= _FOOTER_SIZE:
-            return None
-        footer = image[-_FOOTER_SIZE:]
-        image_crc, size = struct.unpack_from("<II", footer, 24)
-        if footer[:7] != b"G6PANFW" or size != len(image) - _FOOTER_SIZE:
-            return None
-        return image_crc, size
+        footer = self._image_footer()
+        return None if isinstance(footer, str) else footer
 
     def _scan_presence(self) -> None:
         """Look for every panel; those still there keep their fingerprint."""
@@ -2893,7 +2966,9 @@ class FakeController:
         for number, status in self._panel_status.items():
             if status == PanelStatus.ABSENT:
                 continue
-            running = self._panel_crc.get(number, _PANEL_FIRMWARE_CRC)
+            running = self._running_crc(
+                number, reference[1] if reference else _FINGERPRINT_PREFIX_BYTES
+            )
             self._panel_fp[number] = running
             if reference is None:
                 self._panel_status[number] = PanelStatus.FW_NO_REFERENCE
@@ -3451,7 +3526,32 @@ class FakeController:
         return _resp(op, 0, record)
 
     def _verify(self, p: bytes) -> _Reply:
-        return self._panel_isp(Opcode.VERIFY_PANEL, p, "verifying")
+        """Compare the firmware the panel runs with the stored image's footer."""
+        op = Opcode.VERIFY_PANEL
+        if (refused := self._panel_isp(op, p, "verifying")) is not None:
+            return refused
+        footer = self._image_footer()
+        if isinstance(footer, str):
+            return _resp(op, 1, footer)
+        if p[0] in self.absent_panels:
+            return _resp(
+                op,
+                1,
+                "ISP_ENTER: no valid reply (is the panel running this ISP firmware?)",
+            )
+        want, size = footer
+        running = self._running_crc(p[0], size)
+        verdict = (
+            "MATCH (this firmware is installed)"
+            if running == want
+            else "MISMATCH (a different firmware is running)"
+        )
+        return _resp(
+            op,
+            0 if running == want else 1,
+            f"panel {p[0]} running-app CRC=0x{running:08X} "
+            f"expected=0x{want:08X} -> {verdict}",
+        )
 
 
 _HANDLERS: dict[int, Callable[[FakeController, bytes], _Reply]] = {

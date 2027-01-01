@@ -973,7 +973,7 @@ def test_format_and_panel_commands_refuse_extra_arguments(
     link: Transport, ctrl: FakeController
 ) -> None:
     """With the limit of 255 a longer command reaches them (firmware c4102ae)."""
-    image = bytes(range(256)) * 10 + b"G6PANEL\0" + b"v9".ljust(16, b"\0") + bytes(8)
+    image = _panel_image(bytes(range(256)) * 10)
     m.check(upload(link, UPLOAD_TARGET_FIRMWARE, image, chunk=1000))
     names = list(ctrl.pattern_names)
     assert names
@@ -995,13 +995,13 @@ def test_long_operations_turn_every_output_off_first(
 
     A Stop sent while one of them runs is carried out only after it.
     """
-    image = bytes(range(256)) * 10 + b"G6PANEL\0" + b"v9".ljust(16, b"\0") + bytes(8)
+    image = _panel_image(bytes(range(256)) * 10)
     m.check(upload(link, UPLOAD_TARGET_FIRMWARE, image, chunk=1000))
     ok(link, m.set_dio_role(1, DioRole.OUT_PROGRAMMABLE))
     commands = (
         m.panel_inventory_scan(),
-        m.verify_panel(3),
         m.program_panel(3),
+        m.verify_panel(3),  # after the program: the panel runs the image
         m.purge_memory(),
     )
     for request in commands:
@@ -1445,13 +1445,210 @@ def test_diag_output_lines_on_debug_build(caplog: pytest.LogCaptureFixture) -> N
 
 
 def test_firmware_upload_and_isp(link: Transport) -> None:
-    image = bytes(range(256)) * 10 + b"G6PANEL\0" + b"v9".ljust(16, b"\0") + bytes(8)
+    app = bytes(range(256)) * 10
+    image = _panel_image(app)
     stored = m.check(upload(link, UPLOAD_TARGET_FIRMWARE, image, chunk=1000))
     assert m.decode_u32(stored.payload) == crc32(image)
     info = m.decode_firmware_info(ok(link, m.get_firmware_info()))
-    assert (info.magic, info.version) == ("G6PANEL", "v9")
+    assert (info.magic, info.version) == ("G6PANFW", "sim")
+    assert (info.crc32, info.size) == (crc32(app), len(app))
     assert ok(link, m.program_panel(3))
-    assert send(link, m.verify_panel(21)).status == 1  # no 21st panel on 2x10
+    for request in (m.program_panel(21), m.verify_panel(21)):  # 20 panels on 2x10
+        refused = send(link, request)
+        assert (refused.status, refused.text) == (1, "panel numbers are 1-based (1..N)")
+
+
+def test_verify_compares_the_panel_with_the_stored_image(
+    link: Transport, ctrl: FakeController
+) -> None:
+    """As the firmware: the CRC the panel runs against the CRC in the footer."""
+    app = bytes(range(256)) * 10
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, _panel_image(app), chunk=1000))
+    want = crc32(app)
+    # No panel runs the image yet.
+    before = send(link, m.verify_panel(3))
+    assert before.status == 1
+    assert before.text == (
+        f"panel 3 running-app CRC=0x0A120004 expected=0x{want:08X} "
+        "-> MISMATCH (a different firmware is running)"
+    )
+    ok(link, m.program_panel(3))
+    after = send(link, m.verify_panel(3))
+    assert after.status == 0
+    assert after.text == (
+        f"panel 3 running-app CRC=0x{want:08X} expected=0x{want:08X} "
+        "-> MATCH (this firmware is installed)"
+    )
+    # Its neighbor was not programmed, and the inventory says the same.
+    assert send(link, m.verify_panel(4)).status == 1
+    ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
+    entries = inventory(link).entries
+    assert entries[2].status is PanelStatus.FW_MATCH
+    assert entries[3].status is PanelStatus.FW_DIFFERS
+    assert entries[2].crc32 == want and inventory(link).reference_crc32 == want
+    # Another image: the panel that matched differs now.
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, _panel_image(app + b"\x01")))
+    assert send(link, m.verify_panel(3)).status == 1
+
+
+def test_verify_covers_the_length_the_footer_names(link: Transport) -> None:
+    """The panel computes its CRC over the stored image's length, not its own."""
+    app = bytes(range(256)) * 10
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, _panel_image(app)))
+    ok(link, m.program_panel(3))
+    # An image that is the first 2048 bytes of what the panel runs: a match.
+    short = app[:2048]
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, _panel_image(short)))
+    reply = send(link, m.verify_panel(3))
+    assert reply.status == 0 and f"CRC=0x{crc32(short):08X}" in reply.text
+    ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
+    inv = inventory(link)
+    assert inv.entries[2].status is PanelStatus.FW_MATCH
+    assert (inv.entries[2].crc32, inv.fingerprint_length) == (crc32(short), 2048)
+    # A longer image with the same beginning: the panel's flash ends before it.
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, _panel_image(app + bytes(16))))
+    assert send(link, m.verify_panel(3)).status == 1
+    # Without an image the fingerprint covers the first 65536 bytes.
+    ok(link, m.purge_memory())
+    ok(link, m.panel_inventory_scan(PanelScan.FINGERPRINT))
+    inv = inventory(link)
+    assert inv.entries[2].status is PanelStatus.FW_NO_REFERENCE
+    assert inv.entries[2].crc32 == crc32(app.ljust(65536, b"\xff"))
+    assert inv.entries[3].crc32 != inv.entries[2].crc32  # never programmed
+
+
+def test_program_checks_the_image_against_its_footer(
+    link: Transport, ctrl: FakeController
+) -> None:
+    """A file whose bytes are not what its footer says is not programmed."""
+    app = bytes(range(256)) * 10
+    good = _panel_image(app)
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, good))
+    ok(link, m.program_panel(3))
+    damaged = bytes([good[0] ^ 1]) + good[1:]  # the footer still names the old CRC
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, damaged))
+    refused = send(link, m.program_panel(4))
+    assert refused.status == 1
+    assert refused.text == (
+        f"staged CRC mismatch: panel=0x{crc32(damaged[:-32]):08X} "
+        f"expected=0x{crc32(app):08X} (len={len(app)})"
+    )
+    assert set(ctrl._panel_flash) == {3}
+    # Verify compares with the footer only: panel 3 still runs what it names.
+    assert send(link, m.verify_panel(3)).status == 0
+    assert send(link, m.verify_panel(4)).status == 1
+
+
+def test_a_program_that_fails_voids_the_identity_record(
+    link: Transport, ctrl: FakeController
+) -> None:
+    """As the firmware: the record is dropped before the image is read."""
+    ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+    assert m.decode_panel_identity(ok(link, m.get_panel_identity(3))).read
+    assert send(link, m.program_panel(3)).text == "no firmware on SD"
+    void = m.decode_panel_identity(ok(link, m.get_panel_identity(3)))
+    assert void.stale and not void.read
+    # A verify reads the panel only: the record of another panel stays.
+    assert send(link, m.verify_panel(4)).text == "no firmware on SD"
+    assert m.decode_panel_identity(ok(link, m.get_panel_identity(4))).read
+    # Refused before the outputs are touched: nothing is dropped.
+    assert not raw(link, bytes([Opcode.PROGRAM_PANEL, 5, 0])).ok
+    assert m.decode_panel_identity(ok(link, m.get_panel_identity(5))).read
+
+
+def test_program_and_verify_need_an_image_with_a_footer_and_a_panel(
+    link: Transport, ctrl: FakeController
+) -> None:
+    app = bytes(range(256)) * 10
+    good = _panel_image(app)
+    requests = (m.program_panel(3), m.verify_panel(3))
+    for request in requests:
+        assert send(link, request).text == "no firmware on SD"
+    files = {
+        "firmware too small": good[-32:],
+        "bad footer magic": app + b"G6PANEL\0" + good[-24:],
+        "footer size mismatch": app + b"\0" + good[-32:],
+    }
+    for text, data in files.items():
+        m.check(upload(link, UPLOAD_TARGET_FIRMWARE, data))
+        for request in requests:
+            refused = send(link, request)
+            assert (refused.status, refused.text) == (1, text)
+    assert ctrl._panel_flash == {}  # nothing was programmed
+    # A panel that does not answer: neither programmed nor a match.
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, good))
+    ctrl.absent_panels = {3}
+    texts = [send(link, request) for request in requests]
+    assert [reply.status for reply in texts] == [1, 1]
+    assert texts[0].text == (
+        "ISP_ENTER: no valid reply \u2014 is the panel at this index running this "
+        "ISP firmware? (also check wiring/CIPO)"
+    )
+    assert texts[1].text == (
+        "ISP_ENTER: no valid reply (is the panel running this ISP firmware?)"
+    )
+    assert ctrl._panel_flash == {}
+    # The card is taken out: the image cannot be read.
+    ctrl.absent_panels = set()
+    ctrl.sd_card = False
+    for request in requests:
+        assert send(link, request).text == "no firmware on SD"
+    assert send(link, m.get_firmware_info()).text == "No firmware image present"
+    assert ctrl._panel_flash == {}
+    ctrl.sd_card = True
+    assert m.decode_firmware_info(ok(link, m.get_firmware_info())).size == len(app)
+    done = send(link, m.program_panel(3))
+    assert (done.status, done.text) == (
+        0,
+        f"panel 3 flashed via OTA ({len(app)} bytes) in 0.0 s "
+        "(stream 0 + verify 0 + commit 0 + boot 0 ms, 10 pages)",
+    )
+
+
+def test_a_shorter_image_keeps_the_end_of_a_longer_one(link: Transport) -> None:
+    """The panel's updater writes the 4096-byte sectors the image covers."""
+    first, second = bytes([1]) * 4096, bytes([2]) * 4096
+    stored = {
+        name: _panel_image(app)
+        for name, app in {
+            "both": first + second,
+            "first": first,
+            "erased": first + b"\xff" * 4096,
+            "part": first[:1000],
+            "part and erased": first[:1000] + b"\xff" * 3096 + second,
+        }.items()
+    }
+
+    def matches(name: str) -> bool:
+        m.check(upload(link, UPLOAD_TARGET_FIRMWARE, stored[name]))
+        return send(link, m.verify_panel(3)).status == 0
+
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, stored["both"]))
+    ok(link, m.program_panel(3))
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, stored["first"]))
+    ok(link, m.program_panel(3))
+    # The second sector was not written: the panel still holds the longer image.
+    assert matches("first") and matches("both") and not matches("erased")
+    # An image that ends inside a sector: the rest of that sector is written.
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, stored["part"]))
+    ok(link, m.program_panel(3))
+    assert matches("part") and matches("part and erased") and not matches("both")
+
+
+def test_no_program_while_an_identity_sweep_runs(
+    link: Transport, ctrl: FakeController
+) -> None:
+    """As the firmware: refused before the outputs are touched; a verify runs."""
+    m.check(upload(link, UPLOAD_TARGET_FIRMWARE, _panel_image(bytes(100))))
+    ctrl.sweep_reads = 3
+    ok(link, m.panel_inventory_scan(PanelScan.IDENTITY))
+    ok(link, m.set_ao_voltage(1000))
+    refused = send(link, m.program_panel(3))
+    assert (refused.status, refused.text) == (1, "Panel identity sweep in progress")
+    assert ctrl._ao_mv == 1000 and ctrl._panel_flash == {}
+    assert send(link, m.verify_panel(3)).text.endswith(
+        "MISMATCH (a different firmware is running)"
+    )
 
 
 def test_isp_requires_all_off(link: Transport) -> None:
