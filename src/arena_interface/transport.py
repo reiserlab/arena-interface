@@ -18,8 +18,10 @@ The numbers go from 1 to 255 and start again. That is enough: the
 controller answers in the order it was asked, so once a reply has come, no
 reply to an earlier request can follow it. A late reply could carry the
 number of the request that waits only after 255 requests in a row with no
-reply to any of them, and it would be taken only if it also has the same
-opcode.
+reply to any of them. It does not come to that: the requests sent since a
+reply was last taken are counted, and after 254 of them the connection is
+ended for every command but a Stop and an ALL_OFF (see
+[`request`][arena_interface.transport.Transport.request]).
 
 A frame carries a check sum, and the reader finds a frame by its marker,
 which stands on the wire nowhere else: inside a frame its value is sent as
@@ -57,7 +59,12 @@ try:  # POSIX
 except ImportError:  # Windows: a port is opened for one program there anyway
     fcntl = termios = None  # type: ignore[assignment]
 
-from .errors import DeviceDisconnected, DeviceNotFound, DeviceTimeout
+from .errors import (
+    DeviceDisconnected,
+    DeviceNotFound,
+    DeviceTimeout,
+    NoFreeRequestNumber,
+)
 from .frame import (
     FIRST_REQUEST,
     LAST_REQUEST,
@@ -69,9 +76,11 @@ from .frame import (
     encode_frame,
     next_request_number,
 )
+from .protocol import Opcode
 
 __all__ = [
     "DEFAULT_TIMEOUT",
+    "MAX_UNANSWERED",
     "SerialPortLike",
     "TraceHook",
     "Transport",
@@ -99,6 +108,20 @@ _DRAIN_TIME = 0.25
 QUIET_TIME = 0.02
 #: The longest that reading lasts, for a controller that sends without end.
 QUIET_LIMIT = 1.0
+#: The request numbers there are (255).
+_NUMBERS = LAST_REQUEST - FIRST_REQUEST + 1
+#: Requests in a row without a reply that was taken, after which the
+#: connection is ended (254). The controller sends at most one reply to a
+#: command, and the replies in the order of the commands, so a request number
+#: is free again when the reply to it or to a later command has come; a time
+#: limit alone does not free it. After ``_NUMBERS`` requests without a reply
+#: the next would carry the number of one whose reply can still come.
+#: Commands end one request before that (the G6 Studio page's link ends at
+#: the same count).
+MAX_UNANSWERED = _NUMBERS - 1
+#: The two commands that are sent on an ended connection too: the Stop,
+#: which turns every output off, and ALL_OFF, which blanks the arena.
+_OFF_COMMANDS = frozenset({int(Opcode.STOP_DISPLAY), int(Opcode.ALL_OFF)})
 
 TraceHook = Callable[[str, bytes], None]
 """A function ``trace(kind, data)`` that is given all bytes that cross the port.
@@ -266,6 +289,13 @@ class Transport:
         self.stale = 0
         """Replies dropped so far because they answer another request than
         the one waiting (a reply that came after its time)."""
+        # Requests written since a reply was last taken as an answer, and
+        # what ``stale`` was then.
+        self._unanswered = 0
+        self._stale_then = 0
+        # Set for good once MAX_UNANSWERED requests in a row had no reply:
+        # the text of the refusal that every other command then gets.
+        self._ended: str | None = None
         port.timeout = POLL_INTERVAL
 
     @classmethod
@@ -362,6 +392,24 @@ class Transport:
         """Bytes received so far that belonged to no frame, and were skipped."""
         return self._reader.discarded
 
+    @property
+    def unanswered(self) -> int:
+        """Requests sent since a reply was last taken as an answer.
+
+        A reply that came after its time and was dropped does not lower it.
+        At ``MAX_UNANSWERED`` (254) the connection is ended (see ``ended``).
+        """
+        return self._unanswered
+
+    @property
+    def ended(self) -> bool:
+        """Whether the connection is ended for every command but Stop and ALL_OFF.
+
+        It is, for good, once 254 requests in a row got no reply that was
+        taken (see ``request``). The port is still open.
+        """
+        return self._ended is not None
+
     # -- the exchange -----------------------------------------------------
 
     def request(
@@ -379,6 +427,20 @@ class Transport:
         this one waits answers an earlier request, and is dropped too
         (``stale`` counts them).
 
+        A time limit alone does not free a request number: the reply can
+        still come, until the reply to a later command has come. So the
+        requests sent since a reply was last taken are counted. After
+        ``MAX_UNANSWERED`` of them (254) the connection is ended: the
+        number after the next could be one whose reply is still owed. A
+        command is then not sent (``NoFreeRequestNumber``), and that stays
+        so until the port is closed. Two commands are sent all the same,
+        always: a Stop (0x30) and an ALL_OFF (0x00). The first of them has
+        a number that no request still owed a reply can have, and its reply
+        is taken as always. With every number owed a reply, the reply to
+        one of them could not be told from a late one: it is sent, no reply
+        is taken for it, and after its time limit it raises
+        ``DeviceTimeout`` as a command without a reply does.
+
         Args:
             opcode: The command.
             body: Its arguments.
@@ -395,17 +457,41 @@ class Transport:
                 known. Also if the write did not end in time: how much of
                 the command went out is then not known either (the
                 controller does not carry out a part of one).
+            NoFreeRequestNumber: If the connection is ended (no reply was
+                taken for ``MAX_UNANSWERED`` requests in a row). Nothing
+                was sent. Not raised for a Stop or an ALL_OFF.
             DeviceDisconnected: If the port is closed or fails.
         """
         with self._lock:
             self._require_port()
             number = next_request_number(self._number)
             frame = encode_frame(number, opcode, body)
+            if self._ended is None and self._unanswered >= MAX_UNANSWERED:
+                self._ended = self._end()
+            if self._ended is not None and opcode not in _OFF_COMMANDS:
+                raise NoFreeRequestNumber(
+                    f"{self._ended}, and 0x{opcode:02x} was not sent. A Stop "
+                    "or an ALL_OFF is still sent. Close the connection and "
+                    "open it again to go on."
+                )
+            # A Stop or an ALL_OFF is always written. With every number owed
+            # a reply, no reply can be taken for it.
+            in_doubt = self._unanswered >= _NUMBERS
             try:
                 self._take_early()
+                # Counted before the write: of a write that fails it is not
+                # known how much went out. And before the number is taken,
+                # so that an interrupt between the two leaves the count too
+                # high, never too low.
+                self._unanswered += 1
                 self._number = number
                 self._write(frame)
-                return self._await(number, opcode, timeout)
+                if in_doubt:
+                    self._await_nothing(opcode, timeout)
+                reply = self._await(number, opcode, timeout)
+                self._unanswered = 0
+                self._stale_then = self.stale
+                return reply
             finally:
                 self._say_skipped()
 
@@ -442,6 +528,17 @@ class Transport:
     def _lost(self, exc: BaseException) -> NoReturn:
         self.close()
         raise DeviceDisconnected(f"connection to {self.name} lost: {exc}") from exc
+
+    def _end(self) -> str:
+        """The connection is ended: what every refusal says from now on."""
+        dropped = self.stale - self._stale_then
+        text = (
+            f"the connection to {self.name} is ended: no reply was taken for "
+            f"{self._unanswered} requests in a row"
+            + (f" ({dropped} replies were dropped)" if dropped else "")
+        )
+        _log.warning("%s; only a Stop or an ALL_OFF is still sent", text)
+        return text
 
     def _write(self, data: bytes) -> None:
         port = self._require_port()
@@ -567,5 +664,23 @@ class Transport:
                 raise DeviceTimeout(
                     f"no response to 0x{opcode:02x} from {self.name} within "
                     f"{timeout:g} s"
+                )
+            self._reader.feed(self._read_some())
+
+    def _await_nothing(self, opcode: int, timeout: float) -> NoReturn:
+        """Read for the time limit and take no reply: none could be told apart."""
+        deadline = time.monotonic() + timeout
+        while True:
+            frame = self._reader.next()
+            if frame is not None:
+                self._sort(frame, None, None)
+                continue
+            if time.monotonic() >= deadline:
+                raise DeviceTimeout(
+                    f"no response to 0x{opcode:02x} from {self.name} can be "
+                    "taken: it was sent, but every request number is owed a "
+                    "reply, so its reply could not be told from a late one. "
+                    "Whether the controller carried it out is not known. "
+                    "Close the connection and open it again."
                 )
             self._reader.feed(self._read_some())

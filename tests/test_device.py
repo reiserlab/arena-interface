@@ -37,6 +37,7 @@ from arena_interface import (
     FirmwareFlag,
     FirmwareRecord,
     FrameRecord,
+    NoFreeRequestNumber,
     OperatingMode,
     PanelDisplayMode,
     PanelInventory,
@@ -433,6 +434,113 @@ def test_stop_is_sent_to_a_controller_that_does_not_answer(
         assert time.monotonic() - start < 0.3
         assert ctrl.state is ArenaState.ALL_OFF
         assert dev.stale_replies == 0
+
+
+def _unanswered(dev: Device, *requests: m.Request) -> None:
+    for request in requests:
+        with pytest.raises(DeviceTimeout, match="no response"):
+            raw(dev, request, timeout=0)
+
+
+def test_after_254_requests_without_a_reply_the_connection_is_ended(
+    ctrl: FakeController,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """For every command but a Stop and an ALL_OFF: those are always sent."""
+    monkeypatch.setattr("arena_interface.device.CLOSE_TIMEOUT", 0.05)
+    dev = Device.open(simulate=ctrl)
+    ctrl.muted = True
+    _unanswered(dev, m.all_on(1), *[m.get_refresh_rate()] * 253)
+    sent = len(ctrl.received)
+    with pytest.raises(NoFreeRequestNumber, match="is ended"):
+        dev.all_on(2)
+    with pytest.raises(NoFreeRequestNumber):
+        _ = dev.refresh_rate
+    assert len(ctrl.received) == sent and ctrl.state is ArenaState.ALL_ON
+    assert dev.is_open
+    # The Stop is sent; its reply does not come, so it is not confirmed.
+    with pytest.raises(DeviceTimeout, match="no response"):
+        raw(dev, m.stop_display(), timeout=0.05)
+    assert ctrl.received[sent:] == [m.stop_display().command]
+    assert ctrl.state is ArenaState.ALL_OFF
+    # A second Stop is sent too. No reply can be taken for it any more.
+    ctrl._ao_mv = 2345
+    with pytest.raises(DeviceTimeout, match="every request number is owed a reply"):
+        raw(dev, m.stop_display(), timeout=0.05)
+    assert ctrl.received[sent + 1 :] == [m.stop_display().command]
+    assert ctrl._ao_mv == 0
+    # So is the ALL_OFF of the close.
+    with caplog.at_level("WARNING", logger="arena_interface.device"):
+        dev.close()
+    assert "display may still be on" in caplog.text
+    assert ctrl.received[sent + 2 :] == [m.all_off().command] and not dev.is_open
+    # A new connection is asked and answers as always.
+    ctrl.muted = False
+    dev.reconnect(timeout=1)
+    dev.all_on(2)
+    dev.stop()
+    assert dev.refresh_rate > 0
+    dev.close()
+
+
+def test_a_stop_that_is_answered_after_254_requests_is_confirmed(
+    ctrl: FakeController,
+) -> None:
+    """The connection stays ended for the other commands: open it again."""
+    with Device.open(simulate=ctrl) as dev:
+        ctrl.muted = True
+        _unanswered(dev, m.all_on(1), *[m.get_refresh_rate()] * 253)
+        ctrl.muted = False
+        with pytest.raises(NoFreeRequestNumber):
+            dev.all_on(2)
+        dev.stop()
+        assert ctrl.state is ArenaState.ALL_OFF
+        with pytest.raises(NoFreeRequestNumber, match="is ended"):
+            dev.all_on(2)
+        dev.reconnect(timeout=1)
+        dev.all_on(2)
+        assert ctrl.state is ArenaState.ALL_ON and dev.refresh_rate > 0
+
+
+def test_close_blanks_the_arena_after_254_requests_without_a_reply(
+    ctrl: FakeController,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("arena_interface.device.CLOSE_TIMEOUT", 0.05)
+    dev = Device.open(simulate=ctrl)
+    ctrl.muted = True
+    _unanswered(dev, m.all_on(1), *[m.get_refresh_rate()] * 253)
+    assert ctrl.state is ArenaState.ALL_ON
+    with caplog.at_level("WARNING", logger="arena_interface.device"):
+        dev.close()
+    assert "display may still be on" in caplog.text  # sent, not confirmed
+    assert ctrl.received[-1] == m.all_off().command
+    assert ctrl.state is ArenaState.ALL_OFF and not dev.is_open
+
+
+def test_a_stop_is_sent_after_the_librarys_own_all_off_took_the_last_number(
+    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A panel read that gets no reply is followed by an ALL_OFF of the library's."""
+    monkeypatch.setattr("arena_interface.device.CLOSE_TIMEOUT", 0.05)
+    monkeypatch.setattr(m, "PANEL_READ_TIMEOUT", 0.05)
+    dev = Device.open(simulate=ctrl)
+    ctrl._ao_mv = 2345
+    ctrl.muted = True
+    _unanswered(dev, *[m.get_refresh_rate()] * 253)
+    sent = len(ctrl.received)
+    with pytest.raises(DeviceTimeout):
+        dev.panels.diagnostics(3)
+    assert _ops(ctrl, sent)[-1] == 0x00  # the library's own ALL_OFF
+    assert dev._transport.unanswered == 255
+    ctrl.muted = False
+    sent = len(ctrl.received)
+    with pytest.raises(DeviceTimeout, match="every request number is owed a reply"):
+        raw(dev, m.stop_display(), timeout=0.05)
+    assert ctrl.received[sent:] == [m.stop_display().command] and ctrl._ao_mv == 0
+    dev.close()
 
 
 def test_stop_is_confirmed_by_its_own_reply_only(ctrl: FakeController) -> None:
@@ -3486,6 +3594,27 @@ def test_close_sends_a_stop_that_comes_during_its_all_off(
     # After the close a stop() says that it was not sent.
     with pytest.raises(DeviceDisconnected):
         dev.stop()
+
+
+@pytest.mark.parametrize("before", [253, 254, 255])
+def test_a_stop_during_the_all_off_of_a_close_is_sent_at_the_limit_too(
+    ctrl: FakeController, monkeypatch: pytest.MonkeyPatch, before: int
+) -> None:
+    """Requests without a reply, then a close, and a stop() during its ALL_OFF."""
+    monkeypatch.setattr("arena_interface.device.CLOSE_TIMEOUT", 0.05)
+    dev = Device.open(simulate=ctrl)
+    ctrl._ao_mv = 2345
+    ctrl.muted = True
+    _unanswered(dev, *[m.get_refresh_rate()] * min(before, 254))
+    if before == 255:
+        _unanswered(dev, m.all_off())
+    stoppers: list[_Stopper] = []
+    sent = len(ctrl.received)
+    with _patched(0x00, _stop_arrives(dev, stoppers, mute=True)):
+        dev.close()
+    assert isinstance(stoppers[0].result(), DeviceTimeout)  # sent, not confirmed
+    assert _ops(ctrl, sent) == [0x00, 0x30] and ctrl._ao_mv == 0
+    assert not dev.is_open
 
 
 def test_a_stop_taken_off_the_list_and_not_sent_is_sent_by_its_caller(

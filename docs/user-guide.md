@@ -1045,6 +1045,7 @@ All exceptions derive from `DeviceError`.
 | `DeviceTimeout` | No answer in time. Also a `TimeoutError`. | Retry; if it persists, reset or replug. |
 | `TransferStopped` | `stop()` in another thread ended this upload or read of the card. The Stop was sent (`stop_error`: what it failed with, else `None`). An upload was canceled (`cancel_error`). `unanswered` is the opcode of a command that had got no reply and may have run: after a commit (`0x8B`) the file may be in place. | Start the transfer again. |
 | `DeviceDisconnected` | The connection was lost; the device is now closed. | `dev.reconnect()`. |
+| `NoFreeRequestNumber` | No reply was taken for 254 commands in a row, so the connection is ended and this command was not sent. The device stays open for a Stop; the display and the outputs stay as they are. | `dev.stop()` (always sent), then find out why the controller does not answer and `dev.reconnect()`. |
 | `DeviceNotFound` | No controller found, or the port could not be opened. | See [troubleshooting](getting-started.md#troubleshooting). |
 | `ProtocolError` | The device sent malformed data. | Report it; usually a firmware mismatch. |
 
@@ -1070,6 +1071,30 @@ the library drops it and counts it. The next command is sent at once.
 `dev.stop()` after a timeout is sent at once too, and is confirmed by its
 own reply only.
 
+There is one limit to this. A time limit alone does not free a request
+number: the reply can still come. There are 255 numbers. When no reply was
+taken for 254 commands in a row, the connection is ended: every further
+command raises `NoFreeRequestNumber` and is not sent, until you close the
+connection and open it again (`dev.reconnect()`). Two commands are sent all
+the same, always: the Stop of `dev.stop()`, which turns every output off,
+and the ALL_OFF of `dev.all_off()` and `dev.close()`, which blanks the
+arena. The first of them is confirmed by its reply as always. After it
+every request number may be owed a reply, and no reply can be taken for a
+further one: it is sent, and after its time limit it raises `DeviceTimeout`,
+sent and not confirmed.
+
+So do not go on through one timeout after another. When commands time out,
+send `dev.stop()`: a Stop that times out was sent all the same, and only
+not confirmed. Then `dev.reconnect()` and stop again, to have it confirmed.
+A reconnect first would not help: it needs the controller's replies before
+it returns. The library's own repeats are few (an upload sends a piece or
+its commit a second time); a loop of your own that catches 254 timeouts in
+a row gets to the limit, after more than four minutes at the usual time
+limit of 1 s, and sooner with a shorter one. A reply that comes after its
+time limit is dropped and does not count as taken, so time limits that are
+all too short get there as well; the error then says how many replies were
+dropped.
+
 The same holds after a write that did not end (`DeviceTimeout`, "write to
 ... timed out"). How much of the command went out is then not known: the
 port may have taken all of it, and the controller may have run it. A
@@ -1090,7 +1115,8 @@ you begin yourself with `send_raw` is such an upload to the library: the
 next ordinary command that the controller refuses for it ends it.
 
 Closing sends ALL_OFF. If the controller does not answer, a warning is
-logged that ALL_OFF was not confirmed.
+logged that ALL_OFF was not confirmed. It is sent on a connection that
+is ended too.
 
 Two counters say what the link dropped since the port was opened:
 `dev.stale_replies`, replies to an earlier request, and

@@ -455,7 +455,9 @@ class Device:
 
         The outputs stay as they are (Analog Out, digital outputs): call
         ``stop()`` first to turn them off. Safe to call more than once and
-        after the device has disappeared.
+        after the device has disappeared. The ALL_OFF is sent on a
+        connection that is ended too (``NoFreeRequestNumber``); a warning
+        is logged when it is not confirmed.
         """
         with self._lock:
             if not self._transport.is_open:
@@ -979,6 +981,10 @@ class Device:
                 and may still hold its voltage.
             DeviceTimeout: No reply came: the outputs are then not known
                 to be off. The command can be sent again at once.
+                Also on a connection that is ended, when every request
+                number is owed a reply: the Stop is sent all the same, and
+                no reply can be taken for it (``NoFreeRequestNumber`` is
+                never raised for a Stop).
 
         Called while another thread has the device, this waits for it as
         any command does, with one difference. If that thread uploads a

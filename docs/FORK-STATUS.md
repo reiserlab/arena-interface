@@ -61,9 +61,10 @@ was also tried with Analog Out at 1 V (Analog In read 1182 and 1183 mV): the sca
 (Analog In 150 and 153 mV). When during the scan the output went off was not measured,
 and no digital output was driven. The panels' reply counters showed no new bad reply
 over the run. This run is of a working tree that is no commit: `b0bbd47` with a change
-to the transport that is not part of this branch (an early form of the guard named
-under "Limits and open points"; it adds book-keeping to every request and changes
-nothing else before 255 requests in a row stay without a reply). The hardware tests
+to the transport that is not part of this branch (an early form of a guard for the
+request number, not the rule named under "Limits and open points"; it adds
+book-keeping to every request and changes nothing else before 255 requests in a row
+stay without a reply). The hardware tests
 were repeated at 20:04 with the library as committed (`b0bbd47`): 20 passed and 1
 skipped again, 99 of 99 changes; the presence scan was not repeated.
 
@@ -322,14 +323,43 @@ Limits and open points of the branch:
 - The port: `Transport.exclusive` says whether the system refuses later opens. A
   program that had the port open before, without pyserial's lock, is not noticed. The
   refusal is given back (`TIOCNXCL`) before the port is closed.
-- The request number has 255 values and says nothing about the connection. With the
-  replies of one connection read in order, a late reply could be taken for the right
-  one only after 255 requests in a row without a reply, and only with the same opcode.
-  The library's own repeats are few (a chunk or a commit is sent twice); a caller's
-  loop that catches `DeviceTimeout` and asks again can get there. What it can mean: a
-  Stop that failed reads as confirmed, by the late reply to a Stop sent 255 requests
-  before. A guard for this case was built on 2026-12-31 and is not part of this
-  branch; whether it goes in is open.
+- The request number has 255 values and says nothing about the connection. The
+  controller sends at most one reply to a command, and the replies in the order of the
+  commands (firmware `a72a323`, wire format section 5). So a number is free again when
+  the reply to it or to a later command has come, and a time limit alone does not free
+  it: after 255 requests in a row without a reply, the late reply to the first could be
+  taken for the reply to the next one with the same opcode (a Stop that failed would
+  read as confirmed). The rule against it (owner, 2027-01-01: "build the guard in"): the
+  transport counts the requests sent since a reply was last taken
+  (`Transport.unanswered`). After 254 of them (`MAX_UNANSWERED`) the connection is
+  ended, for good (`Transport.ended`): a command raises `NoFreeRequestNumber` and is not
+  sent. The port stays open, because two commands are sent all the same, always: a Stop
+  and an ALL_OFF (the one `close()` sends, and the one the library sends after a panel
+  read without a reply). The first of them has the one number that no request still
+  owed a reply can have, and is confirmed by its reply as always. Once all 255 numbers
+  are owed a reply, a Stop or an ALL_OFF is still written, no reply is taken for it, and
+  after its time limit it raises `DeviceTimeout`: sent, not confirmed. A reply that
+  came late and was dropped does not lower the count (its number is not trusted), so a
+  program whose time limits are all too short gets there too; the error then says how
+  many replies were dropped.
+  The G6 Studio page's link ends at the same count (webDisplayTools `ad154b5`) and
+  writes nothing after it; the library still writes a Stop. The library's own repeats
+  are few (a chunk or a commit is sent twice); a caller's loop that catches
+  `DeviceTimeout` 254 times in a row gets there, after more than four minutes at the
+  usual time limit of 1 s.
+  What the rule costs: after 254 requests without a reply the connection must be
+  opened again, also when the controller answers again (an answered Stop does not
+  bring it back). What a command that was refused had already changed in the library's
+  own records stays changed (a pattern is taken as closed, say), as after a time-out.
+  Shown on simulated ports only: a controller that answers nothing for 254 requests
+  was not at hand. Two Codex rounds each asked for changes: the first form sent no Stop
+  at the limit, the second kept one number for a Stop or an ALL_OFF, which the
+  library's own ALL_OFF could use up. This form was checked by tests and the full check
+  only.
+  Not used: another form, built on 2026-12-31 and kept on the local branch
+  `request-number-guard` (every request is sent; a reply is taken only when it is the
+  waiting request's for certain). It puts book-keeping into the path of every reply and
+  its last fix was never reviewed.
   A reply to a request of an earlier connection has 1 chance in 255 of carrying the
   number that waits (the first number of a connection is drawn at random).
 - A `messages.Request` pickled by an earlier version does not load as the same request.

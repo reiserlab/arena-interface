@@ -140,6 +140,17 @@ those of the command that waits. Any other frame is dropped: it is the reply
 to an earlier command that came late. This library counts them
 (`Transport.stale`).
 
+A request number is free again when the reply to it, or to a later command,
+has come: the controller sends at most one reply to a command, and the
+replies in the order of the commands. A time limit alone does not free it.
+After 255 requests without a reply the next would carry the number of one
+whose reply can still come. This library counts the requests sent since a
+reply was last taken (`Transport.unanswered`). After 254 of them the
+connection is ended: a command is not sent (`NoFreeRequestNumber`) until
+the port is closed and opened again. A Stop (`30`) and an ALL_OFF (`00`)
+are sent all the same. Once every number is owed a reply, no reply is taken
+for them: sent, and not confirmed.
+
 ### Device → host: frames sent unasked (debug text)
 
 A frame with the request number 0 was not asked for. It has no status byte,
@@ -641,7 +652,9 @@ skipped by the frame reader and counted (`Transport.discarded`): the next
 reply's marker ends a reply that was cut, and nothing among the cut reply's
 bytes can be taken for a frame. So the next request is sent at once after a
 timeout. Nothing is waited for and no request of the library's own is sent
-first.
+first. After 254 requests in a row without a reply the connection is
+ended, and only a Stop or an ALL_OFF is still sent (see
+[Device → host: reply](#device-host-reply)).
 
 The same holds toward the controller: a command that was not written whole
 is ended there by the marker of the next command, which is run (see

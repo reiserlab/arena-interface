@@ -43,6 +43,19 @@ class DeviceTimeout(DeviceError, TimeoutError):
     """
 
 
+class NoFreeRequestNumber(DeviceError):
+    """The connection is ended: 254 requests in a row got no reply that was taken.
+
+    The command was not sent. A request number is free again when the reply
+    to it or to a later command has come; a time limit alone does not free
+    it. There are 255 numbers, so after 254 requests in a row without a
+    reply that was taken, the connection is ended for every command but
+    two: a Stop, and an ALL_OFF as ``close()`` sends it, are still sent,
+    always. The port stays open for them. Close the connection and open a
+    new one to go on.
+    """
+
+
 class ProtocolError(DeviceError):
     """The device sent data that does not follow the wire protocol."""
 

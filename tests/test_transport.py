@@ -13,6 +13,7 @@ from arena_interface import (
     DeviceError,
     DeviceNotFound,
     DeviceTimeout,
+    NoFreeRequestNumber,
 )
 from arena_interface import transport as transport_module
 from arena_interface.frame import (
@@ -23,7 +24,7 @@ from arena_interface.frame import (
 )
 from arena_interface.protocol import GrayLevel, Opcode, stream_frame_size
 from arena_interface.testing import FakeController, FakePort
-from arena_interface.transport import TraceHook, Transport
+from arena_interface.transport import MAX_UNANSWERED, TraceHook, Transport
 
 Trace = list[tuple[str, bytes]]
 
@@ -234,6 +235,164 @@ def test_late_reply_is_not_taken_for_the_next_reply() -> None:
     port.handler = lambda data: late + answer(data, payload=b"newer")
     assert t.request(0x72).payload == b"newer"
     assert t.stale == 2
+
+
+def _silent() -> tuple[ScriptedPort, Transport]:
+    """A controller that answers nothing, and a short wait for each read."""
+    port = ScriptedPort()
+    t = Transport(port)
+    port.timeout = 0.0005
+    return port, t
+
+
+def _without_reply(t: Transport, count: int, opcode: int = 0x72) -> None:
+    """Requests that are sent and get no reply."""
+    for _ in range(count):
+        with pytest.raises(DeviceTimeout, match="no response"):
+            t.request(opcode, timeout=0)
+
+
+_IN_DOUBT = "it was sent, but every request number is owed a reply"
+
+
+@pytest.mark.parametrize("off", [Opcode.STOP_DISPLAY, Opcode.ALL_OFF])
+def test_after_254_requests_without_a_reply_the_connection_is_ended(
+    off: Opcode, caplog: pytest.LogCaptureFixture
+) -> None:
+    port, t = _silent()
+    _without_reply(t, MAX_UNANSWERED)
+    assert MAX_UNANSWERED == 254 and t.unanswered == 254 and not t.ended
+    with caplog.at_level("WARNING", logger="arena_interface.transport"):
+        for _ in range(2):
+            with pytest.raises(NoFreeRequestNumber, match="is ended") as no:
+                t.request(0x72)
+    assert "no reply was taken for 254 requests in a row" in str(no.value)
+    assert "0x72 was not sent. A Stop or an ALL_OFF is still sent" in str(no.value)
+    assert not isinstance(no.value, DeviceDisconnected)
+    assert caplog.text.count("only a Stop or an ALL_OFF is still sent") == 1
+    assert len(port.written) == 254 and t.ended
+    assert t.is_open and not port.closed  # the caller closes it
+    # The first Stop or ALL_OFF has a number that no request still owed a
+    # reply has: it is sent and waited for as always.
+    with pytest.raises(DeviceTimeout, match="no response to 0x.. from"):
+        t.request(off, timeout=0)
+    assert len(port.written) == 255 and command(port.written[-1]).opcode == off
+    assert len({command(sent).request for sent in port.written}) == 255
+    # After it every number is owed a reply. A Stop and an ALL_OFF are sent
+    # all the same; no reply is taken for them.
+    for opcode in (Opcode.STOP_DISPLAY, Opcode.ALL_OFF):
+        with pytest.raises(DeviceTimeout, match=_IN_DOUBT):
+            t.request(opcode, timeout=0)
+        assert command(port.written[-1]).opcode == opcode
+    assert len(port.written) == 257
+    with pytest.raises(NoFreeRequestNumber):
+        t.request(0x72)
+    assert len(port.written) == 257 and t.is_open
+
+
+def test_a_stop_that_is_answered_is_confirmed_and_the_end_stays() -> None:
+    port, t = _silent()
+    _without_reply(t, MAX_UNANSWERED)
+    port.handler = echo_handler()
+    assert t.request(Opcode.STOP_DISPLAY).ok
+    assert t.unanswered == 0 and t.ended
+    with pytest.raises(NoFreeRequestNumber, match="is ended"):
+        t.request(0x72)
+    assert t.request(Opcode.ALL_OFF).ok and t.request(Opcode.STOP_DISPLAY).ok
+    assert len(port.written) == 254 + 3
+
+
+def test_without_the_rule_a_late_reply_would_be_taken_for_the_next_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the rule is for: the 256th request carries the first one's number."""
+    monkeypatch.setattr(transport_module, "MAX_UNANSWERED", 10**6)
+    monkeypatch.setattr(transport_module, "_NUMBERS", 10**6)
+    port, t = _silent()
+    _without_reply(t, 255)
+    late = answer(port.written[0], payload=b"old!")
+    port.handler = lambda _data: late
+    reply = t.request(0x72)
+    assert command(port.written[255]).request == command(port.written[0]).request
+    assert reply.payload == b"old!"  # the reply to the first request
+
+
+def test_the_late_reply_to_a_stop_does_not_confirm_a_stop_255_requests_later() -> None:
+    """The same number and the same opcode: a Stop that failed must not read as done."""
+    port, t = _silent()
+    _without_reply(t, 1, Opcode.STOP_DISPLAY)
+    _without_reply(t, 253)
+    _without_reply(t, 1, Opcode.STOP_DISPLAY)  # the number that was left
+    late = answer(port.written[0])
+    port.handler = lambda _data: late
+    with pytest.raises(DeviceTimeout, match=_IN_DOUBT):
+        t.request(Opcode.STOP_DISPLAY, timeout=0.02)
+    assert len(port.written) == 256 and t.stale == 1
+    first, last = command(port.written[0]), command(port.written[255])
+    assert (first.request, first.opcode) == (last.request, last.opcode)
+
+
+def test_a_reply_with_an_error_status_frees_the_numbers_too() -> None:
+    port, t = _silent()
+    _without_reply(t, MAX_UNANSWERED - 1)
+    assert t.unanswered == 253
+    port.handler = lambda data: answer(data, status=1, payload=b"no")
+    assert t.request(0x72).status == 1
+    assert t.unanswered == 0 and not t.ended
+    port.handler = lambda _data: b""
+    _without_reply(t, MAX_UNANSWERED)
+    assert len(port.written) == 253 + 1 + 254
+
+
+def test_replies_that_all_come_one_request_late_free_no_number() -> None:
+    """A dropped reply does not lower the count: its number is not trusted."""
+    port, t = _silent()
+
+    def one_behind(_data: bytes) -> bytes:
+        # The reply to the request before this one (none for the first).
+        return answer(port.written[-2]) if len(port.written) > 1 else b""
+
+    port.handler = one_behind
+    for _ in range(MAX_UNANSWERED):
+        with pytest.raises(DeviceTimeout, match="no response"):
+            t.request(0x72, timeout=0.002)
+    assert t.stale == 253 and t.unanswered == 254
+    with pytest.raises(NoFreeRequestNumber, match=r"\(253 replies were dropped\)"):
+        t.request(0x72)
+    assert len(port.written) == 254
+
+
+def test_a_write_that_does_not_end_counts_as_a_request_without_a_reply() -> None:
+    port, t = _silent()
+
+    def stuck(_data: bytes) -> int:
+        raise serial.SerialTimeoutException("write timeout")
+
+    port.write = stuck  # type: ignore[method-assign]
+    for _ in range(MAX_UNANSWERED):
+        with pytest.raises(DeviceTimeout, match="write to"):
+            t.request(0x72)
+    with pytest.raises(NoFreeRequestNumber):
+        t.request(0x72)
+
+
+def test_a_command_that_is_not_sent_is_not_counted() -> None:
+    port, t = _silent()
+    for _ in range(3):
+        with pytest.raises(ValueError, match="8125"):
+            t.request(0x32, bytes(8125))
+    assert t.unanswered == 0 and port.written == []
+
+
+def test_a_new_connection_starts_its_count_at_zero() -> None:
+    _port, t = _silent()
+    _without_reply(t, MAX_UNANSWERED)
+    with pytest.raises(NoFreeRequestNumber):
+        t.request(0x72)
+    t.close()
+    again = Transport(ScriptedPort(echo_handler()))
+    assert again.unanswered == 0
+    assert again.request(0x72).ok
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo terminal")
