@@ -37,9 +37,22 @@ class DeviceDisconnected(DeviceError):
 
 
 class DeviceTimeout(DeviceError, TimeoutError):
-    """The device did not answer, or a bulk transfer stalled, within the timeout.
+    """The device did not answer, or a write did not end, within the timeout.
 
     Also a subclass of the built-in ``TimeoutError``.
+    """
+
+
+class NoFreeRequestNumber(DeviceError):
+    """The connection is ended: 254 requests in a row got no reply that was taken.
+
+    The command was not sent. A request number is free again when the reply
+    to it or to a later command has come; a time limit alone does not free
+    it. There are 255 numbers, so after 254 requests in a row without a
+    reply that was taken, the connection is ended for every command but
+    two: a Stop, and an ALL_OFF as ``close()`` sends it, are still sent,
+    always. The port stays open for them. Close the connection and open a
+    new one to go on.
     """
 
 
@@ -71,6 +84,31 @@ class UnsupportedCommand(DeviceError):
     Raised before anything is sent, because the firmware reacts to an unknown
     command by showing an error glyph and stopping the display.
     """
+
+
+class TransferStopped(DeviceError):
+    """An upload or a read of the card was ended by ``stop()`` in another thread.
+
+    The Stop was sent first, by the thread of the transfer, before this
+    was raised. If the Stop failed, the text says so, and ``stop()`` raised
+    what it failed with. An upload was then canceled: the card is as it
+    was, unless the commit had been sent and got no reply (a note on the
+    error says so, and ``unanswered`` names the commit): the file may then
+    be in place. Nothing of a read is returned. Start the transfer again.
+
+    Attributes:
+        stop_error: What the Stop failed with; None: it was answered.
+        unanswered: Opcode of a command of the transfer that had got no
+            reply before the Stop and may have run, or None. For the commit
+            of an upload (``Opcode.UPLOAD_COMMIT``) the file may be in
+            place although this was raised.
+        cancel_error: What the cancel of the upload failed with; None: the
+            cancel was answered, or there was nothing to cancel.
+    """
+
+    stop_error: DeviceError | None = None
+    unanswered: int | None = None
+    cancel_error: DeviceError | None = None
 
 
 class PerformanceWarning(UserWarning):

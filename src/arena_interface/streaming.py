@@ -39,6 +39,9 @@ __all__ = ["EventStream", "Sample", "Sampler", "Telemetry", "TelemetryEvent"]
 
 _log = logging.getLogger(__name__)
 _T = TypeVar("_T")
+#: Longest time, in seconds, that one catch-up reads the telemetry log with
+#: the device held.
+CATCH_UP_S = 1.0
 _WRAP = 2**32
 _WRAP_S = _WRAP / 1e6  # the controller's microsecond clock wraps every ~71.6 min
 # The firmware stamps a command record with its receipt time but appends it
@@ -99,6 +102,9 @@ class Telemetry:
     [`drain`][arena_interface.streaming.Telemetry.drain]) neither loses nor
     repeats events.
 
+    A controller that lost its power starts its log anew: call
+    [`restart`][arena_interface.streaming.Telemetry.restart] then.
+
     Attributes:
         lost: Records lost to ring overflow, as seen by this connection.
     """
@@ -110,6 +116,9 @@ class Telemetry:
         self._expected: int | None = None  # next seq if nothing was lost
         self._boot_seq: int | None = None  # seq of the latest BOOT record seen
         self._backlog: list[TelemetryEvent] = []
+        # Events of a log that ended (``restart``), not handed out yet. Kept
+        # apart: the timing of the new log must not look at them.
+        self._ended: list[TelemetryEvent] = []
         self.lost = 0
 
     def configure(
@@ -134,13 +143,41 @@ class Telemetry:
             self._dev._send(m.get_telemetry_block(ack_seq)).payload
         )
 
+    def restart(self) -> None:
+        """Read the controller's log from its beginning again.
+
+        Call it after the controller lost its power (a USB-C hard reset, a
+        cable pulled) and before the next read. Its log is then empty and
+        its records are numbered from the start again, and this object would
+        take the new records for ones it has read. A reset
+        (``Device.reset``) keeps the log and its numbers: do not call it
+        then. No other thread may read the log between the reconnect and
+        this call.
+
+        Events read before and not yet handed out are kept, with ``time``
+        None: the controller's clock started again, so their times can no
+        longer be told from its records.
+        """
+        with self._dev._lock:
+            self._fetched_seq = None
+            self._expected = None
+            self._boot_seq = None
+            self._ended += [TelemetryEvent(None, e.record) for e in self._backlog]
+            self._backlog = []
+
     def drain(self) -> list[TelemetryEvent]:
-        """Return every waiting event and acknowledge them all."""
+        """Return every waiting event and acknowledge them all.
+
+        A controller that writes records as fast as they can be read (analog
+        inputs logged at a high rate, on a slow connection) is read for
+        about a second: call again for the rest.
+        """
         with self._dev._lock:
             self._catch_up()
             if self._fetched_seq is not None:
                 self.read_block(self._fetched_seq)  # free the last block
-            events, self._backlog = self._backlog, []
+            events = self._ended + self._backlog
+            self._ended, self._backlog = [], []
         return events
 
     def events(
@@ -162,9 +199,14 @@ class Telemetry:
 
     def _read_raw(self) -> tuple[TelemetryBlock, float]:
         """Read one block, acknowledging everything already fetched."""
-        t0 = time.time()
-        block = self.read_block(self._fetched_seq)
-        return block, (t0 + time.time()) / 2
+        with self._dev._lock:
+            # Reading the rows after a change in doubt is not part of the
+            # exchange that is timed here: the records are dated by its
+            # midpoint.
+            self._dev._settle_rows()
+            t0 = time.time()
+            block = self.read_block(self._fetched_seq)
+            return block, (t0 + time.time()) / 2
 
     def _accept(self, blocks: list[tuple[TelemetryBlock, float]]) -> None:
         """Time the new records of ``blocks`` and append them to the backlog."""
@@ -241,13 +283,19 @@ class Telemetry:
             self._backlog[i] = TelemetryEvent(t, self._backlog[i].record)
 
     def _catch_up(self) -> None:
-        """Fetch every record waiting in the ring into the backlog."""
+        """Fetch the records waiting in the ring into the backlog.
+
+        Reads for at most ``CATCH_UP_S``: the device is held meanwhile, and
+        a controller that writes records as fast as they are read would
+        otherwise keep every other command waiting for good.
+        """
+        deadline = time.monotonic() + CATCH_UP_S
         while True:
             block, host = self._read_raw()
             if block.last_seq is not None:
                 # Page forward: the next read acknowledges this block.
                 self._accept([(block, host)])
-            if not block.more:
+            if not block.more or time.monotonic() >= deadline:
                 break
         # Re-time all fetched records now that the latest reset is known.
         if any(_is_boot(e.record) for e in self._backlog):
@@ -290,6 +338,8 @@ class EventStream:
         with tel._dev._lock:
             tel._catch_up()
         while True:
+            while tel._ended:
+                yield tel._ended.pop(0)
             while tel._backlog:
                 yield tel._backlog.pop(0)
             self.lost = tel.lost - lost_before

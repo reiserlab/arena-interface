@@ -5,7 +5,7 @@ accepts `--port` (default: auto-detect) and `--simulate`, which runs it
 against the simulated controller with no hardware attached:
 
 ```bash
-uv run python examples/06_trials.py --simulate
+pixi run python examples/06_trials.py --simulate
 ```
 
 ## Getting started
@@ -231,7 +231,8 @@ ratio, moved and resized with the mouse, picks the part of the picture that
 is shrunk to the arena's pixels and streamed. GS16 with contrast stretching by
 default; `--gs2` uses dithered on/off pixels. `--rotate DEG` (0-360) moves
 the picture's centre around the arena. Needs OpenCV
-(`uv sync --extra camera`); `--simulate` uses a moving test picture.
+(in the pixi environment already; with pip, `pip install "arena-interface[camera]"`);
+`--simulate` uses a moving test picture.
 
 ```python
 --8<-- "examples/camera/webcam.py"
@@ -243,7 +244,7 @@ The same for a movie file (`.mp4`, `.avi`, `.gif`, ...), played at its own frame
 with `dev.pace()`.
 
 ```bash
-uv run python examples/camera/movie.py clip.mp4
+pixi run python examples/camera/movie.py clip.mp4
 ```
 
 ```python

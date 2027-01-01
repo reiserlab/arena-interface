@@ -12,6 +12,13 @@ import threading
 import time
 from collections.abc import Callable
 
+from arena_interface.frame import (
+    MAX_COMMAND_LENGTH,
+    Frame,
+    FrameReader,
+    encode_frame,
+)
+
 Handler = Callable[[bytes], bytes]
 
 
@@ -70,17 +77,32 @@ class ScriptedPort:
         self.closed = True
 
 
-def response(opcode: int, status: int = 0, payload: bytes = b"") -> bytes:
-    """Encode a response frame as the firmware would send it."""
-    return bytes([2 + len(payload), status, opcode]) + payload
+def command(data: bytes) -> Frame:
+    """The one command frame in what the transport wrote."""
+    reader = FrameReader(max_length=MAX_COMMAND_LENGTH)
+    reader.feed(data)
+    frame = reader.next()
+    assert frame is not None and len(reader) == 0 and reader.discarded == 0
+    return frame
+
+
+def response(request: int, opcode: int, status: int = 0, payload: bytes = b"") -> bytes:
+    """Encode a reply frame as the firmware would send it."""
+    return encode_frame(request, opcode, bytes([status]) + payload)
+
+
+def answer(data: bytes, status: int = 0, payload: bytes = b"") -> bytes:
+    """The reply to the command that was written."""
+    sent = command(data)
+    return response(sent.request, sent.opcode, status, payload)
 
 
 def echo_handler(delay: float = 0.0) -> Handler:
-    """Reply to every binary command with an empty OK response."""
+    """Reply to every command with an empty OK response."""
 
     def handle(data: bytes) -> bytes:
         if delay:
             time.sleep(delay)
-        return response(data[1])
+        return answer(data)
 
     return handle

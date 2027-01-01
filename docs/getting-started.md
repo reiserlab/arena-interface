@@ -4,16 +4,21 @@
 
 The library is installed from a copy of this repository.
 
-=== "uv"
+=== "pixi"
 
     ```bash
-    uv sync                          # creates .venv with the library and dev tools
+    pixi install                     # creates .pixi/ with the library and dev tools
     ```
 
-    To use it from another uv project:
+    To use it from another pixi workspace, add it to that workspace's
+    PyPI dependencies: the table `[pypi-dependencies]` of a `pixi.toml`, or
+    `[tool.pixi.pypi-dependencies]` of a `pyproject.toml`.
 
-    ```bash
-    uv add /path/to/arena-interface
+    ```toml
+    [pypi-dependencies]
+    arena-interface = { path = "/path/to/arena-interface", editable = true }
+    # or one commit of the repository, without a copy of it:
+    # arena-interface = { git = "https://github.com/reiserlab/arena-interface", rev = "<commit>" }
     ```
 
 === "pip"
@@ -97,8 +102,8 @@ The simulator starts with two demo patterns on its SD card. All examples
 accept `--simulate`:
 
 ```bash
-uv run python examples/01_connect.py --simulate
-uv run python examples/06_trials.py               # the real controller
+pixi run python examples/01_connect.py --simulate
+pixi run python examples/06_trials.py             # the real controller
 ```
 
 ## First things to try
@@ -127,6 +132,6 @@ Then read the [user guide](user-guide.md), or browse the [examples](examples.md)
 | `DeviceNotFound: cannot open ...: Permission denied` | Port permissions (see above). |
 | `DeviceNotFound: cannot open ...: ... busy` | Another program has the port open. |
 | `DeviceTimeout` on every command | The port is not a controller, or the controller is wedged; reset it or replug the cable. |
-| Connecting takes a second or more longer than usual | The controller was holding stray bytes received before you connected (for example its start-up text echoed back after powering the arena on with USB connected); the library clears them automatically. Connect with logging at INFO level to see "answered after N extra request(s)". |
-| Anything else to do with connecting | Run `uv run python scripts/connect_debug.py` from the repository: it connects with every byte logged, and if the controller does not answer, checks whether it still obeys ALL_ON / ALL_OFF. |
+| `DeviceTimeout: ... The controller does not answer` when connecting | The controller's firmware is older than the command frame (this version of the library speaks the frame only), or another program is using the controller. |
+| Anything else to do with connecting | Run `pixi run python scripts/connect_debug.py` from the repository: it connects with every byte logged, and if the controller does not answer, checks whether it still obeys ALL_ON / ALL_OFF. |
 | A brief "CE NN" glyph on the arena | The controller rejected a command. The library prevents most cases; see [Errors](user-guide.md#errors). |

@@ -39,6 +39,9 @@ markdown_extensions:
       alternate_style: true
   - pymdownx.snippets:
       base_path: ["."]
+# Notes for the lab, not for the published site.
+exclude_docs: |
+  /FORK-STATUS.md
 not_in_nav: |
   /PLAN.md
   /SPEC.md

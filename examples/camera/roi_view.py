@@ -19,11 +19,11 @@ Controls (click the "source" window first so it has the keyboard):
 | ``g`` | switch GS16 / GS2 (dithered) |
 | ``c`` | contrast stretch on/off |
 | ``[`` / ``]`` | rotate around the arena (5 columns, 9 degrees on a 2x10 arena) |
-| ``,`` / ``.`` | dim / brighten the panels (duty cycle 1-255, x1.25 per press) |
+| ``,`` / ``.`` | dim / brighten the panels (brightness range 0-6, one step per press) |
 | space | pause (movie.py) |
 | ``q`` or Esc | quit |
 
-Requires: opencv-python (``uv sync --extra camera``).
+Requires: OpenCV (in the pixi environment; with pip, the ``camera`` extra).
 """
 
 from __future__ import annotations
@@ -103,7 +103,8 @@ class RoiSelector:
         mirror: Flip the video left-right (natural for a webcam facing you).
         rotate: Move the image's centre around the arena by this many degrees
             (0-360; 360 is the full image width, back to the start).
-        brightness: Panel brightness (duty cycle) 1-255; 128 is 50 %.
+        brightness_range: Panel brightness range 0-6: 0 is full brightness
+            and each step halves it.
     """
 
     def __init__(
@@ -114,17 +115,17 @@ class RoiSelector:
         gs2: bool = False,
         mirror: bool = False,
         rotate: float = 0.0,
-        brightness: int = 128,
+        brightness_range: int = 2,
     ) -> None:
         """Set up the box (sized on the first frame) and the windows."""
         self.arena_shape = arena_shape
         self.aspect = arena_shape[1] / arena_shape[0]  # width / height
         self.gui, self.gs2, self.mirror = gui, gs2, mirror
         self.rotate = rotate
-        if not 1 <= brightness <= 255:
-            raise ValueError(f"brightness must be 1-255, got {brightness}")
-        self.brightness = brightness
-        """Duty cycle to send the images with (``dev.stream_image(duty_cycle=)``)."""
+        if not 0 <= brightness_range <= 6:
+            raise ValueError(f"brightness_range must be 0-6, got {brightness_range}")
+        self.brightness_range = brightness_range
+        """Range to send the images with (``dev.stream_image(brightness_range=)``)."""
         self.stretch = True
         self.paused = False
         self.box = (0.0, 0.0, 0.0)  # x, y, width in source pixels
@@ -183,8 +184,8 @@ class RoiSelector:
             ord("m"): lambda: setattr(self, "mirror", not self.mirror),
             ord("g"): lambda: setattr(self, "gs2", not self.gs2),
             ord("c"): lambda: setattr(self, "stretch", not self.stretch),
-            ord(","): lambda: self._dim(1 / 1.25),
-            ord("."): lambda: self._dim(1.25),
+            ord(","): lambda: self._dim(+1),
+            ord("."): lambda: self._dim(-1),
             ord("["): lambda: self._turn(-1),
             ord("]"): lambda: self._turn(+1),
             ord(" "): lambda: setattr(self, "paused", not self.paused),
@@ -226,12 +227,9 @@ class RoiSelector:
         x, y, w = self.box
         self._place(x + dx * step, y + dy * step, w)
 
-    def _dim(self, factor: float) -> None:
-        b = self.brightness
-        step = round(b * factor) - b
-        if step == 0:  # always move by at least one at the low end
-            step = 1 if factor > 1 else -1
-        self.brightness = min(max(b + step, 1), 255)
+    def _dim(self, step: int) -> None:
+        # A larger range is dimmer: each step halves the brightness.
+        self.brightness_range = min(max(self.brightness_range + step, 0), 6)
 
     def _turn(self, direction: int) -> None:
         step = 360 * ROTATE_STEP_COLUMNS / self.arena_shape[1]
@@ -297,7 +295,7 @@ class RoiSelector:
             [
                 "GS2" if self.gs2 else "GS16",
                 f"rotate {self.rotate % 360:.0f} deg",
-                f"brightness {self.brightness}",
+                f"range {self.brightness_range}",
                 f"stretch {'on' if self.stretch else 'off'}",
                 *(["PAUSED"] if self.paused else []),
                 f"{self._fps:.0f} fps",
@@ -311,7 +309,8 @@ class RoiSelector:
         # The arena as green LEDs, enlarged with square pixels.
         zoom = max(1, 800 // image.shape[1])
         levels = 1 if self.gs2 else 15
-        green = (image.astype(np.uint32) * self.brightness // levels).astype(np.uint8)
+        full = 255 >> min(self.brightness_range, 4)  # dimmer ranges stay visible
+        green = (image.astype(np.uint32) * full // levels).astype(np.uint8)
         green = cv2.resize(
             green, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_NEAREST
         )

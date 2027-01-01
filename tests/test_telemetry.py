@@ -5,6 +5,7 @@ import pytest
 from arena_interface import ProtocolError
 from arena_interface.protocol import ArenaState
 from arena_interface.telemetry import (
+    AnalogLogSample,
     CommandRecord,
     FrameRecord,
     StateKind,
@@ -27,6 +28,34 @@ def _block(
         "<IIHIBBH", 5_000_000, first_seq, len(records), 3, more, flags, 2
     )
     return header + b"".join(records)
+
+
+def test_logged_analog_samples() -> None:
+    # Telemetry.h, ST_AIN_SAMPLE: code = channel | 0x80 calibrated | 0x40
+    # clipped, arg = int16 mV.
+    records = [
+        _record(3, 20, 1000, struct.pack("<BBH", 18, 0x81, 2500)),
+        _record(3, 21, 1000, struct.pack("<BBh", 18, 0x02, -1000)),
+        _record(3, 22, 3000, struct.pack("<BBh", 18, 0xC1, -10000)),
+        _record(3, 23, 3000, struct.pack("<BBH", 2, 1, 0)),
+    ]
+    assert records[1][-2:] == b"\x18\xfc"  # -1000 on the wire
+    first, second, third, other = decode_telemetry_block(
+        _block(records, first_seq=20)
+    ).records
+    assert isinstance(first, StateRecord) and first.kind is StateKind.AIN_SAMPLE
+    assert first.analog_sample == AnalogLogSample(1, 2500, True, False)
+    assert isinstance(second, StateRecord) and second.arg == 64536
+    assert second.analog_sample == AnalogLogSample(2, -1000, False, False)
+    assert isinstance(third, StateRecord)
+    assert third.analog_sample == AnalogLogSample(1, -10000, True, True)
+    assert isinstance(other, StateRecord) and other.analog_sample is None
+    # An input this library does not know is not passed off as a sample.
+    for code in (0x00, 0x03, 0x83):
+        strange = decode_telemetry_block(
+            _block([_record(3, 30, 0, struct.pack("<BBH", 18, code, 5))], first_seq=30)
+        ).records[0]
+        assert isinstance(strange, StateRecord) and strange.analog_sample is None
 
 
 def test_decode_block_with_all_record_types() -> None:

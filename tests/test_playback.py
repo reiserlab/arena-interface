@@ -15,13 +15,16 @@ import pytest
 
 from arena_interface import (
     Arena,
+    CommandError,
     Device,
     DeviceDisconnected,
     GrayLevel,
     Pattern,
     PerformanceWarning,
+    playback,
 )
-from arena_interface.protocol import Opcode
+from arena_interface import messages as m
+from arena_interface.protocol import ArenaState, Opcode
 from arena_interface.testing import FakeController
 
 
@@ -40,9 +43,7 @@ def dev(ctrl: FakeController) -> Iterator[Device]:
 def _positions(ctrl: FakeController) -> list[int]:
     """Frame indices sent with SET_FRAME_POSITION, in order."""
     return [
-        m[2] | (m[3] << 8)
-        for m in ctrl.received
-        if m[:2] == bytes([3, Opcode.SET_FRAME_POSITION])
+        m[1] | (m[2] << 8) for m in ctrl.received if m[0] == Opcode.SET_FRAME_POSITION
     ]
 
 
@@ -62,7 +63,7 @@ def test_play_frames_sends_every_frame_on_schedule(
     assert (report.planned, report.sent, report.skipped) == (8, 8, 0)
     assert report.on_schedule
     assert 0.07 - 0.005 <= report.duration_s < 0.5  # 7 periods of 10 ms
-    assert report.refresh_rate == 300
+    assert report.refresh_rate == 400
     assert "8/8 frames at 100/s" in str(report)
 
 
@@ -135,27 +136,55 @@ def test_falling_behind_is_logged(
 
 
 def test_fps_above_refresh_rate_warns(dev: Device) -> None:
-    with pytest.warns(PerformanceWarning, match="300 Hz"):
-        dev.play_frames(range(4), fps=290, pattern=1)
+    with pytest.warns(PerformanceWarning, match="400 Hz"):
+        dev.play_frames(range(4), fps=390, pattern=1)
 
 
 def test_refresh_rate_argument(dev: Device, ctrl: FakeController) -> None:
     dev.show_pattern(1)
-    report = dev.play_frames(range(4), fps=450, refresh_rate=600)
-    assert report.refresh_rate == 600
-    assert ctrl._refresh_hz == 600
+    report = dev.play_frames(range(4), fps=450, refresh_rate=800)
+    assert report.refresh_rate == 800
+    assert ctrl._refresh_hz == 800
 
 
-def test_refresh_rate_above_panel_scan_warns(dev: Device) -> None:
-    with pytest.warns(PerformanceWarning, match="1000 Hz scan"):
+def test_refresh_rate_the_controller_refuses(dev: Device) -> None:
+    # 1500 Hz does not divide the controller's 8000 Hz send clock.
+    with pytest.raises(CommandError, match="divide the metronome rate"):
         dev.refresh_rate = 1500
+    with pytest.raises(CommandError, match="one tick per panel pair"):
+        dev.pace(100, refresh_rate=1000)
+    assert dev.refresh_rate == 400
 
 
-def test_gs16_refresh_near_spi_limit_warns() -> None:
-    with Device.open(simulate=FakeController(rows=4, cols=10)) as dev:
-        dev.show_pattern(1)  # 40 panels: SPI saturates near 640 Hz for GS16
-        with pytest.warns(PerformanceWarning, match="saturate"):
-            dev.play_frames(range(2), fps=100, refresh_rate=600)
+@pytest.mark.parametrize("hz", [1000, 300, 0])
+def test_playback_with_a_refused_refresh_rate_shows_nothing(
+    dev: Device, ctrl: FakeController, hz: int
+) -> None:
+    # Checked before the pattern is shown: a dark arena stays dark, and no
+    # display command goes out (1000 Hz: 8 clock ticks for 10 panel pairs).
+    image = [[0] * 200 for _ in range(40)]
+    sent = len(ctrl.received)
+    for play in (
+        lambda: dev.play_frames(range(2), fps=100, pattern=1, refresh_rate=hz),
+        lambda: dev.start_frames(range(2), fps=100, pattern=1, refresh_rate=hz),
+        lambda: dev.play_images([image], fps=100, refresh_rate=hz),
+        lambda: dev.start_images([image], fps=100, refresh_rate=hz),
+    ):
+        with pytest.raises(ValueError, match="refresh rate|hz"):
+            play()
+    assert ctrl.state is ArenaState.ALL_OFF
+    asked = m.get_operating_mode().command  # the only thing sent: a read
+    assert [f for f in ctrl.received[sent:] if f != asked] == []
+    assert dev.refresh_rate == 400
+
+
+def test_playback_with_a_refused_refresh_rate_keeps_the_display(
+    dev: Device, ctrl: FakeController
+) -> None:
+    dev.all_on()
+    with pytest.raises(ValueError, match="at most 800 Hz"):
+        dev.play_frames(range(2), fps=100, pattern=1, refresh_rate=1000)
+    assert ctrl.state is ArenaState.ALL_ON
 
 
 # -- play_images ------------------------------------------------------------
@@ -167,7 +196,7 @@ def test_play_images(dev: Device, ctrl: FakeController) -> None:
     ]
     report = dev.play_images(images, fps=100, gray_level=GrayLevel.GS2)
     assert report.sent == 6
-    assert report.refresh_rate == 1000  # the GS2 default on 2x10
+    assert report.refresh_rate == 400  # the operating mode's, for GS2 too
     streams = [m for m in ctrl.received if m[0] == Opcode.STREAM_FRAME]
     assert len(streams) == 7  # one preparation frame + 6 frames
 
@@ -191,7 +220,7 @@ def test_start_frames_runs_in_background(dev: Device) -> None:
     assert player.total == 48
     time.sleep(0.1)
     assert 0 < player.progress < 48
-    assert dev.refresh_rate == 300  # the device stays usable meanwhile
+    assert dev.refresh_rate == 400  # the device stays usable meanwhile
     report = player.wait(timeout=5)
     assert not player.running
     assert report.sent == 48
@@ -225,6 +254,52 @@ def test_wait_timeout(dev: Device) -> None:
     with pytest.raises(TimeoutError):
         player.wait(timeout=0.01)
     player.stop()
+
+
+# -- the schedule ---------------------------------------------------------------
+
+
+def test_slot_is_on_time_when_waits_last_longer_than_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wait that lasts half as long again as asked must not end after the slot.
+
+    macOS does this to a process in the background. The clock here is not
+    the real one: a wait moves it on by 1.5 times what was asked.
+    """
+
+    class Clock:
+        now = 100.0
+
+        def perf_counter(self) -> float:
+            self.now += 1e-6
+            return self.now
+
+        def time(self) -> float:
+            return self.now
+
+    class Stop:
+        def is_set(self) -> bool:
+            return False
+
+        waits = 0
+
+        def wait(self, timeout: float) -> bool:
+            assert timeout > 0
+            self.waits += 1
+            clock.now += 1.5 * timeout
+            return False
+
+    clock = Clock()
+    monkeypatch.setattr(playback, "time", clock)
+    stop = Stop()
+    schedule = playback._Schedule(200, "send", stop)  # type: ignore[arg-type]
+    schedule.start()
+    for slot in range(20):
+        assert schedule.next_slot(slot, None) == (slot, 0)
+        clock.now += 0.001  # the work of one frame
+    assert max(schedule.lateness) < 50e-6
+    assert stop.waits >= 20  # it slept, it did not only spin
 
 
 # -- pace ---------------------------------------------------------------------

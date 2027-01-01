@@ -1,8 +1,10 @@
 # API reference
 
-Everything below is importable from the package itself, e.g.
-`from arena_interface import Device, Pattern, TrialMode`. The modules are
-listed here only to group the reference by topic.
+Everything below, except the [transport](#transport) and the
+[check of what a request requires](#what-a-request-requires), is importable
+from the package itself, e.g.
+`from arena_interface import Device, Pattern, TrialMode`.
+The modules are listed here only to group the reference by topic.
 
 ## Connecting and controlling
 
@@ -14,6 +16,7 @@ listed here only to group the reference by topic.
         - PatternEntry
         - IO
         - Diagnostics
+        - Panels
         - PanelFirmware
         - PanelCheck
 
@@ -67,11 +70,17 @@ listed here only to group the reference by topic.
         - CommandRecord
         - FrameRecord
         - StateRecord
+        - AnalogLogSample
         - UnknownRecord
         - StateKind
         - TelemetryBlock
 
 ## Values returned by the device
+
+Several records keep the payload they were decoded from in `raw` (bytes),
+for a tool that shows a byte the record has no field for. Each record says
+whether `raw` takes part in a comparison. `dataclasses.asdict` gives it, so
+write `record.raw.hex()` where the result goes to JSON.
 
 ::: arena_interface.messages
     options:
@@ -79,17 +88,67 @@ listed here only to group the reference by topic.
       members:
         - ControllerInfo
         - FirmwareVersion
+        - ActiveRows
         - FramePosition
         - PatternInfo
+        - OperatingModeStatus
+        - OperatingModeSettings
+        - OPERATING_MODES
         - AnalogInputs
+        - AnalogRaw
+        - AnalogOutStatus
+        - AnalogInConfig
+        - AnalogSamples
+        - AnalogSample
+        - AnalogCal
+        - AnalogCalChannel
+        - AnalogCalSample
         - DioPort
+        - Dio34Status
+        - Dio34Pwm
         - Health
+        - HealthLoad
         - WatchdogStatus
+        - WatchdogTimer
+        - MetronomeStatus
+        - PowerInputStatus
+        - PowerSource
+        - PanelInventory
+        - PanelEntry
+        - PanelIdentitySummary
+        - PanelIdentity
+        - PanelScanSettings
+        - PanelTriggerSettings
+        - PanelLabel
+        - PanelReplyStats
+        - PanelReplyCounts
+        - PanelTailTable
+        - PanelTail
+        - PanelTailRecord
+        - PanelDiag
+        - PanelWrite
+        - FirmwareRecord
         - HealthOp
         - IsrId
         - CrashReport
+        - crash_fault_name
         - SdInfo
         - FirmwareImageInfo
+
+## What a request requires
+
+For a program that sends requests through its own link (a `Device` checks
+by itself): whether a controller has what a request needs, from the replies
+the program read. These three are in `arena_interface.messages`, with the
+functions that build requests, and not in the package itself.
+
+::: arena_interface.messages
+    options:
+      show_root_heading: false
+      members:
+        - lacking
+        - meets
+        - OPCODE_REQUIRES
 
 ## Enumerations and flags
 
@@ -98,15 +157,69 @@ listed here only to group the reference by topic.
       show_root_heading: false
       members:
         - TrialMode
+        - OperatingMode
         - PanelDisplayMode
+        - PanelWriteResult
         - GrayLevel
         - ArenaState
         - DioRole
+        - Dio34Mode
+        - DioEdge
         - AoMode
+        - AnalogCalPoint
+        - AnalogCalMethod
         - AoLutMode
         - Capability
+        - Feature
         - FirmwareFlag
+        - RowsSource
+        - PanelScan
+        - PanelScanMode
+        - PanelStatus
+        - PanelInventoryFlag
+        - PanelTailFlag
+        - PdState
         - ErrorCode
+
+## Transport
+
+The layer under `Device`: one request and its reply at a time, as bytes.
+Import these from their modules, e.g.
+`from arena_interface.transport import Transport`.
+
+::: arena_interface.transport
+    options:
+      members:
+        - Transport
+        - SerialPortLike
+        - TraceHook
+
+## The command frame
+
+The envelope of the controller link's wire format, version 2: what the
+transport writes and reads. The names are not in the package itself: import
+them from the module, `from arena_interface.frame import encode_frame`.
+
+::: arena_interface.frame
+    options:
+      members:
+        - encode_frame
+        - escape
+        - command_parts
+        - check_command
+        - Frame
+        - Response
+        - FrameReader
+        - crc16
+        - next_request_number
+        - FRAME_MARKER
+        - FRAME_ESCAPE
+        - MAX_COMMAND_LENGTH
+        - MAX_PLAIN_LENGTH
+        - LONG_COMMANDS
+        - MAX_REPLY_LENGTH
+        - UNASKED
+        - UNASKED_TEXT
 
 ## Exceptions
 

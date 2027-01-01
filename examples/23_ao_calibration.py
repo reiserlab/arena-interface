@@ -2,8 +2,9 @@
 
 Shows: a measurement workflow: step io.analog_out, read io.read_analog_in()
 several times at each level, fit gain and offset by least squares, and save
-the table. Analog inputs are uncalibrated in firmware, so a fit like this
-converts their readings to real millivolts.
+the table. Without a calibration stored in the controller
+(read_analog_in() says so) the readings are nominal values, and a fit like
+this converts them to real millivolts.
 Requires: a BNC cable from the analog output to Analog In 1 (or --simulate,
 which fakes the cable with a small gain and offset error).
 Writes ao_calibration.csv.

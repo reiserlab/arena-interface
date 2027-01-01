@@ -1,7 +1,7 @@
 """Build a pattern from pixel arrays and save it as a .pat file.
 
 Shows: Pattern.from_frames() with numpy arrays (nested lists work too), an
-arena preset, gray levels, duty cycle, origin="lower" for bottom-origin data,
+arena preset, gray levels, brightness range, origin="lower" for bottom-origin data,
 to_bytes() and reading the file back with Pattern.from_bytes(). Upload the
 result with device.patterns.upload("grating.pat", pattern).
 Requires: nothing (no controller needed). Writes grating.pat.
@@ -37,7 +37,7 @@ def main() -> None:
     frames = [grating(height, width, shift) for shift in range(20)]
 
     pattern = Pattern.from_frames(
-        frames, gray_level=GrayLevel.GS16, arena=arena, duty_cycle=128
+        frames, gray_level=GrayLevel.GS16, arena=arena, brightness_range=1
     )
     args.output.write_bytes(pattern.to_bytes())
     print(f"Wrote {args.output}: {pattern}")
