@@ -65,9 +65,34 @@ to the transport that is not part of this branch (an early form of the guard nam
 under "Limits and open points"; it adds book-keeping to every request and changes
 nothing else before 255 requests in a row stay without a reply). The hardware tests
 were repeated at 20:04 with the library as committed (`b0bbd47`): 20 passed and 1
-skipped again, 99 of 99 changes; the presence scan was not repeated. Not on a
-controller yet: a panel firmware upload, a reset, and a format or a panel programming
-with an output on.
+skipped again, 99 of 99 changes; the presence scan was not repeated.
+
+**A fifth run** (2026-12-31 23:04, the same controller and firmware `9884f90`, library
+`7a99d7f`, range 3, the cable fitted, nobody at the arena): a panel firmware upload,
+once, on one panel (panel 3, hardware v0.5), with the image that panel already ran.
+`panel_firmware.upload` stored the image with its footer (144824 bytes) in 0.09 s and
+the controller's CRC was the local one; `panel_firmware.info` read the footer back.
+`panel_firmware.verify` before programming said that the panel ran this image (the
+CRC over the image's 144792 bytes, 0xACB495AB), so the flash was to write the bytes
+the panel already held.
+`panel_firmware.program` took 3.5 s ("panel 3 flashed via OTA (144792 bytes) in 3.5 s
+(stream 674 + verify 55 + commit 2024 + boot 753 ms, 566 pages)") and `verify` said
+the same again. With one image before and after, the two verifies cannot show that
+the flash was written anew; that the panel took the update shows in its restart (its
+own count of messages went from 1160429 to 24). Analog Out was set to 1 V before the
+first verify and before the program (Analog In read 1180 to 1189 mV) and read 0 mV
+after each (148 to 156 mV), each time before the next command went to a panel. After
+`panels.scan(PanelScan.FINGERPRINT)`, once the inventory was settled, it named the ten
+v0.5 panels `fw_match` and the ten v0.4 panels, which run another image, `fw_differs`.
+The panel's label, scan table and trigger table, asked from the panel before and
+after the flash, were equal. The controller counted one bad reply of the panel (no
+reply) in the first all-on after the panel's restart, and none in the 2004 blocks of
+a second all-on of 5 s; the one bad reply is not explained. Not tried: a panel of
+hardware v0.4, an image other than the one the panel ran, a flash that fails or is
+cut off, and the digital outputs. The image stays on the controller's card: no
+command deletes it alone, another upload replaces it, and a format of the card takes
+it with everything else. Not on a controller yet: a reset, and a format with an
+output on.
 
 Everything else below was shown on the library's simulated controller. It was written
 from the spec's text and then compared, by reading, with the firmware's version 2
@@ -204,9 +229,13 @@ Limits and open points of the branch:
   output off before they begin (firmware `b51c72e`: a Stop sent meanwhile runs only
   after them), and do not begin when Analog Out does not answer. The simulated
   controller does the same; the user guide says that an output set before must be set
-  again. On a controller, once: Analog Out at 1 V read 0 V after a presence scan (the
-  fourth run above). Not seen: when it goes off, the digital outputs, a format,
-  programming or verifying a panel, and a command that does not begin.
+  again. On a controller, once each: Analog Out at 1 V read 0 V after a presence scan
+  (the fourth run above), after verifying a panel and after programming one (the fifth
+  run). Not seen: when it goes off, the digital outputs, a format, and a command that
+  does not begin.
+- The simulated controller's `panel_firmware.verify` says that the panel runs the
+  stored image whenever an image is stored: it does not compare the two. A test on it
+  cannot tell a match from a difference; the inventory of the simulated controller can.
 - `tests/data/wire_vectors.json` (shared with the JavaScript tools) is still in the
   earlier form; the test compares what the envelope carries. Capture it again when the
   JavaScript tools speak the frame.
