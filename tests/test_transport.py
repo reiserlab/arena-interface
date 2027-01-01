@@ -1,3 +1,4 @@
+import itertools
 import logging
 import os
 import sys
@@ -382,6 +383,31 @@ def test_a_command_that_is_not_sent_is_not_counted() -> None:
         with pytest.raises(ValueError, match="8125"):
             t.request(0x32, bytes(8125))
     assert t.unanswered == 0 and port.written == []
+
+
+def test_a_command_that_is_not_sent_takes_no_request_number() -> None:
+    """Refused for its size, or because the connection is ended: the next
+    request that is sent has the number after the last one that was sent."""
+    port, t = _silent()
+    _without_reply(t, MAX_UNANSWERED - 1)
+    refusals = 300  # more than there are request numbers
+    for _ in range(refusals):
+        with pytest.raises(ValueError, match="8125"):
+            t.request(0x32, bytes(8125))
+    _without_reply(t, 1)
+    for _ in range(refusals):
+        with pytest.raises(NoFreeRequestNumber):
+            t.request(0x72)
+        with pytest.raises(ValueError, match="8125"):
+            t.request(0x32, bytes(8125))
+    assert t.unanswered == MAX_UNANSWERED
+    port.handler = echo_handler()
+    assert t.request(Opcode.STOP_DISPLAY).ok
+    numbers = [command(frame).request for frame in port.written]
+    assert len(numbers) == 255 == len(set(numbers))
+    assert all(
+        after == before % 255 + 1 for before, after in itertools.pairwise(numbers)
+    )
 
 
 def test_a_new_connection_starts_its_count_at_zero() -> None:

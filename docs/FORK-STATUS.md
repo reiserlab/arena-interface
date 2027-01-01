@@ -129,6 +129,13 @@ one display after two programs cannot say which restart it belongs to. Not tried
 panel of hardware v0.4, a flash that fails or is cut off, and more than one panel in a
 row.
 
+The hardware tests were then repeated (01:54, library `e3c8027`, `ARENA_LOOPBACK=1
+ARENA_RANGE=3`): 20 passed and 1 skipped (the reset), the verified playback reported
+99 of 99 changes, and the panels' reply counters showed no new bad reply in 49440
+checked. It is their first run with the rule for the request numbers in the transport
+(`107c76f`). No test comes near the rule's limit, so the run shows that the rule does
+not disturb ordinary use; the rule itself is shown on simulated ports only.
+
 Everything else below was shown on the library's simulated controller. It was written
 from the spec's text and then compared, by reading, with the firmware's version 2
 (branch `claude/fw-command-frame`, `a67f2ce` and `84402ff`): the reader's counters,
@@ -385,7 +392,8 @@ Limits and open points of the branch:
   was not at hand. Two Codex rounds each asked for changes: the first form sent no Stop
   at the limit, the second kept one number for a Stop or an ALL_OFF, which the
   library's own ALL_OFF could use up. This form was checked by tests and the full check
-  only.
+  only. The hardware tests passed with it in ordinary use (after the sixth run above);
+  what it does at the limit is shown on simulated ports only.
   Not used: another form, built on 2026-12-31 and kept on the local branch
   `request-number-guard` (every request is sent; a reply is taken only when it is the
   waiting request's for certain). It puts book-keeping into the path of every reply and
