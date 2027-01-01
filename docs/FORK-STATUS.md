@@ -99,6 +99,36 @@ command deletes it alone, another upload replaces it, and a format of the card t
 it with everything else. Not on a controller yet: a reset, and a format with an
 output on.
 
+**A sixth run** (2027-01-01 01:47, the same controller and firmware `9884f90`, library
+`107c76f`, range 3, the cable fitted, nobody at the arena): panel 3 was programmed with
+a different image and then with its own image again. The other image is
+`bankon-v05-range2.bin` (144784 bytes, CRC-32 0xB971EA36), an earlier build of the
+panel firmware for hardware v0.5 (panel repository commit `21124ca`) that had run on
+this arena before. Compared sector by sector (4096 bytes, the last one partial), it
+differs from the panel's own image (`bankon-v05-floor2.bin`, 144792 bytes, 0xACB495AB,
+commit `6dd9294`) in 33 of 36 sectors. Each way the steps were the same: `panel_firmware.upload`
+(0.08 s, the controller's CRC was the local one), `panel_firmware.info` read the new
+footer, `panel_firmware.verify` said MISMATCH ("a different firmware is running"),
+`panel_firmware.program` ran at the first attempt (4.5 s there, 4.8 s back), and
+`verify` said MATCH. A verify compares the CRC of what the panel runs, over the length
+in the stored file's footer, with the CRC in that footer; the library does not read
+the panel's flash back. After each program a new fingerprint scan was run and the
+inventory read once it was settled (scan ids 31 and 33, with the stored image's CRC as
+the reference). After the first it named panel 3 alone `fw_match` and the other
+nineteen panels `fw_differs`. After the second the table was equal to the one read at
+Connect (the ten v0.5 panels `fw_match`, the ten v0.4 panels `fw_differs`). The panel's label, scan table and trigger table, asked from the panel,
+were equal before the run, on the other image and at the end. Analog Out was set to
+1 V before each program (Analog In read 1183 to 1193 mV) and read 0 mV after it (146
+to 152 mV). So this run shows a changed image written to a panel and confirmed by the
+CRC the panel reports, in both directions, without a fault. It does not show a way
+back after a flash that fails. In the one all-on of the run, 3 s long and after both
+programs, the controller counted one bad reply of panel 3 (no reply) among the 1206
+replies of that panel that it checked (48104 across the arena; no other panel had
+one). The first all-on of the fifth run showed the same. The cause is not known, and
+one display after two programs cannot say which restart it belongs to. Not tried: a
+panel of hardware v0.4, a flash that fails or is cut off, and more than one panel in a
+row.
+
 Everything else below was shown on the library's simulated controller. It was written
 from the spec's text and then compared, by reading, with the firmware's version 2
 (branch `claude/fw-command-frame`, `a67f2ce` and `84402ff`): the reader's counters,
@@ -234,10 +264,10 @@ Limits and open points of the branch:
   output off before they begin (firmware `b51c72e`: a Stop sent meanwhile runs only
   after them), and do not begin when Analog Out does not answer. The simulated
   controller does the same; the user guide says that an output set before must be set
-  again. On a controller, once each: Analog Out at 1 V read 0 V after a presence scan
-  (the fourth run above), after verifying a panel and after programming one (the fifth
-  run). Not seen: when it goes off, the digital outputs, a format, and a command that
-  does not begin.
+  again. On a controller: Analog Out at 1 V read 0 V once after a presence scan (the
+  fourth run above), once after verifying a panel (the fifth run) and three times
+  after programming one (once in the fifth run, twice in the sixth). Not seen: when it
+  goes off, the digital outputs, a format, and a command that does not begin.
 - The simulated controller's `panel_firmware.verify` compares, as the firmware does,
   the CRC of what a panel runs over the length in the stored file's footer with the
   CRC in that footer (since the commit after `51370b3`; before, it said "OK" whenever
