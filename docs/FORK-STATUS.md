@@ -49,9 +49,25 @@ for here among them).
 `claude/fw-command-frame`, library at `98b389d`, range 3): the hardware tests, 18
 passed and 3 skipped as before. The verified playback, which since `98b389d` matches
 frame records to the changes of the run, reported 99 of 99 changes displayed and none
-replaced unseen. Not on a controller yet: a panel firmware upload, a reset, the
-outputs that a format or a scan turns off, the two tests that need the cable from
-Analog Out to Analog In 1.
+replaced unseen.
+
+**A fourth run** (2026-12-31 19:36, the same controller and firmware `9884f90`, range
+3, the cable from Analog Out to both Analog In fitted, nobody at the arena): the
+hardware tests with `ARENA_LOOPBACK=1`, 20 passed and 1 skipped (the reset). The two
+loopback tests, which read Analog In 1, passed on a controller for the first time on
+this branch; the verified playback again reported 99 of 99 changes. A presence scan
+was also tried with Analog Out at 1 V (Analog In read 1182 and 1183 mV): the scan
+(`D0`) took 1.22 s and found 20 of 40 panels as before, and Analog Out then read 0 mV
+(Analog In 150 and 153 mV). When during the scan the output went off was not measured,
+and no digital output was driven. The panels' reply counters showed no new bad reply
+over the run. This run is of a working tree that is no commit: `b0bbd47` with a change
+to the transport that is not part of this branch (an early form of the guard named
+under "Limits and open points"; it adds book-keeping to every request and changes
+nothing else before 255 requests in a row stay without a reply). The hardware tests
+were repeated at 20:04 with the library as committed (`b0bbd47`): 20 passed and 1
+skipped again, 99 of 99 changes; the presence scan was not repeated. Not on a
+controller yet: a panel firmware upload, a reset, and a format or a panel programming
+with an output on.
 
 Everything else below was shown on the library's simulated controller. It was written
 from the spec's text and then compared, by reading, with the firmware's version 2
@@ -188,7 +204,9 @@ Limits and open points of the branch:
   output off before they begin (firmware `b51c72e`: a Stop sent meanwhile runs only
   after them), and do not begin when Analog Out does not answer. The simulated
   controller does the same; the user guide says that an output set before must be set
-  again. Not seen on a controller.
+  again. On a controller, once: Analog Out at 1 V read 0 V after a presence scan (the
+  fourth run above). Not seen: when it goes off, the digital outputs, a format,
+  programming or verifying a panel, and a command that does not begin.
 - `tests/data/wire_vectors.json` (shared with the JavaScript tools) is still in the
   earlier form; the test compares what the envelope carries. Capture it again when the
   JavaScript tools speak the frame.
@@ -258,6 +276,11 @@ Limits and open points of the branch:
 - The request number has 255 values and says nothing about the connection. With the
   replies of one connection read in order, a late reply could be taken for the right
   one only after 255 requests in a row without a reply, and only with the same opcode.
+  The library's own repeats are few (a chunk or a commit is sent twice); a caller's
+  loop that catches `DeviceTimeout` and asks again can get there. What it can mean: a
+  Stop that failed reads as confirmed, by the late reply to a Stop sent 255 requests
+  before. A guard for this case was built on 2026-12-31 and is not part of this
+  branch; whether it goes in is open.
   A reply to a request of an earlier connection has 1 chance in 255 of carrying the
   number that waits (the first number of a connection is drawn at random).
 - A `messages.Request` pickled by an earlier version does not load as the same request.
